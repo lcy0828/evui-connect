@@ -14,6 +14,10 @@ done
 
 [ -f /etc/libva.env ] && . /etc/libva.env
 export LIBVA_DRIVER_NAME="${LIBVA_DRIVER_NAME:-radeonsi}" DISPLAY="${DISPLAY:-:0}"
+if [ -S /var/run/pipewire/pipewire-0 ]; then
+    export PIPEWIRE_RUNTIME_DIR="${PIPEWIRE_RUNTIME_DIR:-/var/run/pipewire}"
+    export PIPEWIRE_CONFIG_NAME="${PIPEWIRE_CONFIG_NAME:-client.conf}"
+fi
 
 trap : TERM INT
 # 如果 EvuiOS 安装或预装了独立的「车机热点」服务（evui.hotspot），则直接复用它管理的热点与租约，

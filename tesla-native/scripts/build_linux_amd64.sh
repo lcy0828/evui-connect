@@ -34,9 +34,9 @@ fi
 cp -f "$REPO_ROOT/evui-core/target/x86_64-unknown-linux-musl/release/evui-tesla-daemon" "$DIST_DIR/bin/evui-tesla-daemon"
 chmod 755 "$DIST_DIR/bin/evui-tesla-daemon"
 
-echo "[2/3] Ensuring linux/amd64 C++20 VA-API builder image (local/evui-tesla-builder:noble-2)..."
-if ! docker image inspect local/evui-tesla-builder:noble-2 >/dev/null 2>&1; then
-    docker build --platform linux/amd64 -t local/evui-tesla-builder:noble-2 -f "$TESLA_NATIVE_DIR/Dockerfile.builder" "$TESLA_NATIVE_DIR"
+echo "[2/3] Ensuring linux/amd64 C++20 VA-API + PipeWire Audio builder image (local/evui-tesla-builder:noble-3)..."
+if ! docker image inspect local/evui-tesla-builder:noble-3 >/dev/null 2>&1; then
+    docker build --platform linux/amd64 -t local/evui-tesla-builder:noble-3 -f "$TESLA_NATIVE_DIR/Dockerfile.builder" "$TESLA_NATIVE_DIR"
 fi
 
 echo "[3/3] Compiling evui-tesla-presenter, libEvuiQtCarView.so & evui-qtcar-verify..."
@@ -44,7 +44,7 @@ mkdir -p "$DIST_DIR/apps/EVUIView"
 docker run --rm --platform linux/amd64 \
     -v "$TESLA_NATIVE_DIR:/work" \
     -w /work \
-    local/evui-tesla-builder:noble-2 \
+    local/evui-tesla-builder:noble-3 \
     bash -c '
         set -euo pipefail
         cmake -S . -B build/linux-amd64 -G Ninja \

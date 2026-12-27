@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use evui_carlife::CarLifeInputCommand;
 use evui_carplay::rtsp::CarPlaySessionCommand;
 use evui_media_bus::{
-    LinkHealth, Playback,
-    AudioFrame, AudioStreamConfig, EncodedVideoFrame, HeadunitViewportLayout, NormalizedTouch, ProjectionSink, ProtocolKind,
+    AudioFrame, AudioStreamConfig, EncodedVideoFrame, HeadunitViewportLayout, LinkHealth,
+    MicCaptureRequest, MicFrame, NormalizedTouch, Playback, ProjectionSink, ProtocolKind,
     SemanticKey, SessionLifecycle, Speech, TextEditor, TouchPhase, VideoStreamConfig,
 };
 use evui_proto::{EvuiClientCommand, ImeCommand};
@@ -114,8 +114,16 @@ impl Router {
     }
 
     pub fn dark_mode(&self, dark: bool) {
+        match self.commands() {
+            Some(SessionCommands::CarPlay(tx)) => drop(tx.try_send(CarPlaySessionCommand::SetDarkMode(dark))),
+            Some(SessionCommands::Evui(tx)) => drop(tx.try_send(EvuiClientCommand::SetDarkMode(dark))),
+            Some(SessionCommands::CarLife(_)) | None => {}
+        }
+    }
+
+    pub fn mic_frame(&self, frame: MicFrame) {
         if let Some(SessionCommands::CarPlay(tx)) = self.commands() {
-            let _ = tx.try_send(CarPlaySessionCommand::SetDarkMode(dark));
+            let _ = tx.try_send(CarPlaySessionCommand::MicFrame(frame));
         }
     }
 
@@ -174,6 +182,10 @@ pub enum SessionEvent {
     Link(LinkHealth),
     /// The phone issued a new resume token; the previous one is dead within seconds.
     Token(String),
+    /// CarPlay OEM icon tapped (`requestUI`) — return to car UI.
+    RequestHome,
+    /// CarPlay Siri/telephony requested cabin mic capture start/stop.
+    MicControl(Option<MicCaptureRequest>),
     Ended(SessionEnd),
 }
 
@@ -231,6 +243,18 @@ impl ProjectionSink for SessionSink {
         self.router.is_active(self.id).then(|| self.fanout.playback())
     }
 
+    fn on_request_home(&self, _protocol: ProtocolKind) {
+        if self.router.is_active(self.id) {
+            let _ = self.events.send((self.id, SessionEvent::RequestHome));
+        }
+    }
+
+    fn on_mic_control(&self, _protocol: ProtocolKind, req: Option<MicCaptureRequest>) {
+        if self.router.is_active(self.id) {
+            let _ = self.events.send((self.id, SessionEvent::MicControl(req)));
+        }
+    }
+
     fn on_video_config(&self, config: VideoStreamConfig) {
         tracing::info!(id = self.id, codec = %config.rfc6381_codec, w = config.width, h = config.height, fps = config.fps, "video format");
         if self.router.is_active(self.id) {
@@ -255,7 +279,7 @@ impl ProjectionSink for SessionSink {
     }
 
     fn on_audio_frame(&self, frame: AudioFrame) {
-        if self.audio_policy == AudioRoutingPolicy::BluetoothSafe && frame.protocol != ProtocolKind::CarPlay {
+        if self.audio_policy == AudioRoutingPolicy::BluetoothSafe {
             return;
         }
         if self.router.is_active(self.id) {

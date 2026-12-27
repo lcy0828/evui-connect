@@ -10,6 +10,7 @@
 //! - `SETUP` Phase 2 (`type=110/111` ChaCha20-Poly1305 screen stream, `type=100/101/102` UDP RTP audio stream)
 //! - `RECORD`, `PAUSE`, `POST /feedback`, `POST /command`, single-stream & full-session `TEARDOWN`.
 
+use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
@@ -19,20 +20,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use evui_media_bus::{
     AudioChannelRole, AudioCodecKind, AudioFrame, AudioStreamConfig, HeadunitViewportLayout,
-    NormalizedTouch, ProjectionSink, ProtocolKind, SemanticKey, SessionLifecycle,
+    MicCaptureRequest, MicFrame, NormalizedTouch, ProjectionSink, ProtocolKind, SemanticKey,
+    SessionLifecycle, VehicleTelemetry,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
 
 use crate::airplay_info::{EnhancedCarPlayDisplaySpec, SOURCE_VERSION, build_enhanced_airplay_info_bplist};
 use crate::bplist::{PlistValue, decode_bplist, encode_bplist};
 use crate::crypto::{
-    AccessoryIdentity, AirPlayAudioDecryptor, AirPlayScreenDecryptor, EphemeralX25519,
-    HapControlCipher, aes128_ctr_apply, sha1,
+    AccessoryIdentity, AirPlayAudioDecryptor, AirPlayAudioEncryptor, AirPlayScreenDecryptor,
+    EphemeralX25519, HapControlCipher, aes128_ctr_apply, sha1,
 };
 use crate::hid_events::{
     CarPlayTouchTracker, build_force_keyframe_command, build_hid_touch_command,
@@ -41,6 +43,7 @@ use crate::hid_events::{
 };
 use crate::mfi::MfiAuthenticator;
 use crate::pairing::{PairSetupState, PairVerifyState, PairingStore};
+use crate::vehicle_telemetry::{IAP2_PROJECTION_CLIENT_UUID, run_iap2_projection_tunnel};
 use crate::video_stream::run_airplay_screen_stream;
 
 pub const DEFAULT_AIRPLAY_RTSP_PORT: u16 = 7000;
@@ -61,6 +64,7 @@ pub enum CarPlaySessionCommand {
     Key(SemanticKey),
     SetLayout(HeadunitViewportLayout),
     SetDarkMode(bool),
+    MicFrame(MicFrame),
     RequestKeyFrame,
     Disconnect,
 }
@@ -73,6 +77,8 @@ pub struct CarPlayRtspOptions {
     pub port_range: Option<RangeInclusive<u16>>,
     /// Enforce known controller check during `/pair-verify` whenever `pairings` is non-empty.
     pub require_paired_controller: bool,
+    /// Optional live vehicle telemetry channel for CarPlay `type=130` iAP2 projection tunnel.
+    pub telemetry: Option<watch::Receiver<VehicleTelemetry>>,
 }
 
 impl Default for CarPlayRtspOptions {
@@ -82,6 +88,7 @@ impl Default for CarPlayRtspOptions {
             mfi: None,
             port_range: None,
             require_paired_controller: false,
+            telemetry: None,
         }
     }
 }
@@ -305,9 +312,92 @@ struct ActiveStream {
     stream_type: u64,
     scid: u64,
     sample_rate: u32,
+    has_mic: bool,
     last_sample: Arc<AtomicU64>,
     last_ntp: Arc<AtomicU64>,
     task: AbortHandle,
+}
+
+struct MicUplinkState {
+    scid: u64,
+    sock: Arc<UdpSocket>,
+    peer: SocketAddr,
+    encryptor: AirPlayAudioEncryptor,
+}
+
+/// 16-bit extended RTP sequence reorder buffer (max jitter window 8 packets ≈ 170 ms).
+#[derive(Default)]
+struct RtpJitterReorderBuffer {
+    initialized: bool,
+    next_seq: i64,
+    last_raw: u16,
+    last_ext: i64,
+    pending: BTreeMap<i64, (u32, Vec<u8>)>,
+}
+
+impl RtpJitterReorderBuffer {
+    const MAX_JITTER: usize = 8;
+
+    fn push(&mut self, seq: u16, sample: u32, payload: Vec<u8>) -> Vec<(u16, u32, Vec<u8>)> {
+        if !self.initialized {
+            self.initialized = true;
+            self.next_seq = i64::from(seq);
+            self.last_raw = seq;
+            self.last_ext = i64::from(seq);
+        } else {
+            let delta = seq.wrapping_sub(self.last_raw) as i16;
+            self.last_ext += i64::from(delta);
+            self.last_raw = seq;
+        }
+        if self.last_ext < self.next_seq {
+            return Vec::new();
+        }
+        self.pending.insert(self.last_ext, (sample, payload));
+        let mut ready = Vec::new();
+        while let Some(&first_key) = self.pending.keys().next() {
+            if first_key == self.next_seq || self.pending.len() > Self::MAX_JITTER {
+                if let Some((s, data)) = self.pending.remove(&first_key) {
+                    ready.push((first_key as u16, s, data));
+                    self.next_seq = first_key + 1;
+                }
+            } else {
+                break;
+            }
+        }
+        ready
+    }
+}
+
+fn parse_mic_uplink_format(fmt_bits: u64, spf_opt: Option<u64>) -> Option<MicCaptureRequest> {
+    let opus = fmt_bits >= 0x1000_0000;
+    let rate = match fmt_bits {
+        0x0004 => 8_000,
+        0x0010 | 0x1000_0000 => 16_000,
+        0x0040 | 0x2000_0000 => 24_000,
+        0x0100 => 32_000,
+        0x4000 | 0x4000_0000 => 48_000,
+        _ => return None,
+    };
+    let spf = spf_opt.unwrap_or_else(|| u64::from(rate) / if opus { 50 } else { 100 });
+    if spf == 0 || spf > 2880 || (!opus && spf > 1024) {
+        return None;
+    }
+    Some(MicCaptureRequest {
+        sample_rate: rate,
+        samples_per_frame: spf as u16,
+        opus,
+    })
+}
+
+fn audio_role_for_stream(st_type: u64, audio_type: Option<&str>) -> AudioChannelRole {
+    if st_type == 101 {
+        return AudioChannelRole::NavigationTts;
+    }
+    match audio_type {
+        Some("alert") | Some("speechRecognition") => AudioChannelRole::VoicePrompt,
+        Some("telephony") => AudioChannelRole::Telephony,
+        _ => AudioChannelRole::Media,
+    }
 }
 
 /// Handle one connected iPhone AirPlay/CarPlay RTSP control session (`:7000`).
@@ -340,6 +430,7 @@ pub async fn run_carplay_rtsp_session_with_options(
     sink: Arc<dyn ProjectionSink>,
     mut cmd_rx: mpsc::Receiver<CarPlaySessionCommand>,
 ) -> Result<(), RtspError> {
+    let peer_ip = stream.peer_addr().map(|a| a.ip()).unwrap_or(bind_ip);
     let _ = stream.set_nodelay(true);
     display_spec.device_id = identity.device_id.clone();
     display_spec.pi = identity.accessory_id.clone();
@@ -359,6 +450,7 @@ pub async fn run_carplay_rtsp_session_with_options(
     let mut ntp_task: Option<AbortHandle> = None;
     let mut keepalive_task: Option<AbortHandle> = None;
     let mut active_streams: Vec<ActiveStream> = Vec::new();
+    let mut mic_uplink: Option<MicUplinkState> = None;
     let stop_flag = Arc::new(AtomicBool::new(false));
     let mut touch_tracker = CarPlayTouchTracker::new(display_spec.width as u16, display_spec.height as u16);
 
@@ -386,6 +478,12 @@ pub async fn run_carplay_rtsp_session_with_options(
                     }
                     CarPlaySessionCommand::SetDarkMode(dark) => {
                         let _ = event_tx.try_send(build_night_mode_command(dark));
+                    }
+                    CarPlaySessionCommand::MicFrame(frame) => {
+                        if let Some(mic) = mic_uplink.as_mut() {
+                            let pkt = mic.encryptor.encrypt_frame(u32::from(frame.samples), &frame.payload);
+                            let _ = mic.sock.try_send_to(&pkt, mic.peer);
+                        }
                     }
                     CarPlaySessionCommand::RequestKeyFrame => {
                         let _ = event_tx.try_send(build_force_keyframe_command());
@@ -497,6 +595,7 @@ pub async fn run_carplay_rtsp_session_with_options(
                                             stream_type: st_type,
                                             scid: conn_id,
                                             sample_rate: 0,
+                                            has_mic: false,
                                             last_sample: Arc::new(AtomicU64::new(0)),
                                             last_ntp: Arc::new(AtomicU64::new(0)),
                                             task: handle.abort_handle(),
@@ -512,15 +611,16 @@ pub async fn run_carplay_rtsp_session_with_options(
                                         let Ok(ctrl_sock) = bind_udp_in_range(bind_ip, options.port_range.as_ref()).await else {
                                             continue;
                                         };
+                                        let data_sock = Arc::new(data_sock);
                                         let data_port = data_sock.local_addr().map_or(0, |a| a.port());
                                         let ctrl_port = ctrl_sock.local_addr().map_or(0, |a| a.port());
                                         let fmt_bits = plist_u64(dict_find(st_entries, "audioFormat")).unwrap_or(0);
-                                        let (codec, sample_rate, channels) = parse_audio_format(fmt_bits);
-                                        let role = if st_type == 101 {
-                                            AudioChannelRole::NavigationTts
-                                        } else {
-                                            AudioChannelRole::Media
+                                        let audio_type = match dict_find(st_entries, "audioType") {
+                                            Some(PlistValue::String(s)) => Some(s.as_str()),
+                                            _ => None,
                                         };
+                                        let (codec, sample_rate, channels) = parse_audio_format(fmt_bits);
+                                        let role = audio_role_for_stream(st_type, audio_type);
                                         let dec = shared_secret.map(|sec| AirPlayAudioDecryptor::new(&sec, conn_id));
                                         let sink_a = sink.clone();
                                         let last_sample = Arc::new(AtomicU64::new(0));
@@ -534,30 +634,58 @@ pub async fn run_carplay_rtsp_session_with_options(
                                             sample_rate,
                                             channels,
                                         });
+
+                                        // Check if iPhone requested cabin microphone uplink (`type=100`, `input=true`)
+                                        let want_mic = st_type == 100
+                                            && display_spec.supports_microphone
+                                            && plist_bool(dict_find(st_entries, "input"));
+                                        let mut has_mic = false;
+                                        if want_mic
+                                            && let Some(sec) = shared_secret
+                                            && let Some(peer_port) = plist_u64(dict_find(st_entries, "dataPort"))
+                                            && (1024..=65535).contains(&peer_port)
+                                            && let Some(mic_req) = parse_mic_uplink_format(fmt_bits, plist_u64(dict_find(st_entries, "spf")))
+                                        {
+                                            mic_uplink = Some(MicUplinkState {
+                                                scid: conn_id,
+                                                sock: data_sock.clone(),
+                                                peer: SocketAddr::new(peer_ip, peer_port as u16),
+                                                encryptor: AirPlayAudioEncryptor::new(&sec, conn_id),
+                                            });
+                                            sink.on_mic_control(ProtocolKind::CarPlay, Some(mic_req));
+                                            has_mic = true;
+                                            tracing::info!(scid = conn_id, rate = mic_req.sample_rate, spf = mic_req.samples_per_frame, opus = mic_req.opus, "CarPlay cabin mic uplink armed");
+                                        }
+
+                                        let rx_sock = data_sock.clone();
                                         let handle = tokio::spawn(async move {
                                             let _keep_ctrl = ctrl_sock;
                                             let mut pkt = [0u8; 4096];
-                                            while let Ok(n) = data_sock.recv(&mut pkt).await {
+                                            let mut jitter = RtpJitterReorderBuffer::default();
+                                            while let Ok(n) = rx_sock.recv(&mut pkt).await {
                                                 let Some(ref d) = dec else { continue };
                                                 let Ok((seq, sample, plain)) = d.decrypt_rtp(&pkt[..n]) else { continue };
-                                                ls.store(u64::from(sample), Ordering::Relaxed);
-                                                ln.store(ntp_now_u64(), Ordering::Relaxed);
-                                                sink_a.on_audio_frame(AudioFrame {
-                                                    protocol: ProtocolKind::CarPlay,
-                                                    role,
-                                                    codec,
-                                                    sample_rate,
-                                                    channels,
-                                                    sequence: u32::from(seq),
-                                                    timestamp_us: (u64::from(sample) * 1_000_000) / u64::from(sample_rate.max(1)),
-                                                    payload: Bytes::from(plain),
-                                                });
+                                                for (ord_seq, ord_sample, ord_plain) in jitter.push(seq, sample, plain) {
+                                                    ls.store(u64::from(ord_sample), Ordering::Relaxed);
+                                                    ln.store(ntp_now_u64(), Ordering::Relaxed);
+                                                    sink_a.on_audio_frame(AudioFrame {
+                                                        protocol: ProtocolKind::CarPlay,
+                                                        role,
+                                                        codec,
+                                                        sample_rate,
+                                                        channels,
+                                                        sequence: u32::from(ord_seq),
+                                                        timestamp_us: (u64::from(ord_sample) * 1_000_000) / u64::from(sample_rate.max(1)),
+                                                        payload: Bytes::from(ord_plain),
+                                                    });
+                                                }
                                             }
                                         });
                                         active_streams.push(ActiveStream {
                                             stream_type: st_type,
                                             scid: conn_id,
                                             sample_rate,
+                                            has_mic,
                                             last_sample,
                                             last_ntp,
                                             task: handle.abort_handle(),
@@ -568,6 +696,41 @@ pub async fn run_carplay_rtsp_session_with_options(
                                             ("controlPort".into(), PlistValue::Uint(u64::from(ctrl_port))),
                                             ("streamConnectionID".into(), PlistValue::Uint(conn_id)),
                                         ]));
+                                    } else if st_type == 130
+                                        && let Some(sec) = shared_secret
+                                        && let Some(ref telem_rx) = options.telemetry
+                                        && matches!(dict_find(st_entries, "clientTypeUUID"), Some(PlistValue::String(u)) if u.eq_ignore_ascii_case(IAP2_PROJECTION_CLIENT_UUID))
+                                        && let Some(seed) = plist_u64(dict_find(st_entries, "seed"))
+                                        && let Ok(t_listener) = bind_tcp_in_range(bind_ip, options.port_range.as_ref()).await
+                                        && let Ok(t_addr) = t_listener.local_addr()
+                                    {
+                                        let handle = tokio::spawn(run_iap2_projection_tunnel(
+                                            t_listener,
+                                            sec,
+                                            seed,
+                                            display_spec.name.clone(),
+                                            options.mfi.clone(),
+                                            telem_rx.clone(),
+                                            stop_flag.clone(),
+                                        ));
+                                        active_streams.push(ActiveStream {
+                                            stream_type: 130,
+                                            scid: conn_id,
+                                            sample_rate: 0,
+                                            has_mic: false,
+                                            last_sample: Arc::new(AtomicU64::new(0)),
+                                            last_ntp: Arc::new(AtomicU64::new(0)),
+                                            task: handle.abort_handle(),
+                                        });
+                                        let mut r = vec![
+                                            ("type".into(), PlistValue::Uint(130)),
+                                            ("streamID".into(), PlistValue::Uint(1)),
+                                            ("dataPort".into(), PlistValue::Uint(u64::from(t_addr.port()))),
+                                        ];
+                                        if conn_id != 0 {
+                                            r.push(("streamConnectionID".into(), PlistValue::Uint(conn_id)));
+                                        }
+                                        reply_streams.push(PlistValue::Dict(r));
                                     }
                                 }
                                 let body = encode_bplist(&PlistValue::Dict(vec![
@@ -677,9 +840,17 @@ pub async fn run_carplay_rtsp_session_with_options(
                         }
                         ("POST", p) if p.ends_with("/command") => {
                             if let Ok(PlistValue::Dict(ref d)) = decode_bplist(&req.body)
-                                && matches!(dict_find(d, "type"), Some(PlistValue::String(t)) if t == "forceKeyFrame")
+                                && let Some(PlistValue::String(t)) = dict_find(d, "type")
                             {
-                                let _ = event_tx.try_send(build_force_keyframe_command());
+                                match t.as_str() {
+                                    "forceKeyFrame" => {
+                                        let _ = event_tx.try_send(build_force_keyframe_command());
+                                    }
+                                    "requestUI" => {
+                                        sink.on_request_home(ProtocolKind::CarPlay);
+                                    }
+                                    _ => {}
+                                }
                             }
                             build_rtsp_response("200 OK", &req.cseq, None, &[], &[])
                         }
@@ -705,6 +876,10 @@ pub async fn run_carplay_rtsp_session_with_options(
                                             let hit = s.stream_type == st_type && (scid.is_none() || scid == Some(s.scid));
                                             if hit {
                                                 s.task.abort();
+                                                if s.has_mic && mic_uplink.as_ref().is_some_and(|m| m.scid == s.scid) {
+                                                    mic_uplink = None;
+                                                    sink.on_mic_control(ProtocolKind::CarPlay, None);
+                                                }
                                             }
                                             !hit
                                         });
@@ -746,6 +921,9 @@ pub async fn run_carplay_rtsp_session_with_options(
     };
 
     stop_flag.store(true, Ordering::Relaxed);
+    if mic_uplink.take().is_some() {
+        sink.on_mic_control(ProtocolKind::CarPlay, None);
+    }
     if let Some(h) = event_task {
         h.abort();
     }
@@ -865,5 +1043,16 @@ mod tests {
         assert_eq!(parsed.cseq, "7");
         assert_eq!(&parsed.body[..], b"hello");
         assert_eq!(&buf[..], b"EXTRA");
+    }
+
+    #[test]
+    fn rtp_jitter_buffer_reorders_out_of_order_packets_and_wraps() {
+        let mut jb = RtpJitterReorderBuffer::default();
+        assert_eq!(jb.push(65534, 100, vec![1]).len(), 1);
+        assert!(jb.push(0, 300, vec![3]).is_empty()); // arrived before 65535
+        let out = jb.push(65535, 200, vec![2]);
+        assert_eq!(out.len(), 2);
+        assert_eq!((out[0].0, out[0].1, &out[0].2[..]), (65535, 200, &[2][..]));
+        assert_eq!((out[1].0, out[1].1, &out[1].2[..]), (0, 300, &[3][..]));
     }
 }

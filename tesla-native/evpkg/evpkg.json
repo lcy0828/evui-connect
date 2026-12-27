@@ -1,18 +1,21 @@
 {
   "schema": "evuios-evpkg/v2",
   "app_id": "evui.connect",
-  "version": "0.9.3",
+  "version": "0.9.4",
   "name": "EVUI 投屏",
   "author": "EvuiOS",
-  "summary": "车机开热点，原生支持 EVUI、无线 CarPlay 与 CarLife / CarWith 投屏",
+  "summary": "车机原生支持 EVUI、无线 CarPlay 与 CarLife，支持车机导航混音与车内麦克风",
   "icon": "icon.svg",
   "category": "投屏",
   "platform": { "api": 1 },
   "ui": { "entry": "index.html", "driving": "allowed" },
   "native": { "service": "service/run", "root": true },
-  "permissions": { "required": [{ "cap": "root", "reason": "打开车机热点、蓝牙 iAP2 与 mDNS 广播，把投屏窗口显示在屏幕上" }] },
+  "permissions": {
+    "required": [{ "cap": "root", "reason": "打开车机热点、蓝牙 iAP2、mDNS 广播与车机音频/麦克风通道，把投屏窗口显示在屏幕上" }],
+    "optional": [{ "cap": "media_keys", "reason": "投屏时将方向盘滚轮切歌与播放暂停转发给 CarPlay / EVUI / CarLife" }]
+  },
   "store": {
-    "description": "车机自己开 5 GHz 热点，支持 Android EVUI、iPhone 无线 CarPlay（蓝牙 iAP2 + MFi 认证 + mDNS + AirPlay 2 硬件解码）以及 CarLife / CarWith，画面直接显示在车机屏幕上，不经过浏览器。手机上网仍走自己的移动网络，声音默认沿用原车蓝牙。\n\n倒车、摄像头画面出现或读不到挡位时，投屏窗口会自动隐藏；行驶中只占屏幕右侧。",
-    "changelog": "补充完整无线 CarPlay 协议栈（蓝牙 iAP2、MFi 3.0 芯片/证书双通道、mDNS 旁路、SRP-6a 配对、ChaCha20-Poly1305 H.264/HEVC 解密与多点触控）"
+    "description": "车机原生投屏引擎，支持 Android EVUI、iPhone 无线 CarPlay（板载 MFi 3.0 + 蓝牙 iAP2 + mDNS 旁路 + AirPlay 2 硬件解码 + 车机 EV 电量/车速透传）以及 CarLife / CarWith，复用独立「车机热点」。\n\n支持原车蓝牙声音或车机直出混音（导航播报自动压低原车音乐混音 + 车内麦克风 Siri 语音）；倒车、摄像头画面出现或读不到挡位时投屏自动隐藏。",
+    "changelog": "新增车机 PipeWire/ALSA 独立音频输出与导航混音、车内麦克风（plug:speechrec）Siri 上行、CarPlay EV 电量/车速 iAP2 透传、EVUI OEM 返回图标、EVUI 日夜模式同步与方向盘媒体键桥接"
   }
 }

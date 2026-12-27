@@ -567,6 +567,7 @@ mod e2e_tests {
                 mfi: Some(mfi_srv),
                 port_range: None,
                 require_paired_controller: true,
+                telemetry: None,
             };
             run_carplay_rtsp_session_with_options(
                 sock,

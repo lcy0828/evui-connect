@@ -25,4 +25,5 @@ pub mod mfi;
 pub mod pairing;
 pub mod rtsp;
 pub mod tlv8;
+pub mod vehicle_telemetry;
 pub mod video_stream;

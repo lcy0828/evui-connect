@@ -33,6 +33,8 @@ struct StoredState {
     silent_by_choice: Vec<String>,
     /// What was searched for, with the app it was searched in; most recent first.
     searches: Vec<(String, String)>,
+    /// Persisted audio routing preference (`Some(true)` = CabinPipeWire, `Some(false)` = BluetoothSafe).
+    cabin_audio: Option<bool>,
 }
 
 pub struct DeviceStore {
@@ -88,6 +90,17 @@ impl DeviceStore {
     pub fn set_prefers_split(&mut self, split: bool) {
         if self.state.prefers_split != split {
             self.state.prefers_split = split;
+            self.save();
+        }
+    }
+
+    pub fn cabin_audio(&self) -> Option<bool> {
+        self.state.cabin_audio
+    }
+
+    pub fn set_cabin_audio(&mut self, enabled: bool) {
+        if self.state.cabin_audio != Some(enabled) {
+            self.state.cabin_audio = Some(enabled);
             self.save();
         }
     }

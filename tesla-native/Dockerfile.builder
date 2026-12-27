@@ -17,6 +17,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     file \
     libavcodec-dev \
     libavutil-dev \
+    libswresample-dev \
+    libasound2-dev \
+    libopus-dev \
     libva-dev \
     libx11-dev \
     libxext-dev \

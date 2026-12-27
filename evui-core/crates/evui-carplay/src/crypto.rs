@@ -680,6 +680,132 @@ impl AirPlayAudioDecryptor {
     }
 }
 
+/// AirPlay CarPlay Microphone Uplink (`type=100`, `input=true`, car -> iPhone) RTP AEAD encryptor.
+///
+/// Key derivation:
+/// `key = HKDF-SHA512(shared_secret, "DataStream-Salt" + decimal(streamConnectionID), "DataStream-Input-Encryption-Key", 32)`
+pub struct AirPlayAudioEncryptor {
+    key: [u8; 32],
+    seq: u16,
+    sample_ts: u32,
+    ssrc: u32,
+    counter: u64,
+}
+
+impl AirPlayAudioEncryptor {
+    pub fn new(shared_secret: &[u8; 32], stream_connection_id: u64) -> Self {
+        let salt = format!("DataStream-Salt{stream_connection_id}");
+        let key = hkdf_sha512(
+            shared_secret,
+            salt.as_bytes(),
+            b"DataStream-Input-Encryption-Key",
+        );
+        let seed = random_bytes::<12>().unwrap_or([0x5A; 12]);
+        let ssrc = u32::from_le_bytes([seed[0], seed[1], seed[2], seed[3]]);
+        let counter = u64::from_le_bytes([
+            seed[4], seed[5], seed[6], seed[7], seed[8], seed[9], seed[10], seed[11],
+        ]);
+        Self { key, seq: 0, sample_ts: 0, ssrc, counter }
+    }
+
+    /// Encrypt one microphone frame (Opus or big-endian LPCM) into `[12B RTP][ciphertext+tag][8B nonce]`.
+    pub fn encrypt_frame(&mut self, samples: u32, payload: &[u8]) -> Vec<u8> {
+        let mut hdr = [0u8; 12];
+        hdr[0] = 0x80;
+        hdr[1] = 0x60;
+        hdr[2..4].copy_from_slice(&self.seq.to_be_bytes());
+        hdr[4..8].copy_from_slice(&self.sample_ts.to_be_bytes());
+        hdr[8..12].copy_from_slice(&self.ssrc.to_be_bytes());
+        let nonce8 = self.counter.to_le_bytes();
+        self.seq = self.seq.wrapping_add(1);
+        self.sample_ts = self.sample_ts.wrapping_add(samples);
+        self.counter = self.counter.wrapping_add(1);
+        let sealed = chacha20_poly1305_seal_64(&self.key, &nonce8, &hdr[4..12], payload);
+        let mut out = Vec::with_capacity(12 + sealed.len() + 8);
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(&sealed);
+        out.extend_from_slice(&nonce8);
+        out
+    }
+
+    #[cfg(test)]
+    pub fn decrypt_for_test(&self, datagram: &[u8]) -> Result<(u16, u32, Vec<u8>), CryptoError> {
+        if datagram.len() < 12 + 16 + 8 {
+            return Err(CryptoError::AeadAuthFailed);
+        }
+        let seq = u16::from_be_bytes([datagram[2], datagram[3]]);
+        let sample = u32::from_be_bytes([datagram[4], datagram[5], datagram[6], datagram[7]]);
+        let aad = &datagram[4..12];
+        let nonce8: [u8; 8] = datagram[datagram.len() - 8..].try_into().unwrap();
+        let ct = &datagram[12..datagram.len() - 8];
+        let plain = chacha20_poly1305_open_64(&self.key, &nonce8, aad, ct)?;
+        Ok((seq, sample, plain))
+    }
+}
+
+/// Bidirectional ChaCha20-Poly1305 framed cipher for CarPlay `type=130` encrypted TCP data streams
+/// (e.g. iAP2 Vehicle Status & Motion projection tunnel).
+pub struct HapDataStreamCipher {
+    read_key: [u8; 32],
+    write_key: [u8; 32],
+    read_nonce: u64,
+    write_nonce: u64,
+    rx_buf: BytesMut,
+}
+
+impl HapDataStreamCipher {
+    /// Accessory side: phone->car uses `Output-Encryption-Key`, car->phone uses `Input-Encryption-Key`.
+    pub fn for_accessory(shared_secret: &[u8; 32], seed: u64) -> Self {
+        let salt = format!("DataStream-Salt{seed}");
+        let read_key = hkdf_sha512(shared_secret, salt.as_bytes(), b"DataStream-Output-Encryption-Key");
+        let write_key = hkdf_sha512(shared_secret, salt.as_bytes(), b"DataStream-Input-Encryption-Key");
+        Self { read_key, write_key, read_nonce: 0, write_nonce: 0, rx_buf: BytesMut::with_capacity(4096) }
+    }
+
+    #[cfg(test)]
+    pub fn for_controller(shared_secret: &[u8; 32], seed: u64) -> Self {
+        let salt = format!("DataStream-Salt{seed}");
+        let write_key = hkdf_sha512(shared_secret, salt.as_bytes(), b"DataStream-Output-Encryption-Key");
+        let read_key = hkdf_sha512(shared_secret, salt.as_bytes(), b"DataStream-Input-Encryption-Key");
+        Self { read_key, write_key, read_nonce: 0, write_nonce: 0, rx_buf: BytesMut::with_capacity(4096) }
+    }
+
+    pub fn encrypt_bytes(&mut self, plaintext: &[u8]) -> Bytes {
+        let mut out = BytesMut::with_capacity(plaintext.len() + 32);
+        for chunk in plaintext.chunks(1024) {
+            let aad = (chunk.len() as u16).to_le_bytes();
+            let nonce8 = self.write_nonce.to_le_bytes();
+            self.write_nonce = self.write_nonce.wrapping_add(1);
+            let sealed = chacha20_poly1305_seal_64(&self.write_key, &nonce8, &aad, chunk);
+            out.put_slice(&aad);
+            out.put_slice(&sealed);
+        }
+        out.freeze()
+    }
+
+    pub fn feed_ciphertext(&mut self, data: &[u8]) -> Result<Bytes, CryptoError> {
+        self.rx_buf.extend_from_slice(data);
+        let mut out = BytesMut::new();
+        loop {
+            if self.rx_buf.len() < 2 {
+                break;
+            }
+            let block_len = u16::from_le_bytes([self.rx_buf[0], self.rx_buf[1]]) as usize;
+            let total = 2 + block_len + 16;
+            if self.rx_buf.len() < total {
+                break;
+            }
+            let aad = [self.rx_buf[0], self.rx_buf[1]];
+            let frame = self.rx_buf.split_to(total);
+            let nonce8 = self.read_nonce.to_le_bytes();
+            self.read_nonce = self.read_nonce.wrapping_add(1);
+            let plain = chacha20_poly1305_open_64(&self.read_key, &nonce8, &aad, &frame[2..])?;
+            out.extend_from_slice(&plain);
+        }
+        Ok(out.freeze())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -727,6 +853,19 @@ mod tests {
         let pkt = audio.encrypt_rtp(7, 48000, 0x1234_5678, [1, 2, 3, 4, 5, 6, 7, 8], b"aac-frame");
         let (seq, sample, plain) = audio.decrypt_rtp(&pkt).unwrap();
         assert_eq!((seq, sample, plain.as_slice()), (7, 48000, b"aac-frame".as_slice()));
+
+        let mut mic = AirPlayAudioEncryptor::new(&secret, 777);
+        let up1 = mic.encrypt_frame(480, b"opus-siri-1");
+        let up2 = mic.encrypt_frame(480, b"opus-siri-2");
+        assert_eq!(mic.decrypt_for_test(&up1).unwrap(), (0, 0, b"opus-siri-1".to_vec()));
+        assert_eq!(mic.decrypt_for_test(&up2).unwrap(), (1, 480, b"opus-siri-2".to_vec()));
+
+        let mut acc_t = HapDataStreamCipher::for_accessory(&secret, 9001);
+        let mut ctl_t = HapDataStreamCipher::for_controller(&secret, 9001);
+        let c2a = ctl_t.encrypt_bytes(b"hello-from-iphone");
+        assert_eq!(&acc_t.feed_ciphertext(&c2a).unwrap()[..], b"hello-from-iphone");
+        let a2c = acc_t.encrypt_bytes(b"hello-from-tesla");
+        assert_eq!(&ctl_t.feed_ciphertext(&a2c).unwrap()[..], b"hello-from-tesla");
     }
 
     #[test]

@@ -15,8 +15,8 @@ use evui_carplay::crypto::AccessoryIdentity;
 use evui_carplay::mfi::MfiAuthenticator;
 use evui_carplay::pairing::PairingStore;
 use evui_carplay::rtsp::{CarPlayRtspOptions, CarPlaySessionCommand, run_carplay_rtsp_session_with_options};
-use evui_media_bus::{HeadunitViewportLayout, LinkHealth, ProtocolKind, SessionLifecycle, TextEditor, TouchPhase, VehicleGear, VehicleStateSnapshot};
-use evui_proto::{EvuiProtoError, ImeCommand, EvuiSessionConfig, EvuiSessionEnd, now_epoch_ms, run_evui_session};
+use evui_media_bus::{HeadunitViewportLayout, LinkHealth, ProtocolKind, SessionLifecycle, TextEditor, TouchPhase, VehicleGear, VehicleStateSnapshot, VehicleTelemetry};
+use evui_proto::{EvuiClientCommand, EvuiProtoError, EvuiSessionConfig, EvuiSessionEnd, ImeCommand, now_epoch_ms, run_evui_session};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
 use tokio::task::AbortHandle;
@@ -24,8 +24,8 @@ use tokio::time::Instant;
 
 use crate::AudioRoutingPolicy;
 use crate::carplay_bt::{CarPlayBtControl, CarPlayBtStatus};
-use crate::fanout::{ClientEvent, Fanout};
-use crate::ipc::{IpcRole, PresenterInboundEvent, SURFACE_EDGE, SURFACE_FULL, SURFACE_KEYBOARD, SURFACE_OVERLAY, encode_layout_ipc, encode_ui_surface_ipc, encode_window_ipc};
+use crate::fanout::{ClientEvent, Fanout, PacketKind};
+use crate::ipc::{IpcRole, PresenterInboundEvent, SURFACE_EDGE, SURFACE_FULL, SURFACE_KEYBOARD, SURFACE_OVERLAY, encode_audio_stop_ipc, encode_layout_ipc, encode_mic_control_ipc, encode_ui_surface_ipc, encode_window_ipc};
 use crate::keyboard::{Key, Keyboard, KeyboardView, Stage};
 use crate::link_scan::{FoundPhone, Scan};
 use crate::session::{Router, SessionCommands, SessionEnd, SessionEvent, SessionId, SessionSink};
@@ -174,6 +174,7 @@ pub struct Hub {
     failure: Option<Failure>,
 
     vehicle: VehicleStateSnapshot,
+    telemetry_tx: watch::Sender<VehicleTelemetry>,
     full_width_at: Option<Instant>,
     plugin_attached: bool,
     /// The presenter sees the screen of a phone held upright.
@@ -217,6 +218,7 @@ pub struct Hub {
 impl Hub {
     pub fn new(cfg: HubConfig, store: DeviceStore, fanout: Arc<Fanout>, router: Arc<Router>, busy: watch::Sender<bool>) -> Self {
         let (session_tx, session_rx) = mpsc::unbounded_channel();
+        let (telemetry_tx, _) = watch::channel(VehicleTelemetry::default());
         Self {
             cfg,
             store,
@@ -234,6 +236,7 @@ impl Hub {
             active: None,
             failure: None,
             vehicle: decide(None, HeadunitViewportLayout::FullWidth),
+            telemetry_tx,
             full_width_at: None,
             plugin_attached: false,
             upright: false,
@@ -374,7 +377,7 @@ impl Hub {
             router: self.router.clone(),
             fanout: self.fanout.clone(),
             events: self.session_tx.clone(),
-            audio_policy: self.cfg.audio_policy,
+            audio_policy: self.effective_audio_policy(),
             showed_picture: AtomicBool::new(false),
         });
         tokio::task::spawn_blocking(crate::pinyin::warm_up);
@@ -398,6 +401,7 @@ impl Hub {
             }
             _ => {
                 let (tx, rx) = mpsc::channel(256);
+                let _ = tx.try_send(EvuiClientCommand::SetDarkMode(self.vehicle.dark_mode));
                 self.router.activate(id, SessionCommands::Evui(tx));
                 let cfg = EvuiSessionConfig {
                     ws_url: format!("ws://{ip}:{}/ws/signal", phone.signal_port),
@@ -439,20 +443,25 @@ impl Hub {
         let (tx, rx) = mpsc::channel(256);
         let _ = tx.try_send(CarPlaySessionCommand::SetDarkMode(self.vehicle.dark_mode));
         self.router.activate(id, SessionCommands::CarPlay(tx));
+        let audio_policy = self.effective_audio_policy();
         let sink = Arc::new(SessionSink {
             id,
             router: self.router.clone(),
             fanout: self.fanout.clone(),
             events: self.session_tx.clone(),
-            audio_policy: self.cfg.audio_policy,
+            audio_policy,
             showed_picture: AtomicBool::new(false),
         });
+        let right_hand_drive = self.cfg.car.borrow().as_ref().is_some_and(|r| r.right_hand_drive);
+        let cabin_audio = audio_policy == AudioRoutingPolicy::CabinPipeWire;
         let spec = EnhancedCarPlayDisplaySpec {
             device_id: self.cfg.carplay_identity.device_id.clone(),
             pi: self.cfg.carplay_identity.accessory_id.clone(),
             pk_hex: Some(self.cfg.carplay_identity.public_key_hex()),
             bt_mac: self.cfg.carplay_bt_mac.borrow().clone(),
-            bluetooth_audio_passthrough: self.cfg.audio_policy == AudioRoutingPolicy::BluetoothSafe,
+            bluetooth_audio_passthrough: !cabin_audio,
+            supports_microphone: cabin_audio,
+            right_hand_drive,
             initial_layout: self.vehicle.layout,
             parked_video_enabled: self.vehicle.parked_video_allowed(),
             ..EnhancedCarPlayDisplaySpec::default()
@@ -462,6 +471,7 @@ impl Hub {
             mfi: self.cfg.carplay_mfi.clone(),
             port_range: self.cfg.carplay_port_range.clone(),
             require_paired_controller: true,
+            telemetry: Some(self.telemetry_tx.subscribe()),
         };
         let identity = self.cfg.carplay_identity.clone();
         let local = sock.local_addr().map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |a| a.ip());
@@ -548,6 +558,10 @@ impl Hub {
                 };
                 self.store.remember(phone);
             }
+            SessionEvent::RequestHome => self.on_action(UiAction::Minimize),
+            SessionEvent::MicControl(req) => {
+                self.fanout.publish(PacketKind::Audio, encode_mic_control_ipc(req));
+            }
             SessionEvent::Ended(end) => self.on_ended(end),
         }
     }
@@ -610,6 +624,7 @@ impl Hub {
     fn release_session(&mut self) {
         self.cfg.carplay_airplay_active.store(false, Ordering::Release);
         self.router.deactivate();
+        self.fanout.publish(PacketKind::Audio, encode_audio_stop_ipc());
         self.fanout.clear_video();
         self.bar_until = None;
         self.hint_until = None;
@@ -679,6 +694,7 @@ impl Hub {
                     self.apply_car();
                 }
                 PresenterInboundEvent::VideoDone { .. } => {} // Counted where the pictures are sent.
+                PresenterInboundEvent::MicFrame(frame) => self.router.mic_frame(frame),
                 PresenterInboundEvent::Key(k) => self.router.key(k),
                 PresenterInboundEvent::RequestKeyFrame => self.router.request_keyframe(),
                 PresenterInboundEvent::VehicleState(v) if role == IpcRole::VehiclePlugin => self.on_vehicle(v),
@@ -699,6 +715,13 @@ impl Hub {
     }
 
     fn apply_car(&mut self) {
+        if let Some(reading) = self.cfg.car.borrow().as_ref() {
+            self.telemetry_tx.send_if_modified(|cur| {
+                let changed = *cur != reading.telemetry;
+                *cur = reading.telemetry;
+                changed
+            });
+        }
         // The plugin sits inside the car's own UI and knows more.
         if !self.plugin_attached {
             // Turned sideways it may have the whole width again at once: the car did not change.
@@ -750,6 +773,18 @@ impl Hub {
             }
             Request::RestoreStockBt => {
                 let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::RestoreStockBt);
+                return;
+            }
+            Request::SetAudioMode(mode) => {
+                match mode.as_str() {
+                    "cabin_pipewire" | "cabin-pipewire" => self.store.set_cabin_audio(true),
+                    "bluetooth_safe" | "bluetooth-safe" => self.store.set_cabin_audio(false),
+                    _ => {}
+                }
+                return;
+            }
+            Request::Key(k) => {
+                self.router.key(k);
                 return;
             }
             Request::Hide => UiAction::Minimize,
@@ -967,11 +1002,19 @@ impl Hub {
         self.cfg.car.borrow().as_ref().map_or_else(Sound::default, |r| r.sound)
     }
 
+    fn effective_audio_policy(&self) -> AudioRoutingPolicy {
+        match self.store.cabin_audio() {
+            Some(true) => AudioRoutingPolicy::CabinPipeWire,
+            Some(false) => AudioRoutingPolicy::BluetoothSafe,
+            None => self.cfg.audio_policy,
+        }
+    }
+
     /// Why the phone on the screen is not heard in the car, as far as that is certain.
     fn silence(&self) -> Option<Silence> {
         let active = self.active.as_ref().filter(|a| a.phase == Phase::Playing)?;
         match active.phone.protocol {
-            ProtocolKind::CarPlay if self.cfg.audio_policy == AudioRoutingPolicy::CabinPipeWire => None,
+            ProtocolKind::CarPlay | ProtocolKind::Evui if self.effective_audio_policy() == AudioRoutingPolicy::CabinPipeWire => None,
             _ if active.muted => Some(Silence::Muted),
             _ => match (self.bluetooth(), self.sound()) {
                 (Bluetooth::Off, _) => Some(Silence::OnThePhone),
@@ -1373,6 +1416,10 @@ impl Hub {
             stage: bt.active_stage.clone(),
             detail: bt.detail.clone(),
         });
+        let audio_mode = match self.effective_audio_policy() {
+            AudioRoutingPolicy::CabinPipeWire => "cabin_pipewire",
+            AudioRoutingPolicy::BluetoothSafe => "bluetooth_safe",
+        };
         AppStatus {
             state: match (blind, playing) {
                 (true, _) => AppState::Error,
@@ -1380,6 +1427,7 @@ impl Hub {
                 (false, false) => AppState::Ready,
             },
             message,
+            audio_mode,
             hotspot: (&*self.cfg.hotspot.borrow()).into(),
             phone: PhoneInfo {
                 name: self.active.as_ref().map(|a| a.phone.name.clone()).unwrap_or_default(),

@@ -30,6 +30,7 @@
 
 #include "driving_layout_policy.hpp"
 #include "picture_fit.hpp"
+#include "tesla_audio.hpp"
 
 extern "C" {
 #include <libavcodec/avcodec.h>
@@ -46,6 +47,7 @@ constexpr uint32_t kMaxPayload = 16 * 1024 * 1024; // A 4K BGRA surface does not
 
 constexpr uint8_t kMsgVideoConfig = 0x01;
 constexpr uint8_t kMsgVideoFrame = 0x02;
+constexpr uint8_t kMsgAudioFrame = 0x03;
 constexpr uint8_t kMsgHello = 0x10;
 constexpr uint8_t kMsgTouchEvent = 0x11;
 constexpr uint8_t kMsgRequestKeyframe = 0x14;
@@ -56,8 +58,10 @@ constexpr uint8_t kMsgTabMoved = 0x18;
 constexpr uint8_t kMsgKeyboardTouch = 0x19;
 constexpr uint8_t kMsgVideoDone = 0x1A;
 constexpr uint8_t kMsgUpright = 0x1B;
+constexpr uint8_t kMsgMicFrame = 0x1C;
 constexpr uint8_t kMsgUiSurface = 0x20;
 constexpr uint8_t kMsgLayout = 0x21;
+constexpr uint8_t kMsgAudioControl = 0x22;
 
 constexpr uint8_t kRolePresenter = 1;
 constexpr uint8_t kSurfaceFull = 0;
@@ -130,11 +134,13 @@ public:
     }
 
     void close() {
+        std::lock_guard<std::mutex> lock(send_mu_);
         if (fd_ >= 0) ::close(fd_);
         fd_ = -1;
     }
 
     bool send(uint8_t kind, const std::vector<uint8_t>& body) {
+        std::lock_guard<std::mutex> lock(send_mu_);
         if (fd_ < 0) return false;
         std::vector<uint8_t> pkt;
         pkt.reserve(kHeaderBytes + body.size());
@@ -147,7 +153,8 @@ public:
             ssize_t n = ::send(fd_, pkt.data() + off, pkt.size() - off, MSG_NOSIGNAL);
             if (n < 0 && errno == EINTR) continue;
             if (n <= 0) {
-                close();
+                ::close(fd_);
+                fd_ = -1;
                 return false;
             }
             off += size_t(n);
@@ -212,6 +219,7 @@ private:
     int fd_ = -1;
     std::vector<uint8_t> in_;
     size_t consumed_ = 0;
+    std::mutex send_mu_;
 };
 
 /// A window showing a daemon-drawn BGRA bitmap. Keeps a copy to answer Expose events.
@@ -601,7 +609,20 @@ private:
 class Presenter {
 public:
     Presenter(Display* dpy, const char* sock_path, evui::tesla::ViewportRect rect)
-        : dpy_(dpy), link_(sock_path), rect_(rect), win_(create_window(rect)), decoder_(dpy, win_) {
+        : dpy_(dpy),
+          link_(sock_path),
+          rect_(rect),
+          win_(create_window(rect)),
+          decoder_(dpy, win_),
+          mic_([this](uint16_t samples, bool opus, const uint8_t* data, size_t len) {
+              std::vector<uint8_t> body;
+              body.reserve(4 + len);
+              put_be16(body, samples);
+              body.push_back(uint8_t(opus ? 1 : 0));
+              body.push_back(0);
+              body.insert(body.end(), data, data + len);
+              link_.send(kMsgMicFrame, body);
+          }) {
         full_.attach(dpy_, win_);
         XSetWindowAttributes attrs{};
         attrs.event_mask = ExposureMask | ButtonPressMask | ButtonReleaseMask | Button1MotionMask;
@@ -616,7 +637,11 @@ public:
         std::fprintf(stderr, "[evui-presenter] touch input: %s\n", multi ? "multitouch" : "single pointer");
     }
 
-    ~Presenter() { XDestroyWindow(dpy_, win_); }
+    ~Presenter() {
+        mic_.stop();
+        audio_.stop_all();
+        XDestroyWindow(dpy_, win_);
+    }
 
     void run() {
         int64_t next_attempt = 0;
@@ -726,6 +751,24 @@ private:
                     // The daemon sends the next frames only as fast as these answers come back.
                     link_.send(kMsgVideoDone, {uint8_t(len > 12 && on_video(body + 12, len - 12))});
                     break;
+                case kMsgAudioFrame:
+                    if (len > 8) {
+                        audio_.feed(flags, read_be32(body), body + 8, len - 8);
+                    }
+                    break;
+                case kMsgAudioControl:
+                    if (len >= 1) {
+                        const uint8_t action = body[0];
+                        if (action == 0) {
+                            mic_.stop();
+                            audio_.stop_all();
+                        } else if (action == 1 && len >= 8) {
+                            mic_.start(read_be32(body + 1), read_be16(body + 5), body[7] != 0);
+                        } else if (action == 2) {
+                            mic_.stop();
+                        }
+                    }
+                    break;
                 case kMsgUiSurface:
                     if (len >= 4) on_ui_surface(flags, read_be16(body), read_be16(body + 2), body + 4, len - 4);
                     break;
@@ -742,7 +785,11 @@ private:
                     break;
             }
         }
-        if (!alive) link_.close();
+        if (!alive) {
+            mic_.stop();
+            audio_.stop_all();
+            link_.close();
+        }
     }
 
     /// Returns whether the picture went to the screen.
@@ -1092,6 +1139,8 @@ private:
     Window edge_win_ = None;
     Window keyboard_win_ = None;
     VideoDecoder decoder_;
+    evui::tesla::TeslaAudioEngine audio_;
+    evui::tesla::TeslaMicCapture mic_;
     UiSurface full_;
     UiSurface overlay_;
     UiSurface edge_;
@@ -1140,18 +1189,26 @@ int main(int argc, char** argv) {
     const char* sock_path = "/run/evui-tesla-presenter.sock";
     auto rect = evui::tesla::kFullWidthRect;
     bool check_only = false;
+    bool check_audio = false;
+    bool check_mic = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--version") || !std::strcmp(argv[i], "-V")) {
-            std::printf("0.2.0 (qtcar_gui_build_id=%s)\n", EVUI_QTCAR_GUI_BUILD_ID);
+            std::printf("0.3.0 (qtcar_gui_build_id=%s)\n", EVUI_QTCAR_GUI_BUILD_ID);
             return 0;
         } else if (!std::strcmp(argv[i], "--check-vaapi")) {
             check_only = true;
+        } else if (!std::strcmp(argv[i], "--check-audio")) {
+            check_audio = true;
+        } else if (!std::strcmp(argv[i], "--check-mic")) {
+            check_mic = true;
         } else if (!std::strcmp(argv[i], "--ipc-socket") && i + 1 < argc) {
             sock_path = argv[++i];
         } else if (!std::strcmp(argv[i], "--split")) {
             rect = evui::tesla::kRightSplitRect;
         }
     }
+    if (check_audio) return evui::tesla::TeslaAudioEngine::self_test();
+    if (check_mic) return evui::tesla::TeslaMicCapture::self_test();
 
     struct sigaction sa{};
     sa.sa_handler = [](int) { g_stop = 1; };

@@ -41,6 +41,8 @@ pub struct EnhancedCarPlayDisplaySpec {
     pub supports_microphone: bool,
     pub parked_video_enabled: bool,
     pub right_hand_drive: bool,
+    /// Optional CarPlay Home/Dock OEM icon label (e.g. `"EVUI"`). When set, advertises `oemIconVisible` + `oemIcons`.
+    pub oem_icon_label: Option<String>,
     pub features: u64,
 }
 
@@ -65,9 +67,97 @@ impl Default for EnhancedCarPlayDisplaySpec {
             supports_microphone: false,
             parked_video_enabled: false,
             right_hand_drive: false,
+            oem_icon_label: Some("EVUI".to_owned()),
             features: CARPLAY_FEATURES,
         }
     }
+}
+
+/// Generate a compact, valid 120×120 2-bit indexed-palette PNG (~3.8 KB) for the CarPlay OEM icon (`EVUI`).
+pub fn build_evui_oem_icon_png() -> Vec<u8> {
+    const W: usize = 120;
+    const H: usize = 120;
+    const ROW_BYTES: usize = W / 4; // 4 pixels per byte (2-bit palette)
+    let mut raw = Vec::with_capacity(H * (1 + ROW_BYTES));
+    for y in 0..H {
+        raw.push(0); // PNG filter type 0 (None)
+        let dy = y as i32 - (H as i32 / 2);
+        for bx in 0..ROW_BYTES {
+            let mut packed = 0u8;
+            for sub in 0..4 {
+                let x = bx * 4 + sub;
+                let dx = x as i32 - (W as i32 / 2);
+                let r2 = dx * dx + dy * dy;
+                // Palette: 0 = cockpit slate (#121722), 1 = EVUI blue (#3482FF), 2 = white core (#F4F7FC)
+                let idx: u8 = if (1444..=2116).contains(&r2) {
+                    1
+                } else if r2 <= 324 {
+                    2
+                } else {
+                    0
+                };
+                packed |= idx << (6 - sub * 2);
+            }
+            raw.push(packed);
+        }
+    }
+    let mut zlib = Vec::with_capacity(raw.len() + 16);
+    zlib.push(0x78);
+    zlib.push(0x01);
+    let len = raw.len() as u16;
+    zlib.push(1); // final stored block (< 65535 bytes)
+    zlib.extend_from_slice(&len.to_le_bytes());
+    zlib.extend_from_slice(&(!len).to_le_bytes());
+    zlib.extend_from_slice(&raw);
+    zlib.extend_from_slice(&adler32(&raw).to_be_bytes());
+
+    let mut png = Vec::with_capacity(zlib.len() + 96);
+    png.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]);
+    let mut ihdr = [0u8; 13];
+    ihdr[0..4].copy_from_slice(&(W as u32).to_be_bytes());
+    ihdr[4..8].copy_from_slice(&(H as u32).to_be_bytes());
+    ihdr[8] = 2; // 2-bit palette depth
+    ihdr[9] = 3; // indexed color
+    append_png_chunk(&mut png, b"IHDR", &ihdr);
+    let plte: [u8; 9] = [
+        0x12, 0x17, 0x22, // 0: slate
+        0x34, 0x82, 0xFF, // 1: EVUI blue
+        0xF4, 0xF7, 0xFC, // 2: white
+    ];
+    append_png_chunk(&mut png, b"PLTE", &plte);
+    append_png_chunk(&mut png, b"IDAT", &zlib);
+    append_png_chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+fn adler32(data: &[u8]) -> u32 {
+    let mut s1: u32 = 1;
+    let mut s2: u32 = 0;
+    for &b in data {
+        s1 = (s1 + u32::from(b)) % 65521;
+        s2 = (s2 + s1) % 65521;
+    }
+    (s2 << 16) | s1
+}
+
+fn crc32(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xFFFF_FFFF;
+    for &b in data {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            crc = if (crc & 1) != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+        }
+    }
+    !crc
+}
+
+fn append_png_chunk(out: &mut Vec<u8>, kind: &[u8; 4], body: &[u8]) {
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    let start = out.len();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    let c = crc32(&out[start..]);
+    out.extend_from_slice(&c.to_be_bytes());
 }
 
 /// Format 64-bit CarPlay `features` for Bonjour TXT (`"0x{low32}[,0x{high32}]"`).
@@ -333,6 +423,21 @@ pub fn build_enhanced_airplay_info_bplist(spec: &EnhancedCarPlayDisplaySpec) -> 
             PlistValue::Dict(vec![("supportsAirPlayVideo".into(), PlistValue::Bool(true))]),
         ));
     }
+    if let Some(label) = &spec.oem_icon_label
+        && !label.is_empty()
+    {
+        root.push(("oemIconVisible".into(), PlistValue::Bool(true)));
+        root.push(("oemIconLabel".into(), PlistValue::String(label.clone())));
+        root.push((
+            "oemIcons".into(),
+            PlistValue::Array(vec![PlistValue::Dict(vec![
+                ("widthPixels".into(), PlistValue::Uint(120)),
+                ("heightPixels".into(), PlistValue::Uint(120)),
+                ("prerendered".into(), PlistValue::Bool(true)),
+                ("imageData".into(), PlistValue::Data(build_evui_oem_icon_png())),
+            ])]),
+        ));
+    }
 
     encode_bplist(&PlistValue::Dict(root))
 }
@@ -359,6 +464,9 @@ mod tests {
         assert!(entries.iter().any(|(k, _)| k == "modes"));
         assert!(entries.iter().any(|(k, _)| k == "hevcInfo"));
         assert!(entries.iter().any(|(k, _)| k == "bluetoothIDs"));
+        assert!(entries.iter().any(|(k, _)| k == "oemIconVisible"));
+        assert!(entries.iter().any(|(k, _)| k == "oemIcons"));
+        assert!(build_evui_oem_icon_png().starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]));
         // Default bluetooth_audio_passthrough omits audioFormats so iPhone stays on Tesla BT audio.
         assert!(!entries.iter().any(|(k, _)| k == "audioFormats"));
 

@@ -50,10 +50,10 @@ target_compile_definitions(evui_tesla_headers INTERFACE
 option(EVUI_BUILD_LINUX_PRESENTER "Build Linux X11 + VA-API hardware presenter & QtCar plugin" OFF)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux" AND EVUI_BUILD_LINUX_PRESENTER)
     find_package(PkgConfig REQUIRED)
-    pkg_check_modules(PRESENTER_DEPS REQUIRED IMPORTED_TARGET x11 xext libva libva-x11 libavcodec libavutil)
+    pkg_check_modules(PRESENTER_DEPS REQUIRED IMPORTED_TARGET x11 xext libva libva-x11 libavcodec libavutil libswresample alsa opus)
 
     add_executable(evui-tesla-presenter presenter/evui_vaapi_presenter.cpp)
-    target_link_libraries(evui-tesla-presenter PRIVATE evui_tesla_headers PkgConfig::PRESENTER_DEPS dl)
+    target_link_libraries(evui-tesla-presenter PRIVATE evui_tesla_headers PkgConfig::PRESENTER_DEPS dl pthread)
     target_link_options(evui-tesla-presenter PRIVATE -static-libstdc++ -static-libgcc)
 
     # `libEvuiQtCarView.so`: In-process QtCar 6-scenario view & steering-wheel bridge (`LoadPlugin` ABI).

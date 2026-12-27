@@ -124,9 +124,10 @@ pub enum SemanticKey {
     VoiceLongAssistant,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum VehicleGear {
+    #[default]
     Unknown,
     Park,
     Reverse,
@@ -156,6 +157,33 @@ impl HeadunitViewportLayout {
             Self::FullWidth => Some((1920, 1040)),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct VehicleTelemetry {
+    pub gear: VehicleGear,
+    pub speed_mps: Option<f32>,
+    pub soc_percent: Option<f32>,
+    pub rated_range_km: Option<f32>,
+    pub energy_wh: Option<f32>,
+    pub capacity_wh: Option<f32>,
+    pub charging: Option<bool>,
+    pub outside_c: Option<f32>,
+    pub inside_c: Option<f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MicCaptureRequest {
+    pub sample_rate: u32,
+    pub samples_per_frame: u16,
+    pub opus: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct MicFrame {
+    pub samples: u16,
+    pub opus: bool,
+    pub payload: Bytes,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -278,6 +306,10 @@ pub trait ProjectionSink: Send + Sync {
     fn playback(&self) -> Option<Playback> {
         None
     }
+    /// CarPlay OEM icon tapped (`requestUI`) — minimize/return to car UI.
+    fn on_request_home(&self, _protocol: ProtocolKind) {}
+    /// CarPlay Siri/telephony requested cabin microphone capture (`Some`) or stopped it (`None`).
+    fn on_mic_control(&self, _protocol: ProtocolKind, _req: Option<MicCaptureRequest>) {}
 }
 
 #[derive(Debug, Error)]

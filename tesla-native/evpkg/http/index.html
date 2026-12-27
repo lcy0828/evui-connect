@@ -27,9 +27,10 @@
   #phones .evui-card { display: flex; align-items: center; gap: 20px; }
   #phones b { font-size: 22px; font-weight: 600; }
   #carplay { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; }
-  #carplay h3 { margin: 0; font-size: 22px; font-weight: 600; }
-  #carplay p { margin: 6px 0 0; font-size: 17px; line-height: 1.5; color: var(--evui-muted); }
+  #carplay h3, #audio-card h3 { margin: 0; font-size: 22px; font-weight: 600; }
+  #carplay p, #audio-card p { margin: 6px 0 0; font-size: 17px; line-height: 1.5; color: var(--evui-muted); }
   #carplay .meta { display: flex; flex-wrap: wrap; gap: 10px 18px; margin-top: 8px; font-size: 15px; color: var(--evui-muted); }
+  #audio-card { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; }
   .sure { background: #d93a30 !important; color: #fff !important; }
   [hidden] { display: none !important; }
   @media (max-width: 760px) { .hero { grid-template-columns: 1fr; } figure { width: 100%; max-width: 280px; margin: 0 auto; } }
@@ -59,6 +60,14 @@
       <div id="cp-meta" class="meta"></div>
     </div>
     <div id="cp-actions"></div>
+  </section>
+
+  <section id="audio-card" class="evui-card" hidden aria-label="声音与车内麦克风">
+    <div class="evui-grow">
+      <h3 id="audio-title">声音输出</h3>
+      <p id="audio-detail" class="evui-muted"></p>
+    </div>
+    <div id="audio-actions"></div>
   </section>
 
   <footer id="more" class="evui-row evui-wrap" hidden>
@@ -108,7 +117,7 @@ function show({ running, reason, status }) {
     ? s.page || { title: '正在启动', body: '车机热点马上就好。' }
     : { title: '投屏没有运行', body: s.state === 'unsupported' ? s.message : reason || '启动后会打开车机热点，手机就能扫码连接。', buttons: [{ label: '启动', primary: true, action: 'start' }] };
   const minutes = page.since_ms ? Math.floor((Date.now() - page.since_ms) / 60000) : 0;
-  const now = JSON.stringify([running, page, hotspot, cp, minutes, busy, asking]);
+  const now = JSON.stringify([running, page, hotspot, cp, s.audio_mode, minutes, busy, asking]);
   if (now === shown) return;
   shown = now;
 
@@ -159,6 +168,21 @@ function show({ running, reason, status }) {
     $('cp-actions').replaceChildren(...cpButtons);
     $('cp-actions').hidden = !cpButtons.length;
   }
+  const audioMode = s.audio_mode || 'bluetooth_safe';
+  $('audio-card').hidden = !running;
+  if (running) {
+    const isCabin = audioMode === 'cabin_pipewire';
+    $('audio-title').textContent = isCabin ? '声音输出：车机直出混音（含车内麦克风）' : '声音输出：原车蓝牙';
+    $('audio-detail').textContent = isCabin
+      ? '导航播报走车机独立提示通道（与原车音乐混音），媒体走 mediaserver，CarPlay Siri 使用车顶麦克风。下次连接生效。'
+      : '声音与语音走手机到原车蓝牙。切换为“车机直出混音”后，听原车音乐也能听到手机导航播报，并使用车内麦克风。';
+    $('audio-actions').replaceChildren(button({
+      label: isCabin ? '切回原车蓝牙' : '开启车机直出混音',
+      primary: !isCabin,
+      request: { do: 'set_audio_mode', phone: isCabin ? 'bluetooth_safe' : 'cabin_pipewire' },
+    }));
+  }
+  syncMediaKeys(running && s.state === 'projecting');
   $('more').hidden = !running;
   $('restart').disabled = $('stop').disabled = busy;
 }
@@ -191,6 +215,21 @@ async function control(action) {
 }
 $('stop').onclick = () => control('stop');
 $('restart').onclick = () => control('restart');
+/* 投屏中认领 EvuiOS 方向盘媒体键，将切歌/暂停转发给 CarPlay / EVUI / CarLife。 */
+let mediaKeysClaimed = false;
+function syncMediaKeys(want) {
+  if (typeof evuios === 'undefined' || mediaKeysClaimed === want) return;
+  mediaKeysClaimed = want;
+  evuios.call('media.keys.claim', { active: want }).catch(() => { mediaKeysClaimed = false; });
+}
+if (typeof evuios !== 'undefined' && typeof evuios.on === 'function') {
+  const keyMap = { next: 'media-next', prev: 'media-previous', play_pause: 'media-play-pause' };
+  evuios.on('media.key', ({ key }) => {
+    const mapped = keyMap[key];
+    if (mapped) send({ do: 'key', phone: mapped });
+  });
+}
+
 /* 投屏程序知道这一页开着，就把屏幕右边的标签缩到最窄，不挡这里的按钮。90 秒没有消息就当作已经关了。 */
 const seen = (open) => evuios.call('files.write', { path: 'page.json', base64: btoa(JSON.stringify({ open })) }).catch(() => {});
 document.addEventListener('visibilitychange', () => { seen(!document.hidden); refresh(); });

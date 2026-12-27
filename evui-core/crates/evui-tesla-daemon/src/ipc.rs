@@ -5,8 +5,9 @@
 
 use bytes::{BufMut, Bytes, BytesMut};
 use evui_media_bus::{
-    AudioFrame, EncodedVideoFrame, HeadunitViewportLayout, NormalizedTouch, SemanticKey,
-    TouchPhase, VehicleGear, VehicleStateSnapshot, VideoCodecKind, VideoStreamConfig,
+    AudioChannelRole, AudioCodecKind, AudioFrame, EncodedVideoFrame, HeadunitViewportLayout,
+    MicCaptureRequest, MicFrame, NormalizedTouch, SemanticKey, TouchPhase, VehicleGear,
+    VehicleStateSnapshot, VideoCodecKind, VideoStreamConfig,
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -25,6 +26,10 @@ pub const IPC_MSG_UI_SURFACE: u8 = 0x20;
 /// For the presenter 1 and 2 come with the colour for what the picture leaves free (r, g, b), and with the screen row the
 /// grip is centred on (u16). The flag `STILL` says that the phone does not answer and the picture is an old one.
 pub const IPC_MSG_LAYOUT: u8 = 0x21;
+/// Daemon to presenter audio/microphone lifecycle control:
+/// `[action:u8]` where `0 = stop all audio playback`, `1 = start cabin mic capture [rate:u32, spf:u16, opus:u8]`,
+/// `2 = stop cabin mic capture`.
+pub const IPC_MSG_AUDIO_CONTROL: u8 = 0x22;
 const STILL: u8 = 1;
 
 /// First message of every client: 1 = presenter (receives media and UI), 2 = QtCar plugin (control only).
@@ -48,6 +53,8 @@ pub const IPC_MSG_KEYBOARD_TOUCH: u8 = 0x19;
 pub const IPC_MSG_VIDEO_DONE: u8 = 0x1A;
 /// Presenter to daemon, one byte: whether the picture is that of a phone held upright.
 pub const IPC_MSG_UPRIGHT: u8 = 0x1B;
+/// Presenter to daemon cabin microphone frame: `[samples:u16 BE, opus:u8, reserved:u8, payload...]`.
+pub const IPC_MSG_MIC_FRAME: u8 = 0x1C;
 
 pub const SURFACE_FULL: u8 = 0;
 /// Notes, at the top right. Over a picture that stands still, in the middle of it.
@@ -84,6 +91,7 @@ pub enum PresenterInboundEvent {
     RequestKeyFrame,
     VideoDone { shown: bool },
     Upright(bool),
+    MicFrame(MicFrame),
 }
 
 pub fn encode_video_config_ipc(cfg: &VideoStreamConfig) -> Bytes {
@@ -124,15 +132,67 @@ pub fn encode_video_frame_ipc(frame: &EncodedVideoFrame) -> Bytes {
 pub fn encode_audio_frame_ipc(frame: &AudioFrame) -> Bytes {
     let body_len = 8 + frame.payload.len();
     let mut buf = BytesMut::with_capacity(IPC_HEADER_BYTES + body_len);
+    let codec_bits: u8 = match frame.codec {
+        AudioCodecKind::PcmS16Le => 0,
+        AudioCodecKind::PcmS16Be => 1,
+        AudioCodecKind::AacLc => 2,
+        AudioCodecKind::Opus => 3,
+    };
+    let role_bits: u8 = match frame.role {
+        AudioChannelRole::Media => 0,
+        AudioChannelRole::NavigationTts => 1,
+        AudioChannelRole::VoicePrompt => 2,
+        AudioChannelRole::Telephony => 3,
+    };
+    let flags = (codec_bits << 4) | (role_bits << 2) | (frame.channels & 0x03);
     buf.put_u32(IPC_MAGIC);
     buf.put_u8(IPC_MSG_AUDIO_FRAME);
-    buf.put_u8(frame.channels);
+    buf.put_u8(flags);
     buf.put_u16(0);
     buf.put_u32(body_len as u32);
     buf.put_u32(frame.sample_rate);
     buf.put_u32(frame.sequence);
     buf.put_slice(&frame.payload);
     buf.freeze()
+}
+
+pub fn encode_audio_stop_ipc() -> Bytes {
+    let mut buf = BytesMut::with_capacity(IPC_HEADER_BYTES + 1);
+    buf.put_u32(IPC_MAGIC);
+    buf.put_u8(IPC_MSG_AUDIO_CONTROL);
+    buf.put_u8(0);
+    buf.put_u16(0);
+    buf.put_u32(1);
+    buf.put_u8(0);
+    buf.freeze()
+}
+
+pub fn encode_mic_control_ipc(req: Option<MicCaptureRequest>) -> Bytes {
+    match req {
+        Some(r) => {
+            let mut buf = BytesMut::with_capacity(IPC_HEADER_BYTES + 8);
+            buf.put_u32(IPC_MAGIC);
+            buf.put_u8(IPC_MSG_AUDIO_CONTROL);
+            buf.put_u8(1);
+            buf.put_u16(0);
+            buf.put_u32(8);
+            buf.put_u8(1);
+            buf.put_u32(r.sample_rate);
+            buf.put_u16(r.samples_per_frame);
+            buf.put_u8(u8::from(r.opus));
+            buf.freeze()
+        }
+        None => {
+            let mut buf = BytesMut::with_capacity(IPC_HEADER_BYTES + 1);
+            buf.put_u32(IPC_MAGIC);
+            buf.put_u8(IPC_MSG_AUDIO_CONTROL);
+            buf.put_u8(2);
+            buf.put_u16(0);
+            buf.put_u32(1);
+            buf.put_u8(2);
+            buf.freeze()
+        }
+    }
 }
 
 /// `pixels` is premultiplied BGRA, row by row without padding. An empty slice hides the surface.
@@ -204,7 +264,8 @@ pub async fn read_presenter_event<R: AsyncRead + Unpin>(
     let kind = hdr[4];
     let flags = hdr[5];
     let len = u32::from_be_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
-    if len > 1024 {
+    let max_len = if kind == IPC_MSG_MIC_FRAME { 8192 } else { 1024 };
+    if len > max_len {
         return Err(IpcError::InvalidFrame("inbound control event too large"));
     }
     let mut body = vec![0u8; len];
@@ -296,6 +357,11 @@ pub async fn read_presenter_event<R: AsyncRead + Unpin>(
         IPC_MSG_REQUEST_KEYFRAME => Ok(PresenterInboundEvent::RequestKeyFrame),
         IPC_MSG_UPRIGHT => Ok(PresenterInboundEvent::Upright(body.first() == Some(&1))),
         IPC_MSG_VIDEO_DONE => Ok(PresenterInboundEvent::VideoDone { shown: body.first() == Some(&1) }),
+        IPC_MSG_MIC_FRAME if body.len() >= 4 => Ok(PresenterInboundEvent::MicFrame(MicFrame {
+            samples: be16(0),
+            opus: body[2] != 0,
+            payload: Bytes::copy_from_slice(&body[4..]),
+        })),
         _ => Err(IpcError::InvalidFrame("unknown presenter event type")),
     }
 }
@@ -325,5 +391,49 @@ mod tests {
         assert!(vs.dark_mode);
         assert!(vs.park_assist_active);
         assert!(vs.requires_cluster_visibility());
+    }
+
+    #[tokio::test]
+    async fn encodes_audio_codec_role_and_decodes_mic_frames() {
+        let frame = AudioFrame {
+            protocol: evui_media_bus::ProtocolKind::CarPlay,
+            role: AudioChannelRole::NavigationTts,
+            codec: AudioCodecKind::Opus,
+            sample_rate: 48_000,
+            channels: 1,
+            sequence: 42,
+            timestamp_us: 0,
+            payload: Bytes::from_static(b"opus"),
+        };
+        let encoded = encode_audio_frame_ipc(&frame);
+        // flags = (Opus=3 << 4) | (NavigationTts=1 << 2) | (ch=1) = 0x35
+        assert_eq!(encoded[4], IPC_MSG_AUDIO_FRAME);
+        assert_eq!(encoded[5], 0x35);
+
+        let mic_start = encode_mic_control_ipc(Some(MicCaptureRequest {
+            sample_rate: 24_000,
+            samples_per_frame: 480,
+            opus: true,
+        }));
+        assert_eq!(mic_start[4], IPC_MSG_AUDIO_CONTROL);
+        assert_eq!(mic_start[12], 1);
+
+        let mut wire = BytesMut::new();
+        wire.put_u32(IPC_MAGIC);
+        wire.put_u8(IPC_MSG_MIC_FRAME);
+        wire.put_u8(0);
+        wire.put_u16(0);
+        wire.put_u32(8);
+        wire.put_u16(480);
+        wire.put_u8(1);
+        wire.put_u8(0);
+        wire.put_slice(b"siri");
+        let mut slice = &wire[..];
+        let PresenterInboundEvent::MicFrame(mf) = read_presenter_event(&mut slice).await.unwrap() else {
+            panic!("expected MicFrame");
+        };
+        assert_eq!(mf.samples, 480);
+        assert!(mf.opus);
+        assert_eq!(&mf.payload[..], b"siri");
     }
 }

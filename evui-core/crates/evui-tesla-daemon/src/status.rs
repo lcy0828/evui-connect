@@ -3,6 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use evui_media_bus::SemanticKey;
 use qrcodegen::{QrCode, QrCodeEcc};
 use serde::{Deserialize, Serialize};
 
@@ -34,6 +35,7 @@ pub struct CarPlayInfo {
 pub struct AppStatus {
     pub state: AppState,
     pub message: String,
+    pub audio_mode: &'static str,
     pub hotspot: HotspotInfo,
     pub phone: PhoneInfo,
     pub page: Page,
@@ -88,6 +90,8 @@ pub enum Request {
     Forget(String),
     EnableCarplayBt,
     RestoreStockBt,
+    SetAudioMode(String),
+    Key(SemanticKey),
 }
 
 impl Request {

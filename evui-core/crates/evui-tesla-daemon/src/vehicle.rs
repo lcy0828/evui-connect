@@ -6,7 +6,7 @@
 
 use std::time::Duration;
 
-use evui_media_bus::{HeadunitViewportLayout, VehicleGear, VehicleStateSnapshot};
+use evui_media_bus::{HeadunitViewportLayout, VehicleGear, VehicleStateSnapshot, VehicleTelemetry};
 use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use zbus::Connection;
@@ -77,7 +77,7 @@ pub enum Bluetooth {
     On(String),
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct CarReading {
     pub gear: VehicleGear,
     /// A picture the window would cover, wherever the window is.
@@ -89,8 +89,10 @@ pub struct CarReading {
     /// Something on the left of the screen the driver has to see.
     pub warning: bool,
     pub dark_mode: bool,
+    pub right_hand_drive: bool,
     pub bluetooth: Bluetooth,
     pub sound: Sound,
+    pub telemetry: VehicleTelemetry,
 }
 
 /// Where the window may be. `preferred` is the driver's choice from the floating menu.
@@ -119,7 +121,15 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>) {
     let mut tick = interval(POLL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut bus = None;
-    let mut slow = Slow { warning: false, dark_mode: true, blind_spot_on_the_left: false, bluetooth: Bluetooth::Unknown, sound: Sound::default() };
+    let mut slow = Slow {
+        warning: false,
+        dark_mode: true,
+        right_hand_drive: false,
+        blind_spot_on_the_left: false,
+        bluetooth: Bluetooth::Unknown,
+        sound: Sound::default(),
+        telemetry: VehicleTelemetry::default(),
+    };
     let mut round = 0;
     let mut answered = Instant::now();
     let mut reported = false;
@@ -169,25 +179,99 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>) {
 struct Slow {
     warning: bool,
     dark_mode: bool,
+    right_hand_drive: bool,
     blind_spot_on_the_left: bool,
     bluetooth: Bluetooth,
     sound: Sound,
+    telemetry: VehicleTelemetry,
+}
+
+async fn optional_f32(bus: &Connection, name: &str) -> Option<f32> {
+    read(bus, name).await.ok()?.trim().parse::<f32>().ok().filter(|v| v.is_finite())
+}
+
+async fn optional_bool(bus: &Connection, name: &str) -> Option<bool> {
+    let raw = read(bus, name).await.ok()?;
+    let trimmed = raw.trim();
+    if trimmed.eq_ignore_ascii_case("true") || trimmed == "1" {
+        Some(true)
+    } else if trimmed.eq_ignore_ascii_case("false") || trimmed == "0" {
+        Some(false)
+    } else {
+        None
+    }
 }
 
 async fn slow_values(bus: &Connection) -> zbus::Result<Slow> {
     let [a, b, c, d, e] = WARNINGS.map(|name| flag(bus, name));
     // Not every software version has to know this one, so a failure only means "unknown".
     let positions = async { Ok(read(bus, BLIND_SPOT_POSITIONS).await.unwrap_or_default()) };
+    let hands_on = async {
+        let state = read(bus, "DAS_autopilotHandsOnState").await.ok().and_then(|v| v.trim().parse::<i32>().ok());
+        Ok(matches!(state, Some(3..=7 | 9..=10)))
+    };
+    let dark_mode_fut = async {
+        if let Some(day) = optional_bool(bus, "GUI_dayMode").await {
+            Ok(!day)
+        } else if let Some(night) = optional_bool(bus, "VAPI_isNighttime").await {
+            Ok(night)
+        } else {
+            Ok(true)
+        }
+    };
+    let rhd_fut = async { Ok(optional_bool(bus, "VAPI_rightHandDrive").await.unwrap_or(false)) };
+    let telemetry_fut = async {
+        let (soc, rated_mi, charging, full_kwh, buf_kwh, cur_kwh, out_c, in_c, in_valid) = tokio::join!(
+            optional_f32(bus, "VAPI_usableBatteryLevel"),
+            optional_f32(bus, "VAPI_ratedRange"),
+            optional_bool(bus, "VAPI_isCharging"),
+            optional_f32(bus, "VAPI_fullPackEnergykWh"),
+            optional_f32(bus, "VAPI_energyBufferkWh"),
+            optional_f32(bus, "VAPI_currentEnergykWh"),
+            optional_f32(bus, "HVAC_outsideTemp"),
+            optional_f32(bus, "HVAC_insideTemp"),
+            optional_bool(bus, "HVAC_insideTempValid"),
+        );
+        let (energy_wh, capacity_wh) = match (full_kwh, buf_kwh) {
+            (Some(full), Some(buf)) if buf >= 0.0 && buf < full && full <= 300.0 => {
+                let cap = Some((full - buf) * 1000.0);
+                let energy = cur_kwh
+                    .filter(|&cur| cur >= 0.0 && cur <= full)
+                    .map(|cur| (cur - buf).max(0.0) * 1000.0);
+                (energy, cap)
+            }
+            _ => (None, None),
+        };
+        Ok(VehicleTelemetry {
+            gear: VehicleGear::Unknown,
+            speed_mps: None,
+            soc_percent: soc.filter(|&s| (0.0..=100.0).contains(&s)),
+            rated_range_km: rated_mi.filter(|&m| m >= 0.0).map(|m| m * 1.609344),
+            energy_wh,
+            capacity_wh,
+            charging,
+            outside_c: out_c,
+            inside_c: if in_valid == Some(true) { in_c } else { None },
+        })
+    };
     let sound = async {
         let bluetooth = bluetooth(bus).await;
         let sound = if matches!(bluetooth, Bluetooth::On(_)) { sound(bus).await } else { Sound::default() };
         Ok((bluetooth, sound))
     };
-    let (a, b, c, d, e, day, positions, (bluetooth, sound)) =
-        tokio::try_join!(a, b, c, d, e, flag(bus, "GUI_dayMode"), positions, sound)?;
+    let (a, b, c, d, e, hands, dark_mode, right_hand_drive, positions, telemetry, (bluetooth, sound)) =
+        tokio::try_join!(a, b, c, d, e, hands_on, dark_mode_fut, rhd_fut, positions, telemetry_fut, sound)?;
     static SEEN: std::sync::Once = std::sync::Once::new();
     SEEN.call_once(|| tracing::info!("blind spot picture position: {positions:?}"));
-    Ok(Slow { warning: a || b || c || d || e, dark_mode: !day, blind_spot_on_the_left: on_the_left(&positions), bluetooth, sound })
+    Ok(Slow {
+        warning: a || b || c || d || e || hands,
+        dark_mode,
+        right_hand_drive,
+        blind_spot_on_the_left: on_the_left(&positions),
+        bluetooth,
+        sound,
+        telemetry,
+    })
 }
 
 /// Only a nicety: no answer here must not take the gear with it.
@@ -255,18 +339,31 @@ async fn fast_values(bus: &Connection, slow: &Slow) -> zbus::Result<CarReading> 
     let strip = async { Ok(read(bus, GEAR_STRIP).await.unwrap_or_default()) };
     // No answer is not a "no".
     let power = async { Ok(read(bus, DRIVE_POWER).await.unwrap_or_default()) };
-    let (gear, power, a, b, blind_spot, strip) = tokio::try_join!(read(bus, "VAPI_shiftState"), power, a, b, flag(bus, BLIND_SPOT), strip)?;
+    let speed = async {
+        Ok(optional_f32(bus, "VAPI_vehicleSpeed")
+            .await
+            .filter(|&mph| (0.0..=250.0).contains(&mph))
+            .map(|mph| mph * 0.44704))
+    };
+    let (gear, power, a, b, blind_spot, strip, speed_mps) =
+        tokio::try_join!(read(bus, "VAPI_shiftState"), power, a, b, flag(bus, BLIND_SPOT), strip, speed)?;
     static SEEN: std::sync::Once = std::sync::Once::new();
     SEEN.call_once(|| tracing::info!("gear strip: {strip:?}"));
+    let resolved_gear = gear_with(&gear, &power);
+    let mut telemetry = slow.telemetry;
+    telemetry.gear = resolved_gear;
+    telemetry.speed_mps = speed_mps;
     Ok(CarReading {
-        gear: gear_with(&gear, &power),
+        gear: resolved_gear,
         camera_showing: a || b || (blind_spot && !slow.blind_spot_on_the_left),
         camera_on_the_left: blind_spot && slow.blind_spot_on_the_left,
         gear_strip: is_true(&strip),
         warning: slow.warning,
         dark_mode: slow.dark_mode,
+        right_hand_drive: slow.right_hand_drive,
         bluetooth: slow.bluetooth.clone(),
         sound: slow.sound,
+        telemetry,
     })
 }
 
@@ -322,7 +419,18 @@ mod tests {
     use HeadunitViewportLayout::{FullWidth, Hidden, RightSplit};
 
     fn car(gear: &str) -> CarReading {
-        CarReading { gear: parse_gear(gear), camera_showing: false, camera_on_the_left: false, gear_strip: false, warning: false, dark_mode: false, bluetooth: Bluetooth::Unknown, sound: Sound::default() }
+        CarReading {
+            gear: parse_gear(gear),
+            camera_showing: false,
+            camera_on_the_left: false,
+            gear_strip: false,
+            warning: false,
+            dark_mode: false,
+            right_hand_drive: false,
+            bluetooth: Bluetooth::Unknown,
+            sound: Sound::default(),
+            telemetry: VehicleTelemetry::default(),
+        }
     }
 
     #[test]

@@ -201,6 +201,7 @@ impl ComponentManifest {
                 "native-workspace-shell-v1".to_owned(),
                 "stream-state-v1".to_owned(),
                 "audio-output-state-v1".to_owned(),
+                "display-appearance-v1".to_owned(),
                 "phone-confirmation-v1".to_owned(),
             ],
         }
@@ -253,6 +254,12 @@ pub enum OutboundControlMessage {
         protocol_version: u8,
         pixel_width: u32,
         pixel_height: u32,
+        sent_at_ms: u64,
+    },
+    #[serde(rename_all = "camelCase")]
+    DisplayAppearance {
+        protocol_version: u8,
+        dark_mode: bool,
         sent_at_ms: u64,
     },
     #[serde(rename_all = "camelCase")]
@@ -449,6 +456,7 @@ pub enum EvuiClientCommand {
     AndroidKeyCode(u16),
     Typing(ImeCommand),
     SetViewport { width: u32, height: u32 },
+    SetDarkMode(bool),
     RequestKeyFrame,
     Disconnect,
 }
@@ -611,6 +619,8 @@ pub async fn run_evui_session(
     let mut audio_announced = false;
     let mut paired = false;
     let mut hears = false;
+    let mut takes_appearance = false;
+    let mut pending_dark_mode: Option<bool> = None;
     let mut listening = String::new();
     let mut end = EvuiSessionEnd::LinkLost;
     let mut last_received = tokio::time::Instant::now();
@@ -778,6 +788,17 @@ pub async fn run_evui_session(
                         };
                         write.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
                     }
+                    EvuiClientCommand::SetDarkMode(dark_mode) => {
+                        pending_dark_mode = Some(dark_mode);
+                        if paired && takes_appearance {
+                            let msg = OutboundControlMessage::DisplayAppearance {
+                                protocol_version: PROTOCOL_VERSION,
+                                dark_mode,
+                                sent_at_ms: phone_now_ms(),
+                            };
+                            write.send(Message::Text(serde_json::to_string(&msg)?.into())).await?;
+                        }
+                    }
                     EvuiClientCommand::RequestKeyFrame => {
                         let msg = OutboundControlMessage::RequestKeyFrame {
                             protocol_version: PROTOCOL_VERSION,
@@ -879,6 +900,7 @@ pub async fn run_evui_session(
                                     paired = true;
                                     takes_stats = component.capabilities.iter().any(|c| c == "receiver-stats-v1");
                                     hears = component.capabilities.iter().any(|c| c == "voice-input-v1");
+                                    takes_appearance = component.capabilities.iter().any(|c| c == "display-appearance-v1");
                                     if let Some(tok) = session_token {
                                         on_new_token(tok);
                                     }
@@ -890,6 +912,14 @@ pub async fn run_evui_session(
                                         sent_at_ms: phone_now_ms(),
                                     };
                                     write.send(Message::Text(serde_json::to_string(&pref)?.into())).await?;
+                                    if takes_appearance && let Some(dark_mode) = pending_dark_mode {
+                                        let app = OutboundControlMessage::DisplayAppearance {
+                                            protocol_version: PROTOCOL_VERSION,
+                                            dark_mode,
+                                            sent_at_ms: phone_now_ms(),
+                                        };
+                                        write.send(Message::Text(serde_json::to_string(&app)?.into())).await?;
+                                    }
                                     sink.on_lifecycle(ProtocolKind::Evui, SessionLifecycle::Streaming);
                                 }
                                 InboundControlMessage::StreamConfig { codec, width, height, fps, display_form, pane } => {
