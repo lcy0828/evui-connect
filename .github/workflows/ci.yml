@@ -1,0 +1,63 @@
+name: EVUI Connect CI
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  audit-and-test:
+    name: Hygiene Audit, Rust Tests & C++ Policy Tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Security & Hygiene Audit
+        run: |
+          python3 - <<'PY'
+          import os, re, subprocess
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          local_path_re = re.compile(rb"/Users/[A-Za-z0-9_.-]+")
+          key_re = re.compile(rb"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+          for f in files:
+              base = os.path.basename(f)
+              assert not base.startswith("._"), f"AppleDouble committed: {f}"
+              assert base != ".DS_Store", f".DS_Store committed: {f}"
+              assert not f.endswith((".key", ".secret", ".pem")), f"Secret file committed: {f}"
+              if os.path.isfile(f) and os.path.getsize(f) < 5 * 1024 * 1024:
+                  data = open(f, "rb").read()
+                  assert not key_re.search(data), f"Private key found in: {f}"
+                  assert not local_path_re.search(data), f"Hardcoded local /Users/ path in: {f}"
+          print(f"HYGIENE_AUDIT_PASS ({len(files)} files)")
+          PY
+
+      - name: Lint Shell & Python Scripts
+        run: |
+          for sh in tesla-native/scripts/*.sh tesla-native/scripts/car/*.sh tesla-native/evpkg/service/run; do
+            [ -f "$sh" ] || continue
+            bash -n "$sh"
+          done
+          python3 -m py_compile \
+            evui-core/tools/build_pinyin_dict.py \
+            tesla-native/preview/build.py \
+            tesla-native/scripts/verify_300_12_offsets.py \
+            tesla-native/scripts/verify_qtcar_plugin_abi.py
+
+      - name: Install Rust & CMake Dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends cmake ninja-build g++
+          rustup toolchain install stable --profile minimal
+
+      - name: Run Rust Workspace Tests (evui-core)
+        working-directory: evui-core
+        run: cargo test --workspace --locked
+
+      - name: Run C++ Driving Layout & Picture Fit Tests (tesla-native)
+        working-directory: tesla-native
+        run: |
+          cmake -S . -B build/host -G Ninja -DEVUI_BUILD_LINUX_PRESENTER=OFF -DBUILD_TESTING=ON
+          cmake --build build/host
+          ctest --test-dir build/host --output-on-failure

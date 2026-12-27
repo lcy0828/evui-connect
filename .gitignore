@@ -1,0 +1,12 @@
+.DS_Store
+._*
+*.key
+*.secret
+*.pem
+*.p12
+*.pfx
+__pycache__/
+*.pyc
+/evui-core/target/
+/tesla-native/build/
+/tesla-native/dist/

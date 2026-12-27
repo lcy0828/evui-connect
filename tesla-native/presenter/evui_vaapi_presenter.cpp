@@ -1,0 +1,1179 @@
+// Shows what `evui-tesla-daemon` sends: H.264/HEVC through VA-API, and daemon-drawn UI bitmaps while there is no
+// video. Returns touches. Owns no state worth keeping, so it can restart or lose the daemon at any time.
+//
+// Windows: `EVUIView` holds video or the full-size UI. Its children hold the grip and what it opens at the left edge, notes
+// at the top right (in the middle while the picture stands still), and the keyboard at the bottom.
+
+#if defined(__linux__)
+
+#include <X11/Xatom.h>
+#include <X11/Xlib.h>
+#include <X11/Xutil.h>
+#include <X11/extensions/XInput2.h>
+#include <X11/extensions/shape.h>
+#include <algorithm>
+#include <array>
+#include <cerrno>
+#include <chrono>
+#include <csignal>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <dlfcn.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
+#include <utility>
+#include <vector>
+
+#include "driving_layout_policy.hpp"
+#include "picture_fit.hpp"
+
+extern "C" {
+#include <libavcodec/avcodec.h>
+#include <libavutil/hwcontext.h>
+#include <libavutil/hwcontext_vaapi.h>
+#include <va/va_x11.h>
+}
+
+namespace {
+
+constexpr uint32_t kIpcMagic = 0x45565549U; // "EVUI"
+constexpr size_t kHeaderBytes = 12;
+constexpr uint32_t kMaxPayload = 16 * 1024 * 1024; // A 4K BGRA surface does not occur; 1920x1200 needs 9.2 MB.
+
+constexpr uint8_t kMsgVideoConfig = 0x01;
+constexpr uint8_t kMsgVideoFrame = 0x02;
+constexpr uint8_t kMsgHello = 0x10;
+constexpr uint8_t kMsgTouchEvent = 0x11;
+constexpr uint8_t kMsgRequestKeyframe = 0x14;
+constexpr uint8_t kMsgUiTap = 0x15;
+constexpr uint8_t kMsgWindowSize = 0x16;
+constexpr uint8_t kMsgUiPull = 0x17;
+constexpr uint8_t kMsgTabMoved = 0x18;
+constexpr uint8_t kMsgKeyboardTouch = 0x19;
+constexpr uint8_t kMsgVideoDone = 0x1A;
+constexpr uint8_t kMsgUpright = 0x1B;
+constexpr uint8_t kMsgUiSurface = 0x20;
+constexpr uint8_t kMsgLayout = 0x21;
+
+constexpr uint8_t kRolePresenter = 1;
+constexpr uint8_t kSurfaceFull = 0;
+constexpr uint8_t kSurfaceOverlay = 1;
+constexpr uint8_t kSurfaceKeyboard = 2;
+constexpr uint8_t kSurfaceEdge = 3;
+
+constexpr uint8_t kStill = 1; // A flag of `kMsgLayout`.
+
+enum TouchPhase : uint8_t { kDown = 0, kMove = 1, kUp = 2, kCancel = 3 };
+
+volatile std::sig_atomic_t g_stop = 0;
+
+uint32_t read_be32(const uint8_t* p) {
+    return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | uint32_t(p[3]);
+}
+
+uint16_t read_be16(const uint8_t* p) { return uint16_t((uint16_t(p[0]) << 8) | uint16_t(p[1])); }
+
+void put_be16(std::vector<uint8_t>& out, uint16_t v) {
+    out.push_back(uint8_t(v >> 8));
+    out.push_back(uint8_t(v));
+}
+
+void put_be32(std::vector<uint8_t>& out, uint32_t v) {
+    put_be16(out, uint16_t(v >> 16));
+    put_be16(out, uint16_t(v));
+}
+
+void put_be_float(std::vector<uint8_t>& out, float v) {
+    uint32_t bits = 0;
+    std::memcpy(&bits, &v, 4);
+    put_be32(out, bits);
+}
+
+int64_t monotonic_ms() {
+    using namespace std::chrono;
+    return duration_cast<milliseconds>(steady_clock::now().time_since_epoch()).count();
+}
+
+uint64_t wall_ms() {
+    using namespace std::chrono;
+    return uint64_t(duration_cast<milliseconds>(system_clock::now().time_since_epoch()).count());
+}
+
+/// Connection to the daemon. Reads never block: a half-received frame stays buffered until the rest arrives, so
+/// touches keep flowing even when the daemon stalls.
+class DaemonLink {
+public:
+    explicit DaemonLink(const char* path) : path_(path) {}
+    ~DaemonLink() { close(); }
+
+    int fd() const { return fd_; }
+    bool connected() const { return fd_ >= 0; }
+
+    bool try_connect() {
+        int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+        if (fd < 0) return false;
+        sockaddr_un addr{};
+        addr.sun_family = AF_UNIX;
+        std::strncpy(addr.sun_path, path_, sizeof(addr.sun_path) - 1);
+        if (::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
+            ::close(fd);
+            return false;
+        }
+        fd_ = fd;
+        in_.clear();
+        consumed_ = 0;
+        return send(kMsgHello, {kRolePresenter});
+    }
+
+    void close() {
+        if (fd_ >= 0) ::close(fd_);
+        fd_ = -1;
+    }
+
+    bool send(uint8_t kind, const std::vector<uint8_t>& body) {
+        if (fd_ < 0) return false;
+        std::vector<uint8_t> pkt;
+        pkt.reserve(kHeaderBytes + body.size());
+        put_be32(pkt, kIpcMagic);
+        pkt.insert(pkt.end(), {kind, 0, 0, 0});
+        put_be32(pkt, uint32_t(body.size()));
+        pkt.insert(pkt.end(), body.begin(), body.end());
+        size_t off = 0;
+        while (off < pkt.size()) {
+            ssize_t n = ::send(fd_, pkt.data() + off, pkt.size() - off, MSG_NOSIGNAL);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) {
+                close();
+                return false;
+            }
+            off += size_t(n);
+        }
+        return true;
+    }
+
+    /// Reads what is available. Returns false when the daemon went away.
+    bool fill() {
+        if (consumed_ > 0) {
+            in_.erase(in_.begin(), in_.begin() + ptrdiff_t(consumed_));
+            consumed_ = 0;
+        }
+        for (;;) {
+            const size_t old = in_.size();
+            in_.resize(old + kReadChunk);
+            ssize_t n = ::recv(fd_, in_.data() + old, kReadChunk, MSG_DONTWAIT);
+            in_.resize(old + size_t(std::max<ssize_t>(n, 0)));
+            if (n > 0) {
+                if (in_.size() > kMaxPayload) return true; // Process first, read on in the next round.
+                continue;
+            }
+            if (n < 0 && errno == EINTR) continue;
+            return n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
+        }
+    }
+
+    /// Next complete message, or nullptr. The payload stays valid until the next `fill()`.
+    const uint8_t* next(uint8_t& kind, uint8_t& flags, uint32_t& len) {
+        const size_t have = in_.size() - consumed_;
+        if (have < kHeaderBytes) return nullptr;
+        const uint8_t* p = in_.data() + consumed_;
+        len = read_be32(p + 8);
+        if (read_be32(p) != kIpcMagic || len > kMaxPayload) {
+            std::fputs("[evui-presenter] corrupt IPC stream; reconnecting\n", stderr);
+            close();
+            return nullptr;
+        }
+        if (have < kHeaderBytes + len) return nullptr;
+        kind = p[4];
+        flags = p[5];
+        consumed_ += kHeaderBytes + len;
+        return p + kHeaderBytes;
+    }
+
+    /// A newer picture is already here, behind the message `next()` returned last.
+    bool has_newer_frame() const {
+        for (size_t at = consumed_; in_.size() - at >= kHeaderBytes;) {
+            const uint8_t* p = in_.data() + at;
+            const uint32_t len = read_be32(p + 8);
+            if (read_be32(p) != kIpcMagic || len > kMaxPayload || in_.size() - at < kHeaderBytes + len) return false;
+            if (p[4] == kMsgVideoConfig) return false;
+            if (p[4] == kMsgVideoFrame) return true;
+            at += kHeaderBytes + len;
+        }
+        return false;
+    }
+
+private:
+    static constexpr size_t kReadChunk = 256 * 1024;
+    const char* path_;
+    int fd_ = -1;
+    std::vector<uint8_t> in_;
+    size_t consumed_ = 0;
+};
+
+/// A window showing a daemon-drawn BGRA bitmap. Keeps a copy to answer Expose events.
+class UiSurface {
+public:
+    void attach(Display* dpy, Window win) {
+        dpy_ = dpy;
+        win_ = win;
+        gc_ = XCreateGC(dpy, win, 0, nullptr);
+    }
+
+    bool visible() const { return !pixels_.empty(); }
+    int width() const { return width_; }
+    int height() const { return height_; }
+
+    void update(int w, int h, const uint8_t* bgra, size_t bytes) {
+        width_ = w;
+        height_ = h;
+        pixels_.assign(bgra, bgra + bytes);
+    }
+
+    void draw() {
+        if (pixels_.empty()) return;
+        const int screen = DefaultScreen(dpy_);
+        XImage* img = XCreateImage(dpy_, DefaultVisual(dpy_, screen), unsigned(DefaultDepth(dpy_, screen)), ZPixmap, 0,
+                                   reinterpret_cast<char*>(pixels_.data()), unsigned(width_), unsigned(height_), 32, width_ * 4);
+        if (!img) return;
+        img->byte_order = LSBFirst;
+        XPutImage(dpy_, win_, gc_, img, 0, 0, 0, 0, unsigned(width_), unsigned(height_));
+        img->data = nullptr; // `pixels_` owns the memory.
+        XDestroyImage(img);
+    }
+
+    /// Cuts the window to the bitmap's opaque part, which gives rounded corners without a compositor.
+    void apply_shape() {
+        const int stride = (width_ + 7) / 8;
+        std::vector<char> mask(size_t(stride) * size_t(height_), 0);
+        for (int y = 0; y < height_; ++y) {
+            for (int x = 0; x < width_; ++x) {
+                if (pixels_[size_t(y * width_ + x) * 4 + 3] >= 128) {
+                    mask[size_t(y * stride + x / 8)] = char(mask[size_t(y * stride + x / 8)] | (1 << (x % 8)));
+                }
+            }
+        }
+        Pixmap shape = XCreateBitmapFromData(dpy_, win_, mask.data(), unsigned(width_), unsigned(height_));
+        XShapeCombineMask(dpy_, win_, ShapeBounding, 0, 0, shape, ShapeSet);
+        XFreePixmap(dpy_, shape);
+    }
+
+private:
+    Display* dpy_ = nullptr;
+    Window win_ = None;
+    GC gc_ = nullptr;
+    int width_ = 0;
+    int height_ = 0;
+    std::vector<uint8_t> pixels_;
+};
+
+class VideoDecoder {
+public:
+    enum class Result { kShown, kPending, kBroken };
+
+    VideoDecoder(Display* dpy, Window win) : dpy_(dpy), win_(win), gc_(XCreateGC(dpy, win, 0, nullptr)) {
+        va_dpy_ = vaGetDisplay(dpy_);
+        int major = 0, minor = 0;
+        if (va_dpy_ && vaInitialize(va_dpy_, &major, &minor) == VA_STATUS_SUCCESS) {
+            va_ready_ = true;
+            hw_dev_ = av_hwdevice_ctx_alloc(AV_HWDEVICE_TYPE_VAAPI);
+            if (hw_dev_) {
+                auto* hwctx = reinterpret_cast<AVHWDeviceContext*>(hw_dev_->data);
+                static_cast<AVVAAPIDeviceContext*>(hwctx->hwctx)->display = va_dpy_;
+                if (av_hwdevice_ctx_init(hw_dev_) < 0) {
+                    av_buffer_unref(&hw_dev_);
+                } else {
+                    std::fprintf(stderr, "[evui-presenter] VA-API %d.%d ready (%s)\n", major, minor, vaQueryVendorString(va_dpy_));
+                }
+            }
+        }
+        if (!hw_dev_) std::fputs("[evui-presenter] VA-API unavailable; decoding on the CPU\n", stderr);
+        pkt_ = av_packet_alloc();
+        frame_ = av_frame_alloc();
+        last_ = av_frame_alloc();
+        copy_ = av_frame_alloc();
+    }
+
+    ~VideoDecoder() {
+        avcodec_free_context(&ctx_);
+        av_frame_free(&frame_);
+        av_frame_free(&last_);
+        av_frame_free(&copy_);
+        av_packet_free(&pkt_);
+        av_buffer_unref(&hw_dev_);
+        if (va_ready_) vaTerminate(va_dpy_);
+        XFreeGC(dpy_, gc_);
+    }
+
+    /// `may_pad`: the phone fits its own upright screen into this format and leaves the rest black.
+    bool configure(bool hevc, int width, int height, bool may_pad) {
+        may_pad_ = may_pad;
+        follows_window_ = !may_pad; // The phone's own screen has the shape it has.
+        upright_ = upright_ && may_pad; // Until the first look.
+        upright_looks_ = 0;
+        column_ = 0;
+        next_look_ = 0;
+        look_again_ = false;
+        avcodec_free_context(&ctx_);
+        const AVCodec* codec = avcodec_find_decoder(hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
+        if (!codec || !(ctx_ = avcodec_alloc_context3(codec))) return false;
+        ctx_->width = width;
+        ctx_->height = height;
+        ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        ctx_->thread_count = 1; // Frame threading would delay every picture by one frame per thread.
+        if (hw_dev_) {
+            ctx_->hw_device_ctx = av_buffer_ref(hw_dev_);
+            ctx_->extra_hw_frames = 2; // `last_`, also while the next one is put on the screen.
+            ctx_->get_format = [](AVCodecContext*, const enum AVPixelFormat* fmts) {
+                for (const auto* p = fmts; *p != AV_PIX_FMT_NONE; ++p) {
+                    if (*p == AV_PIX_FMT_VAAPI) return AV_PIX_FMT_VAAPI;
+                }
+                return fmts[0];
+            };
+        }
+        if (avcodec_open2(ctx_, codec, nullptr) < 0) {
+            avcodec_free_context(&ctx_);
+            return false;
+        }
+        return true;
+    }
+
+    Result decode(const uint8_t* annex_b, size_t len, int win_w, int win_h, bool show) {
+        if (!ctx_) return Result::kBroken;
+        // The decoder may read past the end; its contract requires zeroed padding.
+        input_.assign(annex_b, annex_b + len);
+        input_.resize(len + AV_INPUT_BUFFER_PADDING_SIZE, 0);
+        pkt_->data = input_.data();
+        pkt_->size = int(len);
+        if (avcodec_send_packet(ctx_, pkt_) < 0) return Result::kBroken;
+        Result result = Result::kPending;
+        while (avcodec_receive_frame(ctx_, frame_) == 0) {
+            av_frame_unref(last_);
+            av_frame_move_ref(last_, frame_);
+            look_at_phone();
+            if (!show || present(win_w, win_h)) result = Result::kShown;
+        }
+        return result;
+    }
+
+    /// A phone whose screen stands still sends nothing new, so the window has to be able to come back by itself.
+    void show_again(int win_w, int win_h) {
+        if (last_->width <= 0) return;
+        if (look_again_) look_at_phone();
+        present(win_w, win_h);
+    }
+
+    /// The window has changed, and the phone needs a moment to lay itself out anew. Meanwhile its picture stays where it
+    /// is on the screen, rather than shrink between black bars only to be replaced.
+    void window_changed(int old_width) {
+        if (!follows_window_ || last_->width <= 0 || placement_.to.width <= 0) return;
+        if (stay_until_ == 0) {
+            before_ = placement_;
+            before_width_ = old_width;
+            before_picture_ = {last_->width, last_->height};
+        }
+        stay_until_ = monotonic_ms() + 2000;
+    }
+
+    /// The phone keeps its format after all.
+    bool stayed_too_long() const { return stay_until_ > 0 && monotonic_ms() >= stay_until_; }
+
+    /// The last picture came too soon after the one before to be looked at.
+    bool wants_another_look() const { return look_again_ && monotonic_ms() >= next_look_; }
+
+    /// The phone shows its own screen and is held upright. The window around the picture stays unused then.
+    bool upright() const { return upright_ && column_ > 0; }
+    const evui::tesla::Area& picture_area() const { return placement_.to; }
+
+    /// The colour for what a picture leaves free until the phone has drawn for the new window. True when it changed.
+    bool set_backdrop(unsigned long pixel) { return std::exchange(backdrop_, pixel) != pixel; }
+
+    /// The phone has stopped answering, and its last picture is no longer what goes on there. It is shown darkened, so
+    /// that nobody follows a map that stands still. True when it changed.
+    bool set_still(bool still) { return std::exchange(still_, still) != still; }
+    bool still() const { return still_; }
+
+    /// From the window to the picture. False beside it.
+    bool locate(double x, double y, double& nx, double& ny) const {
+        placement_.to_picture(x, y, last_->width, last_->height, nx, ny);
+        return placement_.holds(x, y, kEdgeSlack);
+    }
+
+private:
+    bool present(int win_w, int win_h) {
+        using namespace evui::tesla;
+        placement_ = place_picture(last_->width, last_->height, win_w, win_h, upright_ ? column_ : 0);
+        const bool drawn_for_this = placement_.to == Area{0, 0, win_w, win_h} || before_picture_ != std::pair{last_->width, last_->height};
+        if (!drawn_for_this && stayed_too_long()) follows_window_ = false; // It has a size set on it. No waiting next time.
+        if (drawn_for_this || !follows_window_) stay_until_ = 0;
+        const bool stays = stay_until_ > 0;
+        if (stays) placement_ = stay_put(before_, before_width_, win_w, win_h);
+        const Area &from = placement_.from, &to = placement_.to;
+        XSetForeground(dpy_, gc_, stays ? backdrop_ : BlackPixel(dpy_, DefaultScreen(dpy_)));
+        if (to.height < win_h) {
+            XFillRectangle(dpy_, win_, gc_, 0, 0, unsigned(win_w), unsigned(to.y));
+            XFillRectangle(dpy_, win_, gc_, 0, to.y + to.height, unsigned(win_w), unsigned(win_h - to.y - to.height));
+        }
+        if (to.width < win_w) {
+            XFillRectangle(dpy_, win_, gc_, 0, 0, unsigned(to.x), unsigned(win_h));
+            XFillRectangle(dpy_, win_, gc_, to.x + to.width, 0, unsigned(win_w - to.x - to.width), unsigned(win_h));
+        }
+        if (still_ && present_dimmed(from, to)) return true;
+        if (last_->format == AV_PIX_FMT_VAAPI) {
+            const auto surface = VASurfaceID(reinterpret_cast<uintptr_t>(last_->data[3]));
+            if (vaSyncSurface(va_dpy_, surface) != VA_STATUS_SUCCESS) return false;
+            const unsigned flags = is_bt709() ? VA_SRC_BT709 : VA_SRC_BT601;
+            return vaPutSurface(va_dpy_, surface, win_, int16_t(from.x), int16_t(from.y), uint16_t(from.width), uint16_t(from.height),
+                                int16_t(to.x), int16_t(to.y), uint16_t(to.width), uint16_t(to.height), nullptr, 0, flags) == VA_STATUS_SUCCESS;
+        }
+        return present_cpu(*last_, from, to, 256);
+    }
+
+    /// Goes through the CPU, which is fine for a picture that does not change. A driver that keeps its pictures to
+    /// itself leaves this one bright; the note in the middle still says what has happened.
+    bool present_dimmed(const evui::tesla::Area& from, const evui::tesla::Area& to) {
+        constexpr int kDimmed = 115; // 45 %.
+        if (last_->format != AV_PIX_FMT_VAAPI) return present_cpu(*last_, from, to, kDimmed);
+        av_frame_unref(copy_);
+        return av_hwframe_transfer_data(copy_, last_, 0) >= 0 && present_cpu(*copy_, from, to, kDimmed);
+    }
+
+    /// Only the phone knows how it is held, and it does not say. It counts as upright when its sides stay black for a
+    /// while, and as sideways the moment something appears there: rather a small picture than one with its ends cut off.
+    void look_at_phone() {
+        using namespace evui::tesla;
+        look_again_ = may_pad_;
+        const int64_t now = monotonic_ms();
+        if (!may_pad_ || now < next_look_) return;
+        next_look_ = now + 250;
+        look_again_ = false;
+        const AVFrame* seen = last_;
+        if (last_->format == AV_PIX_FMT_VAAPI) {
+            av_frame_unref(copy_);
+            if (av_hwframe_transfer_data(copy_, last_, 0) < 0) {
+                may_pad_ = upright_ = false;
+                std::fputs("[evui-presenter] cannot read pictures back; an upright phone keeps its black sides\n", stderr);
+                return;
+            }
+            seen = copy_;
+        }
+        if (seen->format != AV_PIX_FMT_NV12 && seen->format != AV_PIX_FMT_YUV420P && seen->format != AV_PIX_FMT_YUVJ420P) return;
+        const Look look = look_at_picture(seen->data[0], seen->linesize[0], seen->width, seen->height);
+        if (look.held == Held::Unknown) return;
+        if (look.held == Held::Sideways) {
+            upright_ = false;
+            upright_looks_ = 1;
+            return;
+        }
+        // The first picture is right at once; later a dark moment must not turn the window over.
+        upright_ = upright_ || ++upright_looks_ == 1 || upright_looks_ > 3;
+        column_ = std::max(column_, look.column); // Dark pages do not reach the phone's edges.
+        look_again_ = !upright_;
+    }
+
+    /// Phones often leave the matrix unspecified; HD content then means BT.709.
+    bool is_bt709() const {
+        return last_->colorspace == AVCOL_SPC_BT709 || (last_->colorspace == AVCOL_SPC_UNSPECIFIED && last_->height >= 720);
+    }
+
+    /// Fallback without VA-API: nearest-neighbour scale straight to the window. Correct picture, not smooth 60 fps.
+    /// `pic` is `last_` or what was read back of it; `light` is in 1/256.
+    bool present_cpu(const AVFrame& pic, const evui::tesla::Area& from, const evui::tesla::Area& to, int light) {
+        const bool pairs = pic.format == AV_PIX_FMT_NV12; // U and V side by side.
+        if (!pairs && pic.format != AV_PIX_FMT_YUV420P && pic.format != AV_PIX_FMT_YUVJ420P) return false;
+        const int win_w = to.width, win_h = to.height;
+        rgb_.resize(size_t(win_w) * size_t(win_h));
+        const bool hd = is_bt709();
+        const bool full = last_->color_range == AVCOL_RANGE_JPEG;
+        const int ys = full ? 65536 : 76309, y0 = full ? 0 : 16;
+        const int rv = hd ? (full ? 103206 : 117489) : (full ? 91881 : 104597);
+        const int gu = hd ? (full ? 12276 : 13975) : (full ? 22554 : 25675);
+        const int gv = hd ? (full ? 30679 : 34925) : (full ? 46802 : 53279);
+        const int bu = hd ? (full ? 121609 : 138438) : (full ? 116130 : 132201);
+        auto clamp = [light](int v) { return uint32_t(std::clamp(v >> 16, 0, 255) * light >> 8); };
+        for (int y = 0; y < win_h; ++y) {
+            const int sy = from.y + int(int64_t(y) * from.height / win_h);
+            const uint8_t* yp = pic.data[0] + ptrdiff_t(sy) * pic.linesize[0];
+            const uint8_t* up = pic.data[1] + ptrdiff_t(sy / 2) * pic.linesize[1];
+            const uint8_t* vp = pairs ? up + 1 : pic.data[2] + ptrdiff_t(sy / 2) * pic.linesize[2];
+            uint32_t* out = rgb_.data() + size_t(y) * size_t(win_w);
+            for (int x = 0; x < win_w; ++x) {
+                const int sx = from.x + int(int64_t(x) * from.width / win_w);
+                const int c = pairs ? sx / 2 * 2 : sx / 2;
+                const int l = (yp[sx] - y0) * ys + 32768, u = up[c] - 128, v = vp[c] - 128;
+                out[x] = (clamp(l + rv * v) << 16) | (clamp(l - gu * u - gv * v) << 8) | clamp(l + bu * u);
+            }
+        }
+        const int screen = DefaultScreen(dpy_);
+        XImage* img = XCreateImage(dpy_, DefaultVisual(dpy_, screen), unsigned(DefaultDepth(dpy_, screen)), ZPixmap, 0,
+                                   reinterpret_cast<char*>(rgb_.data()), unsigned(win_w), unsigned(win_h), 32, 0);
+        if (!img) return false;
+        XPutImage(dpy_, win_, gc_, img, 0, 0, to.x, to.y, unsigned(win_w), unsigned(win_h));
+        img->data = nullptr;
+        XDestroyImage(img);
+        return true;
+    }
+
+    Display* dpy_;
+    Window win_;
+    GC gc_;
+    VADisplay va_dpy_ = nullptr;
+    bool va_ready_ = false;
+    unsigned long backdrop_ = 0;
+    bool still_ = false;
+    AVBufferRef* hw_dev_ = nullptr;
+    AVCodecContext* ctx_ = nullptr;
+    AVPacket* pkt_ = nullptr;
+    AVFrame* frame_ = nullptr;
+    AVFrame* last_ = nullptr;
+    AVFrame* copy_ = nullptr;
+    evui::tesla::Placement placement_;
+    // While the phone has yet to draw for a new window: what it drew for the last one, and how that lay there.
+    bool follows_window_ = true; // Lays itself out anew for each window. Every new format is another chance.
+    int64_t stay_until_ = 0;
+    evui::tesla::Placement before_;
+    int before_width_ = 0;
+    std::pair<int, int> before_picture_;
+    bool may_pad_ = false;
+    bool upright_ = false;
+    int upright_looks_ = 0;
+    int column_ = 0;
+    int64_t next_look_ = 0;
+    bool look_again_ = false;
+    static constexpr int kEdgeSlack = 32;
+    std::vector<uint8_t> input_;
+    std::vector<uint32_t> rgb_;
+};
+
+/// XInput2 multitouch, loaded at run time so a car image without libXi still gets single touch.
+class MultiTouch {
+public:
+    bool enable(Display* dpy, Window win) {
+        void* lib = ::dlopen("libXi.so.6", RTLD_NOW | RTLD_LOCAL);
+        if (!lib) return false;
+        auto query = reinterpret_cast<decltype(&XIQueryVersion)>(::dlsym(lib, "XIQueryVersion"));
+        auto select = reinterpret_cast<decltype(&XISelectEvents)>(::dlsym(lib, "XISelectEvents"));
+        int event = 0, error = 0, major = 2, minor = 2;
+        if (!query || !select || !XQueryExtension(dpy, "XInputExtension", &opcode_, &event, &error) ||
+            query(dpy, &major, &minor) != Success || major * 10 + minor < 22) {
+            opcode_ = -1;
+            return false;
+        }
+        select_ = select;
+        return listen(dpy, win);
+    }
+
+    /// Touches on a child window count for that child only.
+    bool listen(Display* dpy, Window win) {
+        if (!select_) return false;
+        unsigned char bits[XIMaskLen(XI_TouchEnd)]{};
+        XISetMask(bits, XI_TouchBegin);
+        XISetMask(bits, XI_TouchUpdate);
+        XISetMask(bits, XI_TouchEnd);
+        XIEventMask mask{XIAllMasterDevices, int(sizeof(bits)), bits};
+        return select_(dpy, win, &mask, 1) == Success;
+    }
+
+    int opcode() const { return opcode_; }
+
+    /// Maps X touch IDs (which only grow) to the pointer slots 0..9 the phone expects; -1 when all are taken.
+    int slot_for(uint32_t touch_id, bool begin) {
+        int free = -1;
+        for (int i = 0; i < int(ids_.size()); ++i) {
+            if (ids_[size_t(i)] == touch_id) return i;
+            if (ids_[size_t(i)] == 0 && free < 0) free = i;
+        }
+        if (begin && free >= 0) ids_[size_t(free)] = touch_id;
+        return begin ? free : -1;
+    }
+
+    void release(int slot) { ids_[size_t(slot)] = 0; }
+
+private:
+    decltype(&XISelectEvents) select_ = nullptr;
+    int opcode_ = -1;
+    std::array<uint32_t, 10> ids_{};
+};
+
+class Presenter {
+public:
+    Presenter(Display* dpy, const char* sock_path, evui::tesla::ViewportRect rect)
+        : dpy_(dpy), link_(sock_path), rect_(rect), win_(create_window(rect)), decoder_(dpy, win_) {
+        full_.attach(dpy_, win_);
+        XSetWindowAttributes attrs{};
+        attrs.event_mask = ExposureMask | ButtonPressMask | ButtonReleaseMask | Button1MotionMask;
+        overlay_win_ = XCreateWindow(dpy_, win_, 0, 0, 1, 1, 0, CopyFromParent, InputOutput, CopyFromParent, CWEventMask, &attrs);
+        overlay_.attach(dpy_, overlay_win_);
+        edge_win_ = XCreateWindow(dpy_, win_, 0, 0, 1, 1, 0, CopyFromParent, InputOutput, CopyFromParent, CWEventMask, &attrs);
+        edge_.attach(dpy_, edge_win_);
+        keyboard_win_ = XCreateWindow(dpy_, win_, 0, 0, 1, 1, 0, CopyFromParent, InputOutput, CopyFromParent, CWEventMask, &attrs);
+        keyboard_.attach(dpy_, keyboard_win_);
+        const bool multi = touch_.enable(dpy_, win_);
+        touch_.listen(dpy_, keyboard_win_); // Fast typing presses the next key before it lets go of the last one.
+        std::fprintf(stderr, "[evui-presenter] touch input: %s\n", multi ? "multitouch" : "single pointer");
+    }
+
+    ~Presenter() { XDestroyWindow(dpy_, win_); }
+
+    void run() {
+        int64_t next_attempt = 0;
+        while (!g_stop) {
+            if (!link_.connected() && monotonic_ms() >= next_attempt) {
+                next_attempt = monotonic_ms() + 500;
+                if (link_.try_connect()) {
+                    send_window_size();
+                    told_upright_ = false;
+                    follow_picture();
+                }
+            }
+            // Without the daemon nobody watches the gear: give the screen back. It repeats the layout four times a second.
+            if (!link_.connected() || monotonic_ms() - last_layout_ > 2000) show(false);
+            // The car's UI raises itself now and then. At most once a second, in case someone else insists too.
+            if (shown_ && covered_ && monotonic_ms() >= next_raise_) {
+                next_raise_ = monotonic_ms() + 1000;
+                XRaiseWindow(dpy_, win_);
+            }
+            handle_x_events();
+            if (!full_.visible() && (decoder_.wants_another_look() || decoder_.stayed_too_long())) redraw();
+            XFlush(dpy_);
+            pollfd fds[2] = {{ConnectionNumber(dpy_), POLLIN, 0}, {link_.fd(), POLLIN, 0}};
+            if (::poll(fds, link_.connected() ? 2 : 1, 250) < 0 && errno != EINTR) return;
+            if (fds[0].revents & (POLLHUP | POLLERR)) return; // The X server is gone.
+            if (link_.connected() && (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) handle_daemon();
+        }
+    }
+
+private:
+    Window create_window(const evui::tesla::ViewportRect& r) {
+        const int screen = DefaultScreen(dpy_);
+        Window w = XCreateSimpleWindow(dpy_, RootWindow(dpy_, screen), r.x, r.y, unsigned(r.width), unsigned(r.height), 0,
+                                       BlackPixel(dpy_, screen), BlackPixel(dpy_, screen));
+        XStoreName(dpy_, w, "EVUIView");
+        // QtCar has its own window manager, which puts ordinary windows it does not know behind the car's UI.
+        XSetWindowAttributes attrs{};
+        attrs.override_redirect = True;
+        XChangeWindowAttributes(dpy_, w, CWOverrideRedirect, &attrs);
+        // Video overwrites every pixel; a background repaint before each resize would only flash black.
+        XSetWindowBackgroundPixmap(dpy_, w, None);
+        XSelectInput(dpy_, w, ExposureMask | ButtonPressMask | ButtonReleaseMask | Button1MotionMask | StructureNotifyMask | VisibilityChangeMask);
+        return w;
+    }
+
+    void send_window_size() {
+        std::vector<uint8_t> body;
+        put_be16(body, uint16_t(rect_.width));
+        put_be16(body, uint16_t(rect_.height));
+        link_.send(kMsgWindowSize, body);
+    }
+
+    void send_touch(uint8_t phase, int slot, double x, double y) {
+        std::vector<uint8_t> body{phase, uint8_t(slot)};
+        double nx = 0, ny = 0;
+        decoder_.locate(x, y, nx, ny);
+        put_be_float(body, float(nx));
+        put_be_float(body, float(ny));
+        const uint64_t now = wall_ms();
+        put_be32(body, uint32_t(now >> 32));
+        put_be32(body, uint32_t(now));
+        link_.send(kMsgTouchEvent, body);
+    }
+
+    bool on_picture(double x, double y) const {
+        double nx = 0, ny = 0;
+        return decoder_.locate(x, y, nx, ny);
+    }
+
+    void send_tap(uint8_t surface, int x, int y) {
+        std::vector<uint8_t> body{surface};
+        put_be16(body, uint16_t(std::max(x, 0)));
+        put_be16(body, uint16_t(std::max(y, 0)));
+        link_.send(kMsgUiTap, body);
+    }
+
+    /// Moves do not matter: a key counts where it was pressed.
+    void send_key(uint8_t phase, int slot, double x, double y) {
+        if (phase == kMove) return;
+        std::vector<uint8_t> body{phase, uint8_t(slot)};
+        put_be16(body, uint16_t(std::max(x, 0.0)));
+        put_be16(body, uint16_t(std::max(y, 0.0)));
+        link_.send(kMsgKeyboardTouch, body);
+    }
+
+    void request_keyframe() {
+        const int64_t now = monotonic_ms();
+        if (now - last_keyframe_request_ < 500) return;
+        last_keyframe_request_ = now;
+        link_.send(kMsgRequestKeyframe, {});
+    }
+
+    void handle_daemon() {
+        const bool alive = link_.fill();
+        uint8_t kind = 0, flags = 0;
+        uint32_t len = 0;
+        while (link_.connected()) {
+            const uint8_t* body = link_.next(kind, flags, len);
+            if (!body) break;
+            switch (kind) {
+                case kMsgVideoConfig:
+                    if (len >= 4 && !decoder_.configure(flags == 1, read_be16(body), read_be16(body + 2), len >= 8 && read_be16(body + 6) == 1)) {
+                        std::fputs("[evui-presenter] no decoder for this video format\n", stderr);
+                    }
+                    break;
+                case kMsgVideoFrame:
+                    // The daemon sends the next frames only as fast as these answers come back.
+                    link_.send(kMsgVideoDone, {uint8_t(len > 12 && on_video(body + 12, len - 12))});
+                    break;
+                case kMsgUiSurface:
+                    if (len >= 4) on_ui_surface(flags, read_be16(body), read_be16(body + 2), body + 4, len - 4);
+                    break;
+                case kMsgLayout:
+                    if (len == 6) {
+                        const bool colour = decoder_.set_backdrop(unsigned(body[1]) << 16 | unsigned(body[2]) << 8 | body[3]);
+                        const bool stands = decoder_.set_still(flags & kStill); // The note that says so comes right after this.
+                        on_layout(body[0], 0, 0, read_be16(body + 4));
+                        if ((colour || stands) && !full_.visible()) redraw();
+                    } else if (len == 1) on_layout(body[0], 0, 0, 0);
+                    else if (len == 7) on_layout(body[0], read_be16(body + 1), read_be16(body + 3), read_be16(body + 5));
+                    break;
+                default:
+                    break;
+            }
+        }
+        if (!alive) link_.close();
+    }
+
+    /// Returns whether the picture went to the screen.
+    bool on_video(const uint8_t* data, size_t len) {
+        // Decode even under the UI, so the picture is ready the moment the UI goes away.
+        // With a newer one waiting, showing this one would only put the screen further behind the finger.
+        const bool show = !full_.visible() && !link_.has_newer_frame();
+        const auto result = decoder_.decode(data, len, rect_.width, rect_.height, show);
+        follow_picture();
+        if (result == VideoDecoder::Result::kShown) {
+            pending_since_ = -1;
+            return show;
+        }
+        // One packet without a picture is normal decoder delay; half a second is a lost reference.
+        const int64_t now = monotonic_ms();
+        if (pending_since_ < 0) pending_since_ = now;
+        if (result == VideoDecoder::Result::kBroken || now - pending_since_ > 500) request_keyframe();
+        return false;
+    }
+
+    void on_ui_surface(uint8_t surface, int w, int h, const uint8_t* px, size_t bytes) {
+        if (bytes != size_t(w) * size_t(h) * 4) return;
+        if (surface == kSurfaceFull) {
+            full_.update(w, h, px, bytes);
+            if (full_.visible()) slim_ = false;
+            shape_window();
+            if (full_.visible()) full_.draw();
+            else redraw();
+            // The tab is one single button; it may change its looks under the finger.
+            if (press_.on == kSurfaceFull && !tab_) press_.active = false;
+        } else if (surface == kSurfaceOverlay || surface == kSurfaceEdge) {
+            const Window win = surface == kSurfaceEdge ? edge_win_ : overlay_win_;
+            UiSurface& shown = surface_of(win);
+            shown.update(w, h, px, bytes);
+            if (!shown.visible()) {
+                XUnmapWindow(dpy_, win);
+                if (slim_) shape_window();
+                return;
+            }
+            shown.apply_shape();
+            place_children();
+            XMapRaised(dpy_, win);
+            shown.draw();
+        } else if (surface == kSurfaceKeyboard) {
+            const bool resized = w != keyboard_.width() || h != keyboard_.height();
+            keyboard_.update(w, h, px, bytes);
+            if (resized) place_children(); // The grip makes room.
+            if (!keyboard_.visible()) {
+                XUnmapWindow(dpy_, keyboard_win_);
+                return;
+            }
+            if (resized) {
+                place_keyboard();
+                keyboard_.apply_shape();
+            }
+            XMapWindow(dpy_, keyboard_win_);
+            keyboard_.draw();
+        }
+    }
+
+    /// The same place on the screen in both windows. Navigation apps list what they find at the left, where it stays in sight.
+    void place_keyboard() {
+        XMoveResizeWindow(dpy_, keyboard_win_, rect_.width - keyboard_.width(), rect_.height - keyboard_.height(),
+                          unsigned(keyboard_.width()), unsigned(keyboard_.height()));
+    }
+
+    /// Everything else that hangs on the edge is at least one button wide.
+    bool is_grip() const { return edge_.visible() && edge_.width() < 76; }
+
+    /// Where an upright phone's picture begins, or the window.
+    int left_edge() const { return slim_ && !full_.visible() ? slim_area_.x : 0; }
+
+    /// Notes stand at the right: navigation apps show the next turn at the top left. The one about a picture that stands
+    /// still belongs in the middle of it. What hangs on the left edge keeps to its row, also when it grows. `pulled`: how
+    /// far the finger has taken the grip. To the left it only gives a little, or it would slip out of the window.
+    void place_children(int pulled = 0) {
+        using namespace evui::tesla;
+        if (overlay_.visible()) {
+            const int right = rect_.width - overlay_.width() - 24, keys = keyboard_.visible() ? keyboard_.height() : 0;
+            const bool still = decoder_.still();
+            overlay_at_ = {std::max(0, still ? std::min((left_edge() + rect_.width - overlay_.width()) / 2, right) : right),
+                           still ? std::max(24, (rect_.height - keys - overlay_.height()) / 2) : 24, overlay_.width(), overlay_.height()};
+            place(overlay_win_, overlay_at_);
+        }
+        if (edge_.visible()) {
+            const int x = std::max(0, std::min(left_edge(), rect_.width - edge_.width()));
+            const bool above_keys = keyboard_.visible() && x + edge_.width() > rect_.width - keyboard_.width();
+            const int y = beside_edge(edge_.height(), tab_y_, above_keys ? keyboard_.height() : 0) - kFullWidthRect.y;
+            edge_at_ = {x + std::max(pulled, -10), y, edge_.width(), edge_.height()};
+            place(edge_win_, edge_at_);
+        }
+        if (slim_) shape_window();
+    }
+
+    void place(Window win, const evui::tesla::Area& at) {
+        XMoveResizeWindow(dpy_, win, at.x, at.y, unsigned(at.width), unsigned(at.height));
+    }
+
+    /// The grip is thinner than a finger, so what lands beside it counts as well.
+    bool near_grip(double x, double y) const {
+        return is_grip() && x >= edge_at_.x - 24 && x < edge_at_.x + edge_at_.width + 24 && y >= edge_at_.y - 24 && y < edge_at_.y + edge_at_.height + 24;
+    }
+
+    void redraw() {
+        decoder_.show_again(rect_.width, rect_.height);
+        follow_picture();
+    }
+
+    /// An upright phone takes only as much of the screen as it fills; the car's map stays visible and usable beside it.
+    void follow_picture() {
+        if (decoder_.upright() != told_upright_ && link_.connected()) {
+            told_upright_ = decoder_.upright();
+            link_.send(kMsgUpright, {uint8_t(told_upright_)});
+        }
+        const bool slim = decoder_.upright() && !full_.visible() && decoder_.picture_area().width > 0;
+        if (slim == slim_ && (!slim || decoder_.picture_area() == slim_area_)) return;
+        slim_ = slim;
+        slim_area_ = decoder_.picture_area();
+        place_children();
+        shape_window();
+    }
+
+    /// The tab has a shape of its own, and so has a picture with something floating over it.
+    void shape_window() {
+        if (slim_ && !full_.visible()) {
+            XRectangle r{int16_t(slim_area_.x), 0, uint16_t(slim_area_.width), uint16_t(slim_area_.y + slim_area_.height)};
+            XShapeCombineRectangles(dpy_, win_, ShapeBounding, 0, 0, &r, 1, ShapeSet, Unsorted);
+            if (overlay_.visible()) XShapeCombineShape(dpy_, win_, ShapeBounding, overlay_at_.x, overlay_at_.y, overlay_win_, ShapeBounding, ShapeUnion);
+            if (edge_.visible()) XShapeCombineShape(dpy_, win_, ShapeBounding, edge_at_.x, edge_at_.y, edge_win_, ShapeBounding, ShapeUnion);
+            shaped_ = true;
+            return;
+        }
+        const bool tab = tab_ && full_.visible() && full_.width() == rect_.width && full_.height() == rect_.height;
+        if (tab) full_.apply_shape();
+        else if (shaped_) XShapeCombineMask(dpy_, win_, ShapeBounding, 0, 0, None, ShapeSet);
+        shaped_ = tab;
+    }
+
+    /// The daemon decides from gear and cameras; hidden is the default.
+    void show(bool wanted) {
+        if (wanted == shown_) return;
+        shown_ = wanted;
+        if (wanted) XMapRaised(dpy_, win_);
+        else XUnmapWindow(dpy_, win_);
+    }
+
+    /// The tab grows to the left when it has something to say, so it comes with its size.
+    void on_layout(uint8_t mode, int tab_w, int tab_h, int tab_y) {
+        using namespace evui::tesla;
+        constexpr uint8_t kTab = 3;
+        last_layout_ = monotonic_ms();
+        // Under the finger, and until the daemon has heard about it, the tab and the grip stay where they were dragged.
+        const bool dragged = (press_.active && press_.sliding) || last_layout_ < tab_moved_until_;
+        const bool moved = mode != 0 && !dragged && std::exchange(tab_y_, tab_y) != tab_y;
+        ViewportRect r{};
+        switch (mode) {
+            case uint8_t(ViewportMode::RightSplit): r = kRightSplitRect; break;
+            case uint8_t(ViewportMode::FullWidth): r = kFullWidthRect; break;
+            case kTab:
+                if (tab_w <= 0 || tab_h <= 0) return;
+                r = tab_rect(tab_w, tab_h, tab_y_);
+                break;
+            default: show(false); return;
+        }
+        if (r.y != placed_y_ || r.width != rect_.width || r.height != rect_.height) {
+            placed_y_ = r.y;
+            XMoveResizeWindow(dpy_, win_, r.x, r.y, unsigned(r.width), unsigned(r.height));
+        }
+        // Not left to ConfigureNotify: what floats over the picture is placed relative to this size.
+        resized(r.width, r.height);
+        if (moved) place_children();
+        if (tab_ != (mode == kTab)) {
+            tab_ = mode == kTab;
+            shape_window();
+        }
+        show(true);
+    }
+
+    void resized(int w, int h) {
+        if (w == rect_.width && h == rect_.height) return;
+        if (!full_.visible()) decoder_.window_changed(rect_.width);
+        rect_.width = std::max(w, 1);
+        rect_.height = std::max(h, 1);
+        send_window_size();
+        if (!full_.visible()) redraw();
+        place_children();
+        if (keyboard_.visible()) place_keyboard();
+    }
+
+    void handle_x_events() {
+        while (XPending(dpy_)) {
+            XEvent ev;
+            XNextEvent(dpy_, &ev);
+            if (ev.type == GenericEvent && ev.xcookie.extension == touch_.opcode()) {
+                if (XGetEventData(dpy_, &ev.xcookie)) {
+                    on_multitouch(ev.xcookie.evtype, *static_cast<XIDeviceEvent*>(ev.xcookie.data));
+                    XFreeEventData(dpy_, &ev.xcookie);
+                }
+                continue;
+            }
+            switch (ev.type) {
+                case VisibilityNotify:
+                    if (ev.xvisibility.window == win_) covered_ = ev.xvisibility.state != VisibilityUnobscured;
+                    break;
+                case Expose:
+                    if (ev.xexpose.count != 0) break;
+                    if (ev.xexpose.window == win_ && !full_.visible()) redraw();
+                    else surface_of(ev.xexpose.window).draw();
+                    break;
+                case ConfigureNotify:
+                    if (ev.xconfigure.window == win_) resized(ev.xconfigure.width, ev.xconfigure.height);
+                    break;
+                case ButtonPress:
+                    if (ev.xbutton.button == Button1) on_pointer(kDown, ev.xbutton.window, ev.xbutton.x, ev.xbutton.y, ev.xbutton.x_root, ev.xbutton.y_root);
+                    break;
+                case MotionNotify:
+                    on_pointer(kMove, ev.xmotion.window, ev.xmotion.x, ev.xmotion.y, ev.xmotion.x_root, ev.xmotion.y_root);
+                    break;
+                case ButtonRelease:
+                    if (ev.xbutton.button == Button1) on_pointer(kUp, ev.xbutton.window, ev.xbutton.x, ev.xbutton.y, ev.xbutton.x_root, ev.xbutton.y_root);
+                    break;
+                default: break;
+            }
+        }
+    }
+
+    UiSurface& surface_of(Window w) { return w == edge_win_ ? edge_ : w == overlay_win_ ? overlay_ : w == keyboard_win_ ? keyboard_ : full_; }
+
+    void on_multitouch(int type, const XIDeviceEvent& e) {
+        const int slot = touch_.slot_for(uint32_t(e.detail), type == XI_TouchBegin);
+        if (slot < 0) return;
+        const uint8_t phase = type == XI_TouchBegin ? kDown : type == XI_TouchUpdate ? kMove : kUp;
+        if (e.event == keyboard_win_) {
+            send_key(phase, slot, e.event_x, e.event_y);
+            if (phase == kUp) touch_.release(slot);
+            return;
+        }
+        bool& on_phone = on_phone_[size_t(slot)];
+        // Whichever window the server picks for a touch: what floats over the picture is not the phone.
+        const auto [over, at] = floating_at(e.event_x, e.event_y);
+        if (phase == kDown) on_phone = !full_.visible() && over == win_ && on_picture(e.event_x, e.event_y) && !press_.active && !(slot == 0 && near_grip(e.event_x, e.event_y));
+        if (on_phone) {
+            send_touch(phase, slot, e.event_x, e.event_y);
+        } else if (slot == 0) {
+            // The daemon-drawn UI only knows one finger.
+            on_pointer(phase, over, int(e.event_x) - at.x, int(e.event_y) - at.y, int(e.root_x), int(e.root_y));
+        }
+        if (phase == kUp) touch_.release(slot);
+    }
+
+    /// What lies there over the picture, and where it begins.
+    std::pair<Window, evui::tesla::Area> floating_at(double x, double y) const {
+        auto holds = [&](const evui::tesla::Area& a) { return x >= a.x && x < a.x + a.width && y >= a.y && y < a.y + a.height; };
+        if (edge_.visible() && holds(edge_at_)) return {edge_win_, edge_at_};
+        if (overlay_.visible() && holds(overlay_at_)) return {overlay_win_, overlay_at_};
+        return {win_, {}};
+    }
+
+    void on_pointer(uint8_t phase, Window target, int x, int y, int root_x, int root_y) {
+        if (target == keyboard_win_) {
+            send_key(phase, 0, x, y);
+            return;
+        }
+        const uint8_t on = target == overlay_win_ ? kSurfaceOverlay
+                           : target == edge_win_ || (target == win_ && near_grip(x, y)) ? kSurfaceEdge
+                                                                                          : kSurfaceFull;
+        if (phase == kDown) press_.active = false; // Its end got lost, for instance with the window.
+        if (!press_.active && !full_.visible() && (phase != kDown || on == kSurfaceFull)) {
+            // A press that started on the UI must not end as a lone "up" on the phone.
+            if (phase == kDown) video_pressed_ = on_picture(x, y);
+            if (video_pressed_) send_touch(phase, 0, x, y);
+            if (phase == kUp) video_pressed_ = false;
+            return;
+        }
+        if (phase == kDown) {
+            press_ = {true, false, false, false, on, 0, x, y, root_x, root_y};
+        } else if (press_.active && phase == kMove) {
+            const int dx = root_x - press_.root_x, dy = root_y - press_.root_y;
+            if (std::abs(dx) > kDragSlop || std::abs(dy) > kDragSlop) press_.dragged = true;
+            const bool tab = tab_ && press_.on == kSurfaceFull, edge = press_.on == kSurfaceEdge;
+            if (press_.pulled || (!tab && !edge)) return;
+            if ((tab || is_grip()) && (press_.sliding || (std::abs(dy) > kDragSlop && std::abs(dy) > std::abs(dx)))) {
+                slide(dy);
+            } else if (std::abs(dx) >= (tab ? kPullTab : kPullGrip)) {
+                // Answered while the finger is still down; one drag is one step.
+                press_.pulled = true;
+                link_.send(kMsgUiPull, {uint8_t(dx > 0)});
+                place_children();
+            } else if (edge && press_.dragged) {
+                place_children(dx);
+            }
+        } else if (press_.active && phase == kUp) {
+            press_.active = false;
+            if (press_.sliding) {
+                press_.sliding = false;
+                tab_moved_until_ = monotonic_ms() + 1000;
+                link_.send(kMsgTabMoved, {uint8_t(tab_y_ >> 8), uint8_t(tab_y_)});
+            } else if (press_.dragged) {
+                if (press_.on == kSurfaceEdge && !press_.pulled) place_children();
+            } else if (tab_ && press_.on == kSurfaceFull) {
+                send_tap(kSurfaceFull, rect_.width / 2, rect_.height / 2);
+            } else if (press_.on == kSurfaceEdge && is_grip()) {
+                send_tap(kSurfaceEdge, edge_.width() / 2, edge_.height() / 2);
+            } else {
+                send_tap(press_.on, press_.x, press_.y);
+            }
+        }
+    }
+
+    /// Along the edge only, following the finger.
+    void slide(int dy) {
+        using namespace evui::tesla;
+        const int height = tab_ ? rect_.height : edge_.height();
+        if (!press_.sliding) {
+            press_.sliding = true;
+            press_.from_y = tab_ ? tab_y_ : edge_at_.y + kFullWidthRect.y + height / 2; // Where it is seen, above the keyboard too.
+        }
+        const int top = beside_edge(height, press_.from_y + dy);
+        tab_y_ = top + height / 2;
+        if (tab_) {
+            placed_y_ = top;
+            XMoveWindow(dpy_, win_, kFullWidthRect.width - rect_.width, top);
+        } else {
+            place_children();
+        }
+    }
+
+    static constexpr int kDragSlop = 16;
+    static constexpr int kPullGrip = 90;
+    static constexpr int kPullTab = 40;
+
+    struct Press {
+        bool active = false;
+        bool dragged = false;
+        bool pulled = false;
+        bool sliding = false;
+        uint8_t on = kSurfaceFull;
+        int from_y = 0;
+        int x = 0, y = 0, root_x = 0, root_y = 0;
+    };
+
+    Display* dpy_;
+    DaemonLink link_;
+    evui::tesla::ViewportRect rect_;
+    Window win_;
+    Window overlay_win_ = None;
+    Window edge_win_ = None;
+    Window keyboard_win_ = None;
+    VideoDecoder decoder_;
+    UiSurface full_;
+    UiSurface overlay_;
+    UiSurface edge_;
+    UiSurface keyboard_;
+    MultiTouch touch_;
+    Press press_;
+    bool video_pressed_ = false;
+    bool shown_ = false;
+    bool covered_ = false;
+    int64_t next_raise_ = 0;
+    int64_t last_layout_ = 0;
+    bool tab_ = false;
+    int tab_y_ = 0;
+    int64_t tab_moved_until_ = 0;
+    int placed_y_ = -1;
+    bool shaped_ = false;
+    bool slim_ = false;
+    evui::tesla::Area slim_area_{};
+    evui::tesla::Area overlay_at_{};
+    evui::tesla::Area edge_at_{};
+    bool told_upright_ = false;
+    std::array<bool, 10> on_phone_{};
+    int64_t pending_since_ = -1;
+    int64_t last_keyframe_request_ = -1000;
+};
+
+int check_vaapi(Display* dpy) {
+    VADisplay va_dpy = vaGetDisplay(dpy);
+    int major = 0, minor = 0;
+    if (!va_dpy || vaInitialize(va_dpy, &major, &minor) != VA_STATUS_SUCCESS) {
+        std::fputs("[evui-presenter] vaInitialize failed\n", stderr);
+        return 2;
+    }
+    const char* vendor = vaQueryVendorString(va_dpy);
+    const bool h264 = avcodec_find_decoder(AV_CODEC_ID_H264) != nullptr;
+    const bool hevc = avcodec_find_decoder(AV_CODEC_ID_HEVC) != nullptr;
+    std::printf("VA-API %d.%d vendor=\"%s\" h264=%s hevc=%s\n", major, minor, vendor ? vendor : "unknown",
+                h264 ? "ok" : "missing", hevc ? "ok" : "missing");
+    vaTerminate(va_dpy);
+    return (h264 && hevc) ? 0 : 3;
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const char* sock_path = "/run/evui-tesla-presenter.sock";
+    auto rect = evui::tesla::kFullWidthRect;
+    bool check_only = false;
+    for (int i = 1; i < argc; ++i) {
+        if (!std::strcmp(argv[i], "--version") || !std::strcmp(argv[i], "-V")) {
+            std::printf("0.2.0 (qtcar_gui_build_id=%s)\n", EVUI_QTCAR_GUI_BUILD_ID);
+            return 0;
+        } else if (!std::strcmp(argv[i], "--check-vaapi")) {
+            check_only = true;
+        } else if (!std::strcmp(argv[i], "--ipc-socket") && i + 1 < argc) {
+            sock_path = argv[++i];
+        } else if (!std::strcmp(argv[i], "--split")) {
+            rect = evui::tesla::kRightSplitRect;
+        }
+    }
+
+    struct sigaction sa{};
+    sa.sa_handler = [](int) { g_stop = 1; };
+    ::sigaction(SIGTERM, &sa, nullptr);
+    ::sigaction(SIGINT, &sa, nullptr);
+
+    XInitThreads();
+    Display* dpy = XOpenDisplay(nullptr);
+    if (!dpy) {
+        std::fputs("[evui-presenter] failed to open X11 DISPLAY\n", stderr);
+        return 1;
+    }
+    if (check_only) {
+        const int rc = check_vaapi(dpy);
+        XCloseDisplay(dpy);
+        return rc;
+    }
+    { Presenter(dpy, sock_path, rect).run(); }
+    XCloseDisplay(dpy);
+    return 0;
+}
+
+#else
+int main() { return 0; }
+#endif

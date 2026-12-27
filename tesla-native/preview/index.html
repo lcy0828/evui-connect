@@ -1,0 +1,517 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>EVUI 车机投屏</title>
+<style>
+:root{color-scheme:light;--bg:#e5e7ea;--card:#fff;--ink:#14171a;--soft:#59616b;--line:#d2d6db;--pick:#1d63d8}
+@media (prefers-color-scheme:dark){:root{color-scheme:dark;--bg:#17191c;--card:#23262b;--ink:#eceef0;--soft:#a3aab3;--line:#383d44;--pick:#3273e6}}
+*{box-sizing:border-box}[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.55 -apple-system,BlinkMacSystemFont,"PingFang SC","Microsoft YaHei",sans-serif;-webkit-tap-highlight-color:transparent}
+button{font:inherit;color:inherit;cursor:pointer}
+button:focus-visible{outline:3px solid var(--pick);outline-offset:2px}
+/* 车机屏和下面的说明总能一眼看全，滚动右边的列表时它们不动。130 是上下留白、边框和说明占掉的高度。 */
+.page{padding:12px 20px;display:grid;grid-template:"screen head" auto "screen list" 1fr/minmax(0,max(640px,calc((100dvh - 130px)*1.6 + 24px))) 276px;gap:14px 22px;justify-content:center;align-items:start}
+.page>header{grid-area:head;padding-top:4px}main{grid-area:screen;position:sticky;top:12px}aside{grid-area:list;padding-bottom:16px}
+h1{margin:0 0 4px;font-size:22px;line-height:1.3;font-weight:650}header p{margin:0;color:var(--soft);font-size:14px}
+.bezel{background:#08090b;border-radius:22px;padding:12px;box-shadow:0 18px 50px #0003}
+.glass{position:relative;aspect-ratio:8/5;overflow:hidden;border-radius:11px;background:#000}
+#say{display:flex;align-items:center;gap:20px;margin-top:10px;min-height:72px;padding:8px 20px;background:var(--card);border-radius:14px}
+#say p{flex:1;margin:0;font-size:17px;line-height:1.5}#say button{flex:none;min-height:48px;padding:0 20px;border:0;border-radius:12px;background:var(--pick);color:#fff;font-weight:600}
+.evui{--c:#1d63d8;--e:#4c8dff}.phone{--c:#0d7a49;--e:#25b877}.car{--c:#59626d;--e:#98a1ac}
+#truth{padding:10px 12px 12px;border-radius:14px;background:var(--card)}#truth label{display:flex;align-items:center;justify-content:space-between;min-height:40px;font-weight:600;cursor:pointer}
+#mark{appearance:none;width:46px;height:28px;margin:0;border-radius:14px;background:var(--line);cursor:pointer;transition:background .15s}#mark:before{content:"";display:block;width:22px;height:22px;margin:3px;border-radius:50%;background:#fff;box-shadow:0 1px 3px #0004;transition:translate .15s}
+#mark:checked{background:var(--pick)}#mark:checked:before{translate:18px}#mark:focus-visible{outline:3px solid var(--pick);outline-offset:2px}
+dl{display:grid;gap:9px;margin:4px 0 0}dl div{padding-left:14px;border-left:5px solid var(--e)}dt{font-weight:600;font-size:15px;line-height:1.35}dd{margin:0;color:var(--soft);font-size:14px;line-height:1.45}
+aside{display:grid;gap:18px}aside h2{margin:0 0 8px;font-size:14px;font-weight:600;color:var(--soft)}
+#steps{display:grid;gap:2px;margin:0;padding:0;list-style:none;counter-reset:n}
+#steps button{display:flex;gap:12px;align-items:center;width:100%;min-height:42px;padding:4px 12px;border:0;border-radius:10px;background:none;text-align:left;counter-increment:n}
+#steps button:before{content:counter(n);flex:none;width:18px;text-align:center;color:var(--soft);font-variant-numeric:tabular-nums}
+#steps button:hover{background:var(--card)}
+.chips{display:flex;flex-wrap:wrap;gap:6px}.chips button{min-height:38px;padding:0 13px;border:1px solid var(--line);border-radius:999px;background:var(--card);font-size:15px}
+#steps [aria-current],#steps [aria-current]:before,.chips [aria-current],.seg [aria-pressed=true]{background:var(--pick);border-color:transparent;color:#fff}
+.seg{display:flex;padding:3px;gap:2px;border-radius:11px;background:var(--card)}.seg button{flex:1;min-height:38px;padding:0;border:0;border-radius:8px;background:none;font-size:15px}
+.seg+.seg{margin-top:8px}
+@media (max-width:1020px){.page{grid-template:"head" "screen" "list"/minmax(0,1fr);padding:14px 14px 32px;gap:14px}main{top:0;z-index:2;padding-bottom:8px;background:var(--bg)}.bezel{box-shadow:none;padding:7px;border-radius:14px}.glass{border-radius:8px}#steps{grid-template-columns:repeat(auto-fill,minmax(150px,1fr))}}
+@media (max-width:560px){#say{flex-wrap:wrap}#say p{flex-basis:100%}#say button{width:100%}}
+@media (max-height:540px),(max-width:1020px) and (max-height:760px){main{position:static}}
+
+/* 以下是车机屏幕，1920×1200 */
+#stage{position:absolute;left:0;top:0;width:1920px;height:1200px;transform-origin:0 0;user-select:none;-webkit-user-select:none;font-size:26px;line-height:1.3}
+#stage button{border:0;padding:0;background:none}
+#native,#native>*{position:absolute}#native{inset:0}#native svg{display:block;left:0;top:0}.marked #native{filter:grayscale(1);opacity:.5}
+#evuios{left:924px;top:1114px;width:72px;height:72px;border-radius:18px!important;background:linear-gradient(145deg,#2f6bff,#16b7e6)!important;display:grid;place-items:center}#evuios svg{position:static;width:40px}
+/* 标出真假：蓝框和绿框，字写在车的状态栏中间的空处，不盖手机画面 */
+#marks{position:absolute;inset:0;pointer-events:none;font-size:24px;font-weight:600;color:#fff}#marks>*{position:absolute}#marks i{box-shadow:inset 0 0 0 4px var(--e)}#marks i.round{border-radius:20px;box-shadow:0 0 0 4px var(--e)}#marks i.pill{border-radius:54px;box-shadow:0 0 0 4px var(--e)}
+#marks p{display:flex;gap:10px;margin:0}#marks b{height:40px;padding:0 16px;font-weight:600;line-height:40px;white-space:nowrap;background:var(--c);border-radius:10px}
+#hub{position:absolute;left:0;top:60px;width:1920px;height:1040px;overflow:hidden;background:#0b101b;color:#f1f5f9}
+.day #hub{background:#f3f5f8;color:#0f172a}
+#hub header{height:78px;display:flex;align-items:center;gap:20px;padding:0 26px;font-size:25px;font-weight:600;border-bottom:1px solid #94a3b833}#hub header button{min-height:66px;padding:0 14px;font-weight:600}#hub header img{width:45px;border-radius:12px}
+#hub iframe{border:0;width:1280px;height:641px;transform:scale(1.5);transform-origin:0 0}
+#win{position:absolute;overflow:hidden}#win.slim{pointer-events:none}#win.slim>*{pointer-events:auto}
+#win>*{position:absolute}#win canvas{display:block;image-rendering:auto}
+#edge,#over,#keys,#full.tab{touch-action:none}#over,#full,#keys,#edge{cursor:default}#edge.grip{cursor:grab}
+#photo{right:0;bottom:0;top:0;overflow:hidden;background:#000;isolation:isolate}#photo img,#photo video{position:absolute;display:block;object-fit:fill}#old{position:absolute;inset:0;z-index:3}#old img{right:0;top:0}
+#photo.old{filter:brightness(.45)}
+#spots button{position:absolute;border-radius:16px!important}#spots button:hover{background:#3482ff26!important}
+#typed{position:absolute;display:flex;align-items:center;white-space:pre;overflow:hidden;pointer-events:none;font-size:30px}#typed u{text-decoration-thickness:2px;text-underline-offset:5px}
+@media (prefers-reduced-motion:no-preference){.go path{animation:go .7s linear infinite}@keyframes go{to{stroke-dashoffset:-180}}}
+</style>
+</head>
+<body>
+<div class="page">
+  <header><h1>EVUI 车机投屏</h1><p>上车后屏幕大概就是这样。</p></header>
+  <main>
+    <div class="bezel"><div class="glass"><div id="stage">
+      <div id="native"></div>
+      <div id="hub" hidden><header><button id="leave">‹ 返回</button><img alt="" src="__ICON__"><span>EVUI 投屏</span></header><iframe title="EvuiOS 里的 EVUI 页面"></iframe></div>
+      <div id="win" hidden><div id="photo"><div id="old" hidden></div><img id="shot" alt="手机画面"><video id="film" muted loop playsinline disablepictureinpicture hidden></video><div id="spots"></div><div id="typed"></div></div><canvas id="full"></canvas><canvas id="keys"></canvas><canvas id="over"></canvas><canvas id="edge"></canvas></div>
+      <div id="marks" aria-hidden="true"></div>
+    </div></div></div>
+    <div id="say" role="status"><p>正在载入车机界面…</p></div>
+  </main>
+  <aside>
+    <section id="truth"><label>标出哪些是真的<input id="mark" type="checkbox" role="switch"></label><dl>
+      <div class="evui"><dt>EVUI 画的</dt><dd>上车一模一样，用的是同一份程序。</dd></div>
+      <div class="phone"><dt>手机画面</dt><dd>真应用，但这里是录像和截图。上车是你手机的实时画面。</dd></div>
+      <div class="car"><dt>特斯拉的界面</dt><dd>画的示意图。上车是车原来的样子。</dd></div>
+    </dl></section>
+    <section><h2>一步步看</h2><ol id="steps"></ol></section>
+    <section><h2>车</h2><div class="seg" id="gears" role="group" aria-label="挡位"></div><div class="seg" id="lights" role="group" aria-label="白天或夜间"></div></section>
+    <section><h2>其他情况</h2><div class="chips" id="cases"></div></section>
+    <section><h2>出问题时怎么说</h2><div class="chips" id="troubles"></div></section>
+  </aside>
+</div>
+<script>
+const WASM='__WASM__';
+const PICS=__PICS__; // 主题-大小-画面 → {src, time, spots:[名字,左,上,右,下]}；real 开头的来自真手机的录像，会动的另有 film
+const THEMES=__THEMES__,CONTROL=__CONTROL__;
+</script>
+<script>__TESLA__</script>
+<script>
+const $=(q)=>document.querySelector(q),win=$('#win');
+const NAME='小米 17',HOT={is:'ready',ssid:'EVUI-KXQM',passphrase:'4820193756'},MAPS='com.google.android.apps.maps';
+
+/* ---------- 车机程序的界面代码（和车上是同一份源码，编译成了网页能运行的格式） ---------- */
+let rust;
+async function load(){
+  const packed=Uint8Array.from(atob(WASM),(c)=>c.charCodeAt(0));
+  const bytes=await new Response(new Blob([packed]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+  rust=(await WebAssembly.instantiate(bytes,{})).instance.exports;
+}
+function ask(question){
+  const body=new TextEncoder().encode(JSON.stringify(question));
+  const to=rust.question(body.length);new Uint8Array(rust.memory.buffer,to,body.length).set(body);
+  const from=rust.answer(),length=new DataView(rust.memory.buffer).getUint32(from,true);
+  const a=JSON.parse(new TextDecoder().decode(new Uint8Array(rust.memory.buffer,from+4,length)));
+  if(a?.error)throw Error(a.error);
+  if(a?.width)a.pixels=new Uint8ClampedArray(rust.memory.buffer,from+4+length,a.width*a.height*4).slice();
+  return a;
+}
+const drawn={}; // 画布 → {问题, 宽, 高, 可点区域}
+function paint(id,a){
+  const c=$('#'+id),ok=a&&a.width>0;c.hidden=!ok;
+  if(ok){c.width=a.width;c.height=a.height;c.getContext('2d').putImageData(new ImageData(a.pixels,a.width,a.height),0,0)}
+  return ok?a:null;
+}
+function surface(id,question){
+  const key=JSON.stringify(question);
+  if(drawn[id]?.key!==key)drawn[id]={key,...(paint(id,question&&ask(question))||{width:0,height:0,hits:[]})};
+  return drawn[id];
+}
+const hit=(d,x,y)=>d.hits.find(([l,t,w,h])=>x>=l&&x<l+w&&y>=t&&y<t+h)?.[4];
+
+/* ---------- 状态。规则和车机程序的 hub.rs、vehicle.rs 相同 ---------- */
+let dark=true,s,job=0;
+const fresh=()=>({gear:'P',brake:false,blind:false,joined:false,casting:false,known:false,trusted:false,phase:'',effort:0,trouble:'',overdue:false,failure:'',failedAt:0,running:true,
+  min:false,half:false,lastWide:true,wideAt:0,menuUntil:0,asked:false,hint:true,hintUntil:0,knowsTab:false,tabY:484,label:'',labelAt:0,
+  app:'home',real:false,trail:[],keys:false,field:'',composing:'',quiet:'',toldUntil:0,sw:-1,link:'good',mirror:false,page:false,since:0,note:''});
+s=fresh();
+const now=()=>performance.now(),playing=()=>s.phase==='playing',menu=()=>s.menuUntil>now(),slim=()=>s.mirror&&playing();
+function layout(){
+  if(!s.running||s.gear==='R')return '';
+  const wide=s.gear==='P'&&!s.brake&&!s.blind&&!s.half&&!slim();
+  if(!wide)s.lastWide=false,s.wideAt=0;
+  else if(!s.lastWide){s.wideAt||=now()+5000;if(now()>=s.wideAt)s.lastWide=true} // 车让窗口变小以后，停稳 5 秒才恢复
+  return wide&&s.lastWide?'full':'half';
+}
+function page(){ // 没有画面时占满窗口的说明
+  if(playing())return null;
+  if(s.phase==='connecting')return {is:'connecting',name:NAME,effort:s.effort};
+  if(s.phase==='approval')return {is:'approval',name:NAME};
+  if(s.phase==='waiting')return {is:'waiting',name:NAME,overdue:s.overdue,trouble:s.trouble||null};
+  if(s.failure)return {is:'failed',name:NAME,trouble:s.failure};
+  const here=s.joined&&(s.known||s.casting),status=!here?'未连上车机':s.casting?'已连上车机':'请在手机上点“开始投屏”';
+  return {is:'guide',hotspot:HOT,joined:s.joined,phones:here||s.known?[{id:'phone',name:NAME,status,present:here,can_connect:here&&s.casting,can_forget:!here}]:[]};
+}
+function tab(){ // 收起以后，右边缘只剩一个标签
+  const p=page(),stuck=p?.is==='failed'||p?.trouble||p?.overdue;
+  if(s.page)return p?.is==='guide'?null:{is:'thin-tab',lamp:!p?1:stuck?2:0};
+  const note=(title,detail)=>({is:'notice',title,detail}),recent=now()-s.failedAt<8000;
+  let label='EVUI';
+  if(!p)label='投屏中';
+  else if(p.is==='approval')return note('请在手机上点“允许连接”',NAME);
+  else if((p.is==='connecting'||p.is==='waiting'&&!stuck)&&!s.effort)return note('正在连接',NAME);
+  else if(p.is==='connecting'||p.is==='waiting'&&!stuck)label='重连中';
+  else if((p.trouble||p.is==='failed')&&recent)return note(ask({do:'page',view:p}).title,'点这里看怎么办');
+  else if(p.is==='waiting')label='无画面';
+  else if(p.is==='failed')label=/温度|电量|电源|停止/.test(p.trouble)?'已停止':'未连上';
+  if(s.label!==label){s.label=label;s.labelAt=now()}
+  if(now()-s.labelAt>=6000)return label==='EVUI'?null:{is:'thin-tab',lamp:label==='投屏中'?1:label==='重连中'?0:2};
+  if(label==='EVUI')return s.knowsTab||s.known?{is:'tab',label}:note('EVUI 已准备好','手机连上后，画面会自动出现');
+  return label==='投屏中'&&!s.knowsTab?note('投屏收在这里','点一下打开，按住可上下移动'):{is:'tab',label};
+}
+function edge(){ // 窗口左边缘的把手，点开是菜单
+  if(s.min)return null;
+  if(menu())return {is:'bar',full:layout()==='full',width:s.gear!=='P'||s.blind?1:s.brake?3:slim()?2:0,asked:playing()?s.asked:null,hint:stands()?'gone':s.hint?'drag':s.quiet||(s.link==='weak'?'weak':null)};
+  return {is:s.hintUntil>now()&&!stands()?'hint':'grip'};
+}
+const stands=()=>playing()&&s.link==='gone'; // 手机没回应，窗口里是旧画面
+function note(){ // 临时出现的提示：平时在右上角，画面停住时在中间
+  if(s.min||!playing())return null;
+  if(stands())return menu()?null:{is:'no-answer'};
+  if(s.sw>=0)return {is:'switch',stage:s.sw};
+  return s.quiet&&s.toldUntil>now()&&!menu()?{is:'silence',why:s.quiet}:null;
+}
+const after=(ms,then)=>{const id=++job;setTimeout(()=>{if(id===job){then();draw()}},ms)};
+const openMenu=()=>{s.menuUntil=now()+6000;s.hintUntil=0;s.asked=false;s.toldUntil=0},closeMenu=()=>{s.menuUntil=0};
+function picture(){
+  s.phase='waiting';s.trouble='';s.overdue=false;s.failure='';
+  after(900,()=>{const again=s.effort>0;s.phase='playing';s.effort=0;s.known=true;s.since||=Date.now();if(!again){s.min=false;if(s.hint)s.hintUntil=now()+12000}});
+}
+const act={
+  bar:openMenu,close:closeMenu,
+  full(){s.half=false;s.lastWide=true;s.hint=false;closeMenu()},
+  half(){s.half=true;s.hint=false;closeMenu()},
+  hide(){s.min=true;s.keys=false;s.label='';s.hintUntil=0;closeMenu()},
+  open(){s.min=false;s.knowsTab=true},show(){s.min=false},
+  ask(){openMenu();s.asked=true},
+  disconnect(){job++;s.phase='';s.keys=false;s.since=0;closeMenu()},cancel(){act.disconnect()},
+  connect(){s.failure='';s.trouble='';s.phase='connecting';s.effort=0;after(1100,()=>{if(s.trusted)picture();else s.phase='approval'})},
+  dismiss(){s.failure=''},forget(){s.known=false;s.trusted=false},
+  know(){s.toldUntil=0;s.sw=-1},
+  hear(){s.sw=0;closeMenu();after(1200,()=>{s.sw=1;s.quiet='';after(2500,()=>{s.sw=-1})})},
+};
+const perform=(a)=>{if(a&&act[a[0]])act[a[0]](a[1]);draw()};
+function pull(smaller){ // 一根轴上三档：全屏、半屏、收起
+  s.hint=false;s.hintUntil=0;
+  if(smaller)layout()==='half'?act.hide():act.half();
+  else if(s.min)act.open();
+  else if(layout()==='half')s.gear==='P'&&!s.brake&&!s.blind&&!slim()?act.full():openMenu();
+  draw();
+}
+
+/* ---------- 手机画面 ---------- */
+const TO=[[/高德普通版/,'nav'],[/返回车机桌面/,'home'],[/车屏最近任务/,'tasks'],[/^(车屏)?设置$/,'set'],[/Maps与YT Music|分屏组合|返回分屏|切换车屏任务|恢复工作区|左侧分屏打开，Maps$/,'pair'],
+  [/Search along route/,'find'],[/Clear results|(全屏打开 |(最近|桌面)应用，)Maps$/,'nav'],[/(全屏打开 |(最近|桌面)应用，)YT Music$/,'music'],[/^返回(上一层)?$|Navigate up/,'back'],[/悬浮键盘/,'keys']];
+function press(name){
+  closeMenu();s.note='';
+  const to=TO.find(([re])=>re.test(name))?.[1];
+  if(to==='keys')return s.keys?hideKeys():openKeys();
+  if(to==='find'&&s.app==='find')return openKeys();
+  hideKeys();
+  if(to==='back')return show(s.trail.pop()||'home',false);
+  const plain=name.replace(/^.*：|^(最近|桌面)应用，/,''),real=/^real/.test(shown.name);
+  if(!to||real&&!PICS[`real-full-${to}`]){s.note=real?`录像里没有“${plain}”的画面。上车后点了就有反应。`:`“${plain}”由手机响应，这里没有截它的画面。上车后点了就有反应。`;return}
+  show(to);if(to==='find')openKeys();
+}
+function show(app,keep=true){
+  if(keep&&s.app!==app)s.trail.push(s.app);
+  if(app==='home')s.trail=[];
+  s.app=app;s.field=s.composing='';
+}
+// 真手机的录像只有全屏的三张：桌面、全屏地图、地图和音乐并排。其余用模拟手机里真实 EVUI 应用的截图。
+const shotName=(wide)=>slim()?'mirror':s.real&&wide&&PICS[`real-full-${s.app}`]?`real-full-${s.app}`:`${dark?'dark':'light'}-${wide?'full':'half'}-${s.app}`;
+let shown={name:'',w:0,h:0},lag=null,clock='14:12';
+function photo(W,H,wide){
+  const name=shotName(wide),img=$('#shot'),film=$('#film'),pic=PICS[name];
+  if(shown.name!==name){
+    // 换大小时手机要重新排版，新画面来之前，上一张停在屏幕原位不动
+    if(shown.w&&shown.w!==W&&!slim()&&shown.app===s.app&&!s.jump)lag={src:img.src,w:shown.w,h:shown.h,until:now()+650};else if(shown.app!==s.app||s.jump)lag=null;
+    img.src=pic.src;shown={name,w:W,h:H,app:s.app};clock=pic.time||clock;
+    film.hidden=!pic.film||matchMedia('(prefers-reduced-motion:reduce)').matches;
+    if(film.hidden)film.removeAttribute('src');else{film.src=pic.film;film.play().catch(()=>{film.hidden=true})}
+    $('#spots').innerHTML='';
+    for(const [label,l,t,r,b] of pic.spots||[]){
+      const e=document.createElement('button');e.setAttribute('aria-label',label);e.style.cssText=`left:${l}px;top:${t}px;width:${r-l}px;height:${b-t}px`;
+      if((r-l)*(b-t)<W*H/7){e.onclick=()=>{if(!handled){press(label);draw()}};$('#spots').append(e)} // 整张地图也算一个控件，不当按钮
+    }
+  }
+  s.jump=false;
+  img.style.cssText=film.style.cssText=slim()?`height:${H}px;right:0`:`left:0;top:0;width:${W}px;height:${H}px`;
+  const old=$('#old');old.hidden=!(lag&&lag.until>now());
+  if(!old.hidden){old.style.background=backdrop();old.innerHTML=`<img alt="" src="${lag.src}" style="width:${lag.w}px;height:${lag.h}px">`;setTimeout(draw,Math.max(20,lag.until-now()+10))}
+  typed(pic);
+}
+function typed(pic){
+  const box=$('#typed'),at=s.app==='find'&&pic.spots?.find(([n])=>/Search along route/.test(n)),text=s.field+s.composing;
+  box.hidden=!at||!text&&!s.keys;if(box.hidden)return;
+  const [,l,t,r,b]=at;box.style.cssText=`left:${l-6}px;padding-left:6px;top:${t+6}px;width:${r-l+2}px;height:${b-t-12}px;color:#1f1f1f;background:${text?'#fff':'none'}`;
+  box.textContent='';if(text){box.append(s.field);const u=document.createElement('u');u.textContent=s.composing;box.append(u)}
+}
+
+/* ---------- 键盘：按键、拼音和候选词都是车机程序在算 ---------- */
+let again=0,waiting=0,voice=[];
+function keyboard(question){
+  const a=ask(question);drawn.keys={key:'',...(paint('keys',a)||{width:0,height:0,hits:[]})};
+  for(const c of a.commands||[]){
+    if('text' in c){s.field+=c.text;s.composing='';if(c.enter)search()}
+    else if('composing' in c)s.composing=c.composing;
+    else if(c.action==='backspace')s.field=[...s.field].slice(0,-1).join('');
+    else if(c.action==='clear')s.field='';
+    else if(c.action==='search')search();
+    else if(c.listen)hear();
+    else if(c.listen===false&&c.cancel)voice.forEach(clearTimeout);
+    else if(c.listen===false){voice.forEach(clearTimeout);voice=[setTimeout(()=>said({final:'充电桩'}),500)]}
+  }
+  clearTimeout(waiting);if(a.patience&&s.keys)waiting=setTimeout(()=>{if(s.keys){keyboard({do:'out-of-patience'});draw()}},a.patience);
+  if(a.hidden)hideKeys();
+  return a;
+}
+const said=(speech)=>{if(!s.keys)return;if(speech.final){s.field+=speech.final;s.composing=''}keyboard({do:'hear',speech});draw()}; // 识别出来的字由手机写进输入框
+function hear(){ // 真机上由手机听、手机识别
+  voice.forEach(clearTimeout);voice=[];
+  const at=(ms,x)=>voice.push(setTimeout(()=>said(x),ms));
+  at(500,{level:.3});at(800,{level:.8});at(1000,{words:'充电'});at(1200,{level:.4});at(1500,{words:'充电桩'});at(1700,{level:.6});at(2000,{level:.1});at(2500,{final:'充电桩'});
+}
+function openKeys(){ // 没点输入框也能从底栏打开键盘，那时手机只说得出前台是哪个应用
+  s.keys=true;const map=/nav|pair|find|found/.test(s.app);
+  ask({do:'light',dark});
+  keyboard({do:'type',editor:{kind:'text',action:'search',hint:s.app==='find'?'Search along route':null,app:map?MAPS:null},searches:[]});
+}
+function hideKeys(){s.keys=false;clearInterval(again);clearTimeout(waiting);voice.forEach(clearTimeout)}
+function search(){
+  hideKeys();
+  if(s.app!=='find')s.field='',s.note='手机上没有打开的输入框，这些字没有地方去。先点一个输入框，比如地图右上角的放大镜。';
+  else if(/充电|超充/.test(s.field))show('found');
+  else s.note=`手机收到了“${s.field}”并开始搜索。这里只截了“充电桩”的结果，换这个词试试。`;
+}
+
+/* ---------- 触摸：和上屏程序相同的判断 ---------- */
+const place={x:0,y:0,w:0,h:0};let press_=null,handled=false,hadMenu=false;
+const at=(e)=>{const r=$('#stage').getBoundingClientRect(),k=1920/r.width;return [(e.clientX-r.left)*k-place.x,(e.clientY-r.top)*k-place.y]};
+const overAt=()=>{
+  const o=drawn.over||{width:0},right=place.w-o.width-24,keys=s.keys&&drawn.keys?.width?drawn.keys.height:0;
+  if(!stands())return {o,x:Math.max(0,right),y:24};
+  return {o,x:Math.max(0,Math.min((photoLeft()+place.w-o.width)/2,right)),y:Math.max(24,(place.h-keys-o.height)/2)};
+};
+// 把手和菜单贴着手机画面的左边，中心在同一行；半屏开着键盘时让到键盘上方。
+const photoLeft=()=>slim()&&!s.min?place.w-Math.round(place.h*1080/2400):0;
+function edgeAt(){
+  const o=drawn.edge||{width:0,height:0},x=Math.max(0,Math.min(photoLeft(),place.w-o.width)),k=drawn.keys;
+  const low=place.y+place.h-8-(s.keys&&k?.width&&x+o.width>place.w-k.width?k.height:0);
+  return {o,grip:o.width>0&&o.width<76,x,y:Math.max(68,Math.min(low-o.height,s.tabY-o.height/2))-place.y};
+}
+win.addEventListener('pointerdown',(e)=>{
+  if(e.button)return;
+  const [x,y]=at(e),within=(a,more)=>a.o.width&&x>=a.x-more&&x<a.x+a.o.width+more&&y>=a.y-more&&y<a.y+a.o.height+more;
+  const over=overAt(),side=edgeAt(),onEdge=!s.min&&within(side,0),onOver=!onEdge&&within(over,0),beside=!onEdge&&!onOver&&side.grip&&within(side,24);
+  const k=drawn.keys,kx=x-(place.w-(k?.width||0)),ky=y-(place.h-(k?.height||0));
+  handled=true;
+  if(s.keys&&!onOver&&!onEdge&&k?.width&&kx>=0&&kx<k.width&&ky>=0){
+    press_={keys:true};const a=keyboard({do:'key-down',x:Math.round(kx),y:Math.round(ky)});
+    if(a.deleting)again=setTimeout(()=>{again=setInterval(()=>{keyboard({do:'key-again'});draw()},70)},400);
+  }else if(onEdge||beside)press_={edge:true,grip:side.grip,x:x-side.x,y:y-side.y,from:place.y+side.y+side.o.height/2};
+  else if(onOver)press_={over:true,x:x-over.x,y:y-over.y};
+  else if(s.min)press_={tab:true,x,y,from:s.tabY};
+  else if(drawn.full?.width)press_={full:true,x,y};
+  else{handled=false;press_=null;hadMenu=menu();if(hadMenu){closeMenu();draw()}return}
+  Object.assign(press_,{cx:e.clientX,cy:e.clientY});try{win.setPointerCapture(e.pointerId)}catch{}
+  draw();
+});
+win.addEventListener('pointermove',(e)=>{
+  const p=press_;if(!p||p.keys||p.pulled)return;
+  const k=1920/$('#stage').getBoundingClientRect().width,dx=(e.clientX-p.cx)*k,dy=(e.clientY-p.cy)*k;
+  if(Math.abs(dx)>16||Math.abs(dy)>16)p.dragged=true;
+  if((p.tab||p.grip)&&(p.sliding||Math.abs(dy)>16&&Math.abs(dy)>Math.abs(dx))){p.sliding=true;if(p.tab)s.knowsTab=true;s.tabY=Math.max(132,Math.min(1028,p.from+dy));draw();return}
+  if(!p.edge&&!p.tab)return;
+  if(Math.abs(dx)>=(p.tab?40:90)){p.pulled=true;$('#edge').style.translate='';pull(dx>0)}
+  else if(p.edge&&p.dragged)$('#edge').style.translate=`${Math.max(dx,-10)}px`;
+});
+$('#photo').onclick=(e)=>{if(handled||hadMenu||e.target.closest('button'))return;s.note=`这里是${/^real/.test(shown.name)?'录像':'截图'}，只有画面上的按钮能点。上车后地图可以拖、可以缩放。`;draw()};
+const release=()=>{
+  const p=press_;press_=null;if(!p)return;
+  $('#edge').style.translate='';clearInterval(again);clearTimeout(again);
+  if(p.keys){if(s.keys)keyboard({do:'key-up'})}
+  else if(p.dragged||p.pulled||p.sliding);
+  else if(p.grip)openMenu();
+  else if(p.edge)perform(hit(drawn.edge,p.x,p.y));
+  else if(p.over)perform(hit(drawn.over,p.x,p.y));
+  else if(p.tab)perform(['open']);
+  else perform(hit(drawn.full,p.x,p.y));
+  draw();
+};
+win.addEventListener('dragstart',(e)=>e.preventDefault()); // 把手下面是图片，别让浏览器去拖它
+win.addEventListener('pointerup',release);win.addEventListener('pointercancel',()=>{if(press_)press_.dragged=true;release()});
+
+/* ---------- 把当前状态画到车机屏幕上 ---------- */
+const tones={},backdrop=()=>tones[dark]||=`rgb(${ask({do:'backdrop',dark})})`;
+function draw(){
+  if(!rust)return;
+  hub();
+  const l=layout(),view=s.min?tab():page(),show_=l&&(!s.min||view);
+  win.hidden=!show_;
+  if(show_&&s.min){
+    const a=surface('full',{do:'screen',view,width:1920,height:1040,dark});
+    Object.assign(place,{x:1920-a.width,y:Math.max(68,Math.min(1092-a.height,s.tabY-a.height/2)),w:a.width,h:a.height});
+    surface('over',null);surface('edge',null);
+  }else if(show_){
+    const wide=l==='full',W=wide?1920:1180,H=1040;
+    Object.assign(place,{x:1920-W,y:60,w:W,h:H});
+    const [n,e]=[note(),edge()];
+    surface('full',view&&{do:'screen',view,width:W,height:H,dark});surface('over',n&&{do:'overlay',view:n,dark});surface('edge',e&&{do:'edge',view:e,dark});
+    if(!view)photo(W,H,wide);
+  }
+  const only=slim()&&show_&&!s.min;
+  win.className=only?'slim':'';win.style.cssText=`left:${place.x}px;top:${place.y}px;width:${place.w}px;height:${place.h}px`;
+  $('#full').className=s.min?'tab':'';
+  $('#photo').hidden=s.min||!playing();$('#photo').style.width=`${place.w-photoLeft()}px`;$('#photo').classList.toggle('old',stands());
+  for(const [q,a] of [['#over',overAt()],['#edge',edgeAt()]]){const c=$(q);c.className=a.grip?'grip':'';c.style.left=`${a.x}px`;c.style.top=`${a.y}px`;c.hidden=!a.o.width}
+  const k=$('#keys');k.hidden=!s.keys||s.min||!playing();if(!k.hidden){k.style.left=`${place.w-k.width}px`;k.style.top=`${place.h-k.height}px`}
+  native();truth();tell();
+}
+
+/* ---------- 标出哪些是真的 ---------- */
+let marked=true;try{marked=localStorage.getItem('evui-marks')!=='off'}catch{}
+$('#mark').checked=marked;
+$('#mark').onchange=(e)=>{marked=e.target.checked;try{localStorage.setItem('evui-marks',marked?'on':'off')}catch{}draw()};
+function truth(){
+  $('#stage').classList.toggle('marked',marked);const box=$('#marks');box.hidden=!marked;if(!marked)return;
+  const out=[],frame=(kind,x,y,w,h)=>out.push(`<i class="${kind}" style="left:${x}px;top:${y}px;width:${w}px;height:${h}px"></i>`),flag=(kind,text)=>`<b class="${kind}">${text}</b>`,put=(at,...flags)=>out.push(`<p style="${at}">${flags.join('')}</p>`);
+  const ours=flag('evui','EVUI 画的，上车一样'),above=(...flags)=>put('left:820px;top:12px',...flags); // 车的状态栏中间没有东西
+  put('left:1262px;top:1130px',flag('car','特斯拉的界面，示意图'));
+  if(!$('#hub').hidden){frame('evui',0,60,1920,1040);above(flag('evui','真实页面，上车一样'))}
+  else if(s.brake){frame('car pill',20,320,108,520);put('left:146px;top:560px',flag('car','车的换挡条'))}
+  if(!win.hidden){
+    const {x,y,w,h}=place,shows=!s.min&&playing(),left=x+photoLeft();
+    if(s.min){frame('evui',x,y,w,h);put(`right:${1928-x}px;top:${y+h/2-20}px`,flag('evui','EVUI 画的'))}
+    else if(!shows){frame('evui',x,y,w,h);above(ours)}
+    else{
+      frame('phone',left,y,x+w-left,h);above(ours,flag('phone',/^real/.test(shown.name)?'手机画面：你手机的录像':'手机画面：真应用的截图'));
+      for(const a of [edgeAt(),overAt()])if(a.o.width)frame('evui round',x+a.x,y+a.y,a.o.width,a.o.height);
+    }
+    const k=$('#keys');if(!k.hidden)frame('evui',x+w-k.width,y+h-k.height,k.width,k.height);
+  }
+  box.innerHTML=out.join('');
+}
+
+/* ---------- 特斯拉自己的界面（示意） ---------- */
+let nativeKey='';
+function native(){
+  const key=[s.gear,s.brake,s.blind,dark,clock].join();$('#stage').classList.toggle('day',!dark);
+  if(key===nativeKey)return;nativeKey=key;
+  $('#native').innerHTML=tesla({gear:s.gear,brake:s.brake,blind:s.blind,dark,time:clock})+`<button id="evuios" aria-label="打开 EvuiOS 里的 EVUI 页面" title="EvuiOS。车上在应用抽屉里"><svg viewBox="0 0 40 40" fill="#fff"><rect x="3" y="3" width="15" height="15" rx="4"/><rect x="22" y="3" width="15" height="15" rx="4" opacity=".6"/><rect x="3" y="22" width="15" height="15" rx="4" opacity=".6"/><rect x="22" y="22" width="15" height="15" rx="4"/></svg></button>`;
+  $('#evuios').onclick=()=>{s.page=!s.page;if(s.page)s.min=true;draw()};
+}
+
+/* ---------- EvuiOS 里的 EVUI 页面：真实页面，数据由这里给 ---------- */
+let hubKey='';
+function hub(){
+  const open=s.page&&s.gear!=='R',box=$('#hub');box.hidden=!open;
+  const key=open?String(dark):'';if(key===hubKey)return;hubKey=key;
+  box.querySelector('iframe').srcdoc=open?CONTROL.replace('/*THEME*/',THEMES[dark?'dark':'light']):'';
+}
+$('#leave').onclick=()=>{s.page=false;s.label='';draw()};
+function controlPage(){
+  const p=page();if(p)return ask({do:'page',view:p});
+  const other=s.quiet==='source',quiet={phone:'声音还在手机上。在车机的蓝牙里连上这部手机，就从车上出声，方向盘也能切歌。',muted:'现在听不到手机的声音。手机设成了“仅浏览器”出声。在手机的 EVUI 里改成“仅手机 / 蓝牙”。',source:'车机没在放手机的声音。现在停在别的音源上。'}[s.quiet];
+  const button=(label,primary,confirm,d)=>({label,primary,confirm,request:{do:d}});
+  return {title:NAME,body:'正在投屏',warning:!!quiet||s.link!=='good',note:s.link==='gone'?'手机没有回应。画面先停在这里，恢复后会自动继续。':s.sw===0?'正在切到手机的声音。车机的媒体会换到蓝牙。':quiet||(s.link==='weak'?'和手机之间的信号弱，画面会不够清楚。':`声音走车机蓝牙，来自“${NAME}”。`),
+    steps:[],done:0,code:false,phones:[],since_ms:s.since,buttons:[other&&button('切到手机声音',true,null,'hear_phone'),s.min?button('显示画面',!other,null,'open'):button('收起画面',false,null,'hide'),button('断开',false,'确认断开','disconnect')].filter(Boolean)};
+}
+const DO={open:'show',hide:'hide',disconnect:'disconnect',cancel:'cancel',dismiss:'dismiss',hear_phone:'hear',connect:'connect',forget:'forget'};
+window.addEventListener('message',(e)=>{
+  const {evui,method,params}=e.data||{};if(!evui||e.source!==$('#hub iframe').contentWindow)return;
+  let out=null;
+  if(method==='native.status')out={running:s.running,status:s.running?{state:'ready',hotspot:ask({do:'hotspot',hotspot:HOT}),page:controlPage()}:null};
+  else if(method==='files.write'&&params.path==='request.json')perform([DO[JSON.parse(decodeURIComponent(escape(atob(params.base64)))).do]]);
+  else if(method==='native.control'){s={...s,...(params.action==='stop'?{running:false,phase:'',keys:false}:{running:true,phase:'',joined:false,min:true,label:''})};draw()}
+  e.source.postMessage({evui,out},'*');
+});
+
+/* ---------- 场景 ---------- */
+const on=(more={})=>({joined:true,casting:true,known:true,trusted:true,phase:'playing',hint:false,since:Date.now()-14*60e3,...more});
+const STEPS=[
+  ['手机还没连上',()=>({})],
+  ['在手机上确认',()=>({joined:true,casting:true,phase:'approval'})],
+  ['停车时占满屏幕',()=>on({app:'nav',trail:['home'],real:true})],
+  ['地图和音乐并排',()=>on({app:'pair',trail:['home'],real:true})],
+  ['沿途找充电桩',()=>on({app:'find',trail:['home','nav'],keys:true})],
+  ['半屏，左边留给车',()=>on({app:'nav',trail:['home'],half:true})],
+  ['踩刹车换挡',()=>on({app:'nav',trail:['home'],brake:true,lastWide:false})],
+  ['开车时',()=>on({app:'pair',trail:['home'],gear:'D',lastWide:false})],
+  ['挂倒挡',()=>on({app:'pair',gear:'R',lastWide:false})],
+  ['收起以后',()=>on({app:'nav',min:true})],
+  ['EvuiOS 里的 EVUI 页面',()=>on({app:'nav',min:true,page:true,knowsTab:true})],
+];
+const CASES=[
+  ['手机桌面',()=>on({real:true})],['随便点手机画面',()=>on({app:'nav',trail:['home']})],['手机镜像',()=>on({mirror:true})],['打转向灯',()=>on({app:'nav',gear:'D',blind:true,lastWide:false})],
+  ['声音还在手机上',()=>on({app:'pair',quiet:'phone',toldUntil:now()+12000})],['车机在放收音机',()=>on({app:'pair',quiet:'source',toldUntil:now()+12000})],
+  ['信号弱',()=>on({app:'nav',link:'weak',menuUntil:now()+6000})],['手机没回应',()=>on({app:'nav',link:'gone'})],['以前连过的手机',()=>({known:true,trusted:true})],
+];
+const bad=(failure,casting=true)=>()=>({joined:true,casting,known:true,failure,failedAt:now()}),stuck=(more)=>()=>({joined:true,casting:true,known:true,trusted:true,phase:'waiting',failedAt:now(),...more});
+const TROUBLES=[['手机上点了拒绝',bad('declined')],['没人确认',bad('unanswered')],['连不上手机',bad('silent')],['连接断了',bad('lost')],['版本太旧',bad('outdated')],['手机太热',bad('手机温度过高，已停止投屏',false)],['手机没电',bad('手机电量过低，已停止投屏',false)],
+  ['虚拟屏关了',stuck({trouble:'虚拟屏已关闭，请在手机端重新开启'})],['试用用完',stuck({trouble:'该账号今日试用已结束，明日 00:00 恢复，可兑换卡密继续使用。'})],['画面不出来',stuck({overdue:true})],['正在重连',()=>({joined:true,casting:true,known:true,trusted:true,phase:'connecting',effort:1})]];
+let current='';
+function scene(name,make){
+  job++;hideKeys();lag=null;const tabY=s.tabY;
+  s={...fresh(),tabY,...make(),jump:true};current=name;
+  if(s.keys)openKeys();
+  draw();marks();
+}
+function marks(){
+  for(const b of document.querySelectorAll('[data-scene]'))b.dataset.scene===current?b.setAttribute('aria-current','true'):b.removeAttribute('aria-current');
+  for(const b of document.querySelectorAll('[data-gear]'))b.setAttribute('aria-pressed',String(b.dataset.gear===s.gear));
+  for(const b of document.querySelectorAll('[data-dark]'))b.setAttribute('aria-pressed',String(!!+b.dataset.dark===dark));
+}
+const button=(into,text,data,click)=>{const b=document.createElement('button');b.textContent=text;Object.assign(b.dataset,data);b.onclick=click;into.append(b)};
+for(const [name,make] of STEPS){const li=document.createElement('li');button(li,name,{scene:name},()=>scene(name,make));$('#steps').append(li)}
+for(const [box,list] of [['#cases',CASES],['#troubles',TROUBLES]])for(const [name,make] of list)button($(box),name,{scene:name},()=>scene(name,make));
+for(const g of ['P','R','N','D'])button($('#gears'),g,{gear:g},()=>{s.gear=g;s.brake=false;s.note='';closeMenu();draw();marks()});
+for(const [name,d] of [['夜间',1],['白天',0]])button($('#lights'),name,{dark:d},()=>{dark=!!d;s.jump=true;s.note=playing()&&!s.min?`手机画面的深浅由手机自己定，${/^real/.test(shotName(layout()==='full'))?'所以录像没有变。':`这里换成了手机${dark?'夜间':'白天'}时的截图。`}`:'';s.keys&&keyboard({do:'light',dark});draw();marks()});
+
+/* ---------- 屏幕下面的一句说明，和该谁做下一步 ---------- */
+let toldKey='';
+function tell(){
+  const [text,label,then]=(()=>{
+    if(!s.running)return ['EVUI 停了，屏幕上什么都不留。'];
+    if(s.gear==='R')return ['挂倒挡，投屏马上让开，倒车影像完整显示。读不到挡位时也一样，宁可不显示。','挂回 P 挡',()=>{s.gear='P';marks()}];
+    if(s.note)return [s.note];
+    if(s.page)return ['连接、断开、重新启动都在 EvuiOS 的这一页，说的话和投屏窗口里一致。开着这页时，右边的标签缩成窄条，不挡按钮。'];
+    if(s.brake)return ['没有换挡拨杆的车，踩下刹车，屏幕左边会出现换挡条。投屏马上让成半屏，不会挡住它。','松开刹车',()=>{s.brake=false;marks()}];
+    if(s.blind)return ['左侧盲区画面和投屏互不遮挡，导航不用停。'];
+    if(!s.phase&&!s.failure&&s.joined&&s.casting)return ['断开以后手机不会自己又连回来。想继续，点屏幕里的“连接”。'];
+    if(!s.phase&&!s.failure&&s.joined)return ['手机连上热点后，提示自动变成下一步，不用碰车机。','手机点“开始投屏”',()=>{s.casting=true;act.connect()}];
+    if(!s.phase&&!s.failure)return s.known?['以前连过的手机会自己连上，不用再扫码。','手机连上热点',()=>{s.joined=s.casting=true;act.connect()}]:['第一次用，拿手机扫这个码，以后上车自动连接。网页里的码只是样子，扫了连不上，点右边的按钮往下看。','手机扫码',()=>{s.joined=true}];
+    if(s.phase==='approval')return ['提示和图都指向手机上要点的那个按钮。点过一次，以后不再问。','手机点“允许连接”',()=>{s.trusted=true;picture()}];
+    if(s.failure&&!s.casting)return ['先说发生了什么，再说怎么办。手机上重新开始后，画面自己回来。','手机点“开始投屏”',()=>{s.casting=s.trusted=true;act.connect()}];
+    if(s.failure)return ['先说发生了什么，再说怎么办，按钮就在下面。点“重新连接”试试。'];
+    if(s.trouble||s.overdue||s.effort)return ['手机那边恢复后，画面自己回来，不用重新连接。','手机恢复正常',picture];
+    if(!playing())return ['不用操作，几秒就好。'];
+    if(s.min)return ['投屏收在右边缘，手机还连着。点标签打开，按住可以上下挪，6 秒后缩成窄条。'];
+    if(menu())return ['菜单从把手后面拉出来，只管窗口大小、收起和断开，6 秒不点就自己收起。返回、桌面和分屏用手机自己的底栏。'];
+    if(s.link==='gone')return ['画面停住时整个变暗，提示放在中间，免得照着旧地图开。这时的点按不会攒着，恢复后不会突然连点。','手机恢复',()=>{s.link='good'}];
+    if(s.link==='weak')return ['信号弱时画面会变糊，但保持流畅。点左边的把手能看到原因。'];
+    if(s.quiet)return ['听不到声音时提醒一次，点“知道了”以后不再打扰。'];
+    if(s.keys)return [s.app==='find'?'点“充电桩”直接搜，也可以打拼音，或点蓝色话筒说话。':'键盘也能从底栏打开。要先点一个输入框，打的字才有地方去。'];
+    if(s.app==='found')return ['沿途的充电站直接标在路线上。点右下角 Clear results 回到导航。'];
+    if(s.mirror)return ['手机竖着时只占右边一条，左边的地图还能看、能点。手机横过来会自动变宽。'];
+    if(s.real&&layout()==='half')return ['你手机的录像只有全屏的，半屏这张换成了模拟手机的截图。上车还是你自己的手机，会按半屏重新排好。'];
+    if(s.gear!=='P')return ['行驶中只占右侧，车速和路况留在左边。全屏要停车才能用。按住左边的把手往右拖可以收起。'];
+    if(layout()==='half')return ['按住左边的把手：往左拖回全屏，往右拖收起。上下拖可以把它挪开。'];
+    if(s.hintUntil>now())return ['第一次出画面时，左边的把手会说明自己怎么用，12 秒后缩回去；用过一次就不再出现。'];
+    if(s.real)return ['这是你手机投屏时的录像。上车就是这个样子，只是变成实时的。桌面和底栏能点，录到过的画面会跟着换。'];
+    return ['按住左边的把手往右拖，变成半屏；点一下打开菜单。画面里的图标都可以点。'];
+  })();
+  const key=text+(label||'');if(key===toldKey)return;toldKey=key;
+  const box=$('#say'),p=document.createElement('p');p.textContent=text;box.replaceChildren(p);
+  if(label){const b=document.createElement('button');b.textContent=label;b.onclick=()=>{then();draw()};box.append(b)}
+}
+
+const fit=()=>{$('#stage').style.transform=`scale(${$('.glass').clientWidth/1920})`};
+new ResizeObserver(fit).observe($('.glass'));fit();
+load().then(()=>{for(const p of Object.values(PICS)){const i=new Image;i.src=p.src}scene(...STEPS[2]);setInterval(draw,250)}).catch((e)=>{$('#say p').textContent=`载入失败：${e.message}。请换新版的 Chrome、Edge 或 Safari 打开。`});
+</script>
+</body>
+</html>

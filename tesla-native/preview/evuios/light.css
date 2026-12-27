@@ -1,0 +1,6 @@
+:root { color-scheme: light; --evui-bg: #f3f5f8; --evui-surface: #ffffff; --evui-card: #ffffff; --evui-card-active: #eef1f6; --evui-border: rgba(15, 23, 42, 0.08);
+  --evui-text: #0f172a; --evui-muted: #64748b; --evui-primary: #2563eb; --evui-radius-card: 14px; --evui-radius-btn: 10px;
+  --evui-success: #15803d; --evui-warning: #b45309; --evui-danger: #dc2626; }
+.evui-card, .evui-list {
+  box-shadow: 0 2px 10px rgba(15, 23, 42, 0.04);
+}

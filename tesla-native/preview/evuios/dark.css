@@ -1,0 +1,10 @@
+:root { color-scheme: dark; --evui-bg: #0b101b; --evui-surface: #0f1726; --evui-card: rgba(22, 33, 52, 0.86); --evui-card-active: #20314d; --evui-border: rgba(148, 163, 184, 0.14);
+  --evui-text: #f1f5f9; --evui-muted: #8ba0be; --evui-primary: #3b82f6; --evui-radius-card: 16px; --evui-radius-btn: 11px;
+  --evui-success: #22c55e; --evui-warning: #f59e0b; --evui-danger: #ef4444; }
+html, body {
+  background-image: radial-gradient(ellipse 80% 45% at 50% -10%, rgba(59, 130, 246, 0.14), transparent 65%);
+  background-attachment: fixed;
+}
+.evui-card, .evui-list {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.06), 0 8px 22px rgba(2, 6, 23, 0.28);
+}

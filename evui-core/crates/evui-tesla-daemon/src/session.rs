@@ -1,0 +1,265 @@
+//! The single running projection session: where driver input goes, and the sink its media comes through.
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
+
+use evui_carlife::CarLifeInputCommand;
+use evui_carplay::rtsp::CarPlaySessionCommand;
+use evui_media_bus::{
+    LinkHealth, Playback,
+    AudioFrame, AudioStreamConfig, EncodedVideoFrame, HeadunitViewportLayout, NormalizedTouch, ProjectionSink, ProtocolKind,
+    SemanticKey, SessionLifecycle, Speech, TextEditor, TouchPhase, VideoStreamConfig,
+};
+use evui_proto::{EvuiClientCommand, ImeCommand};
+use tokio::sync::mpsc;
+
+use crate::AudioRoutingPolicy;
+use crate::fanout::{Fanout, PacketKind};
+use crate::ipc::{encode_audio_frame_ipc, encode_video_config_ipc, encode_video_frame_ipc};
+
+pub type SessionId = u64;
+
+const KEYFRAME_MIN_INTERVAL: Duration = Duration::from_millis(500);
+
+#[derive(Clone)]
+pub enum SessionCommands {
+    Evui(mpsc::Sender<EvuiClientCommand>),
+    CarLife(mpsc::Sender<CarLifeInputCommand>),
+    CarPlay(mpsc::Sender<CarPlaySessionCommand>),
+}
+
+#[derive(Default)]
+struct Pointers([Option<(f32, f32)>; 10]);
+
+/// Routes input from the screen and steering wheel to whichever session is active.
+#[derive(Default)]
+pub struct Router {
+    active: RwLock<Option<(SessionId, SessionCommands)>>,
+    pointers: Mutex<Pointers>,
+    last_keyframe_request: Mutex<Option<Instant>>,
+}
+
+impl Router {
+    pub fn activate(&self, id: SessionId, commands: SessionCommands) {
+        *self.pointers.lock().unwrap() = Pointers::default();
+        *self.last_keyframe_request.lock().unwrap() = None;
+        *self.active.write().unwrap() = Some((id, commands));
+    }
+
+    pub fn deactivate(&self) {
+        *self.active.write().unwrap() = None;
+    }
+
+    fn is_active(&self, id: SessionId) -> bool {
+        self.active.read().unwrap().as_ref().is_some_and(|(a, _)| *a == id)
+    }
+
+    fn commands(&self) -> Option<SessionCommands> {
+        self.active.read().unwrap().as_ref().map(|(_, c)| c.clone())
+    }
+
+    pub fn touch(&self, t: NormalizedTouch) {
+        if let Some(slot) = self.pointers.lock().unwrap().0.get_mut(usize::from(t.pointer_id)) {
+            *slot = matches!(t.phase, TouchPhase::Down | TouchPhase::Move).then_some((t.x, t.y));
+        }
+        match self.commands() {
+            Some(SessionCommands::Evui(tx)) => drop(tx.try_send(EvuiClientCommand::Touch(t))),
+            Some(SessionCommands::CarLife(tx)) => drop(tx.try_send(CarLifeInputCommand::NormalizedTouch(t))),
+            Some(SessionCommands::CarPlay(tx)) => drop(tx.try_send(CarPlaySessionCommand::Touch(t))),
+            None => {}
+        }
+    }
+
+    /// Lifts every finger the phone still thinks is down, e.g. when the reversing camera takes the screen.
+    pub fn cancel_touches(&self) {
+        let held = std::mem::take(&mut *self.pointers.lock().unwrap());
+        for (id, at) in held.0.into_iter().enumerate() {
+            if let Some((x, y)) = at {
+                self.touch(NormalizedTouch { phase: TouchPhase::Cancel, pointer_id: id as u8, x, y, timestamp_ms: 0 });
+            }
+        }
+    }
+
+    pub fn key(&self, key: SemanticKey) {
+        match self.commands() {
+            Some(SessionCommands::Evui(tx)) => {
+                if let Some(code) = android_key_code(key) {
+                    let _ = tx.try_send(EvuiClientCommand::AndroidKeyCode(code));
+                }
+            }
+            Some(SessionCommands::CarLife(tx)) => drop(tx.try_send(CarLifeInputCommand::SemanticKey(key))),
+            Some(SessionCommands::CarPlay(tx)) => drop(tx.try_send(CarPlaySessionCommand::Key(key))),
+            None => {}
+        }
+    }
+
+    /// Only EVUI phones ask for typing; the others draw their own keyboard into the picture.
+    pub fn typing(&self, command: ImeCommand) {
+        if let Some(SessionCommands::Evui(tx)) = self.commands() {
+            let _ = tx.try_send(EvuiClientCommand::Typing(command));
+        }
+    }
+
+    pub fn layout(&self, layout: HeadunitViewportLayout) {
+        match self.commands() {
+            Some(SessionCommands::Evui(tx)) => {
+                if let Some((width, height)) = layout.dimensions() {
+                    let _ = tx.try_send(EvuiClientCommand::SetViewport { width, height });
+                }
+            }
+            Some(SessionCommands::CarPlay(tx)) => drop(tx.try_send(CarPlaySessionCommand::SetLayout(layout))),
+            Some(SessionCommands::CarLife(_)) | None => {}
+        }
+    }
+
+    pub fn dark_mode(&self, dark: bool) {
+        if let Some(SessionCommands::CarPlay(tx)) = self.commands() {
+            let _ = tx.try_send(CarPlaySessionCommand::SetDarkMode(dark));
+        }
+    }
+
+    /// Encoding a keyframe costs the phone a bitrate spike, so bursts of requests collapse into one.
+    pub fn request_keyframe(&self) {
+        let Some(cmd) = self.commands() else { return };
+        if !matches!(cmd, SessionCommands::Evui(_) | SessionCommands::CarPlay(_)) {
+            return;
+        }
+        let mut last = self.last_keyframe_request.lock().unwrap();
+        if last.is_none_or(|t| t.elapsed() >= KEYFRAME_MIN_INTERVAL) {
+            *last = Some(Instant::now());
+            match cmd {
+                SessionCommands::Evui(tx) => drop(tx.try_send(EvuiClientCommand::RequestKeyFrame)),
+                SessionCommands::CarPlay(tx) => drop(tx.try_send(CarPlaySessionCommand::RequestKeyFrame)),
+                SessionCommands::CarLife(_) => {}
+            }
+        }
+    }
+
+    pub fn disconnect(&self) {
+        match self.commands() {
+            Some(SessionCommands::Evui(tx)) => drop(tx.try_send(EvuiClientCommand::Disconnect)),
+            Some(SessionCommands::CarLife(tx)) => drop(tx.try_send(CarLifeInputCommand::Disconnect)),
+            Some(SessionCommands::CarPlay(tx)) => drop(tx.try_send(CarPlaySessionCommand::Disconnect)),
+            None => {}
+        }
+    }
+}
+
+fn android_key_code(key: SemanticKey) -> Option<u16> {
+    match key {
+        SemanticKey::Home => Some(3),
+        SemanticKey::Back => Some(4),
+        SemanticKey::CallAccept => Some(5),
+        SemanticKey::CallReject => Some(6),
+        SemanticKey::MediaPlayPause => Some(85),
+        SemanticKey::MediaNext => Some(87),
+        SemanticKey::MediaPrevious => Some(88),
+        SemanticKey::MediaPlay => Some(126),
+        SemanticKey::MediaPause => Some(127),
+        SemanticKey::VoiceLongAssistant => Some(231),
+        SemanticKey::VoiceShortNative => None,
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum SessionEvent {
+    Lifecycle(SessionLifecycle),
+    Notice(Option<String>),
+    FirstPicture,
+    PhoneMuted(bool),
+    /// The field the driver wants to type into, or `None` once it is gone.
+    Editor(Option<TextEditor>),
+    Speech(Speech),
+    Link(LinkHealth),
+    /// The phone issued a new resume token; the previous one is dead within seconds.
+    Token(String),
+    Ended(SessionEnd),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SessionEnd {
+    LocalRequest,
+    EndedByPhone,
+    LinkLost(String),
+    /// The phone speaks a dialect this car does not; another try ends the same way.
+    Unsupported(String),
+    Rejected { reason: String, trust_revoked: bool },
+}
+
+/// Forwards media only while its session is the active one, so a dying session cannot draw over its successor.
+pub struct SessionSink {
+    pub id: SessionId,
+    pub router: Arc<Router>,
+    pub fanout: Arc<Fanout>,
+    pub events: mpsc::UnboundedSender<(SessionId, SessionEvent)>,
+    pub audio_policy: AudioRoutingPolicy,
+    pub showed_picture: AtomicBool,
+}
+
+impl ProjectionSink for SessionSink {
+    fn on_lifecycle(&self, protocol: ProtocolKind, state: SessionLifecycle) {
+        tracing::info!(id = self.id, ?protocol, ?state, "session state");
+        let _ = self.events.send((self.id, SessionEvent::Lifecycle(state)));
+    }
+
+    fn on_notice(&self, _protocol: ProtocolKind, notice: Option<String>) {
+        if notice.is_some() {
+            // The next keyframe reports the picture as back.
+            self.showed_picture.store(false, Ordering::Relaxed);
+        }
+        let _ = self.events.send((self.id, SessionEvent::Notice(notice)));
+    }
+
+    fn on_phone_muted(&self, _protocol: ProtocolKind, muted: bool) {
+        let _ = self.events.send((self.id, SessionEvent::PhoneMuted(muted)));
+    }
+
+    fn on_editor(&self, _protocol: ProtocolKind, editor: Option<TextEditor>) {
+        let _ = self.events.send((self.id, SessionEvent::Editor(editor)));
+    }
+
+    fn on_speech(&self, _protocol: ProtocolKind, speech: Speech) {
+        let _ = self.events.send((self.id, SessionEvent::Speech(speech)));
+    }
+
+    fn on_link(&self, _protocol: ProtocolKind, health: LinkHealth) {
+        let _ = self.events.send((self.id, SessionEvent::Link(health)));
+    }
+
+    fn playback(&self) -> Option<Playback> {
+        self.router.is_active(self.id).then(|| self.fanout.playback())
+    }
+
+    fn on_video_config(&self, config: VideoStreamConfig) {
+        tracing::info!(id = self.id, codec = %config.rfc6381_codec, w = config.width, h = config.height, fps = config.fps, "video format");
+        if self.router.is_active(self.id) {
+            self.fanout.can_ask_for_pictures(matches!(config.protocol, ProtocolKind::Evui | ProtocolKind::CarPlay));
+            self.fanout.publish(PacketKind::Config, encode_video_config_ipc(&config));
+        }
+    }
+
+    fn on_video_frame(&self, frame: EncodedVideoFrame) {
+        if !self.router.is_active(self.id) {
+            return;
+        }
+        let kind = if frame.key_frame { PacketKind::KeyFrame } else { PacketKind::DeltaFrame };
+        self.fanout.publish(kind, encode_video_frame_ipc(&frame));
+        if frame.key_frame && !self.showed_picture.swap(true, Ordering::Relaxed) {
+            let _ = self.events.send((self.id, SessionEvent::FirstPicture));
+        }
+    }
+
+    fn on_audio_config(&self, config: AudioStreamConfig) {
+        tracing::info!(id = self.id, rate = config.sample_rate, channels = config.channels, policy = ?self.audio_policy, "audio format");
+    }
+
+    fn on_audio_frame(&self, frame: AudioFrame) {
+        if self.audio_policy == AudioRoutingPolicy::BluetoothSafe && frame.protocol != ProtocolKind::CarPlay {
+            return;
+        }
+        if self.router.is_active(self.id) {
+            self.fanout.publish(PacketKind::Audio, encode_audio_frame_ipc(&frame));
+        }
+    }
+}

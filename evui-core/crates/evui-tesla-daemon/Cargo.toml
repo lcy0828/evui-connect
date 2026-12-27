@@ -1,0 +1,40 @@
+[package]
+name = "evui-tesla-daemon"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "evui-tesla-daemon"
+path = "src/main.rs"
+
+[dependencies]
+bytes.workspace = true
+evui-carlife = { path = "../evui-carlife" }
+evui-carplay = { path = "../evui-carplay" }
+evui-media-bus = { path = "../evui-media-bus" }
+evui-proto = { path = "../evui-proto" }
+fontdue.workspace = true
+getrandom.workspace = true
+libc.workspace = true
+qrcodegen.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+socket2 = { version = "0.6.7", features = ["all"] }
+thiserror.workspace = true
+tiny-skia.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zbus = { version = "6.8.0", default-features = false, features = ["tokio", "service"] }
+
+[dev-dependencies]
+futures-util.workspace = true
+num-bigint.workspace = true
+p256.workspace = true
+sha2.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
+tokio-tungstenite = { workspace = true, features = ["handshake"] }
+
+[lints]
+workspace = true

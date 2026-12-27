@@ -1,0 +1,15 @@
+[package]
+name = "evui-carlife"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+bytes.workspace = true
+evui-media-bus = { path = "../evui-media-bus" }
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

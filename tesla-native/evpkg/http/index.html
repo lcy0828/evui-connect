@@ -1,0 +1,204 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>EVUI 投屏</title>
+<link rel="stylesheet" href="/sdk/v1/evuios.css">
+<style>
+  main { max-width: 1080px; margin: 0 auto; }
+  .hero { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 40px; align-items: center; padding: 32px; }
+  .hero h2 { margin: 0; font-size: 34px; line-height: 1.3; }
+  .hero p { margin: 8px 0 0; font-size: 20px; line-height: 1.5; color: var(--evui-muted); }
+  .hero .warn { color: var(--evui-warning); }
+  .hero .evui-btn { min-width: 168px; min-height: 64px; font-size: 20px; }
+  #buttons { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 28px; }
+  ol { margin: 26px 0 0; padding: 0; list-style: none; display: grid; gap: 14px; color: var(--evui-muted); font-size: 19px; }
+  li { display: flex; gap: 14px; align-items: center; }
+  li i { flex: none; width: 34px; height: 34px; border-radius: 50%; display: grid; place-items: center; background: var(--evui-card-active); font-style: normal; font-weight: 600; font-size: 17px; line-height: 1; }
+  li[aria-current] { color: var(--evui-text); }
+  li[aria-current] i { background: #3482ff; color: #fff; }
+  li.done i { background: #16a367; color: #fff; }
+  figure { margin: 0; width: 256px; }
+  #qr { display: block; width: 100%; background: #fff; border-radius: 16px; }
+  dl { display: grid; grid-template-columns: auto 1fr; gap: 4px 14px; margin: 14px 0 0; }
+  dt { color: var(--evui-muted); }
+  dd { margin: 0; font-weight: 650; overflow-wrap: anywhere; user-select: text; }
+  #phones .evui-card { display: flex; align-items: center; gap: 20px; }
+  #phones b { font-size: 22px; font-weight: 600; }
+  #carplay { display: flex; align-items: center; gap: 20px; flex-wrap: wrap; }
+  #carplay h3 { margin: 0; font-size: 22px; font-weight: 600; }
+  #carplay p { margin: 6px 0 0; font-size: 17px; line-height: 1.5; color: var(--evui-muted); }
+  #carplay .meta { display: flex; flex-wrap: wrap; gap: 10px 18px; margin-top: 8px; font-size: 15px; color: var(--evui-muted); }
+  .sure { background: #d93a30 !important; color: #fff !important; }
+  [hidden] { display: none !important; }
+  @media (max-width: 760px) { .hero { grid-template-columns: 1fr; } figure { width: 100%; max-width: 280px; margin: 0 auto; } }
+</style>
+</head>
+<body>
+<main class="evui-page evui-stack">
+
+  <section class="evui-card hero">
+    <div>
+      <div role="status"><h2 id="title">正在读取状态</h2><p id="body"></p><p id="note"></p></div>
+      <ol id="steps" hidden></ol>
+      <div id="buttons"></div>
+    </div>
+    <figure id="code" hidden>
+      <svg id="qr" role="img" aria-label="车机热点二维码"><path/></svg>
+      <dl><dt>热点</dt><dd id="ssid"></dd><dt>密码</dt><dd id="pass" class="evui-num"></dd></dl>
+    </figure>
+  </section>
+
+  <section id="phones" class="evui-stack" aria-label="手机"></section>
+
+  <section id="carplay" class="evui-card" hidden aria-label="无线 CarPlay">
+    <div class="evui-grow">
+      <h3 id="cp-title">无线 CarPlay</h3>
+      <p id="cp-detail"></p>
+      <div id="cp-meta" class="meta"></div>
+    </div>
+    <div id="cp-actions"></div>
+  </section>
+
+  <footer id="more" class="evui-row evui-wrap" hidden>
+    <p class="evui-muted evui-small evui-grow">倒车或摄像头画面出现时，投屏会自动隐藏。</p>
+    <button id="restart" class="evui-btn evui-btn-quiet">重新启动</button>
+    <button id="stop" class="evui-btn evui-btn-quiet">停止</button>
+  </footer>
+</main>
+<script>
+const $ = (id) => document.getElementById(id);
+let busy = false, drawn = '', shown = '', asking = '', askTimer = 0;
+
+function drawCode(rows) {
+  if (rows === drawn) return;
+  drawn = rows;
+  const lines = rows.split('\n'), border = 4, size = lines.length + border * 2;
+  let d = '';
+  lines.forEach((line, y) => { for (let x = 0; x < line.length; x++) if (line[x] === '1') d += `M${x + border} ${y + border}h1v1h-1z`; });
+  $('qr').setAttribute('viewBox', `0 0 ${size} ${size}`);
+  $('qr').setAttribute('shape-rendering', 'crispEdges');
+  $('qr').firstElementChild.setAttribute('d', d);
+}
+
+const make = (tag, cls, text) => { const e = document.createElement(tag); e.className = cls; e.textContent = text; return e; };
+
+function button(b) {
+  const key = JSON.stringify(b.request || b.action), sure = b.confirm && asking === key;
+  const e = make('button', `evui-btn ${b.primary ? 'evui-btn-primary' : ''} ${sure ? 'sure' : ''}`, sure ? b.confirm : b.label);
+  e.disabled = busy;
+  e.onclick = () => {
+    if (b.confirm && !sure) {
+      asking = key;
+      clearTimeout(askTimer);
+      askTimer = setTimeout(() => { asking = ''; refresh(); }, 5000);
+      return refresh();
+    }
+    asking = '';
+    return b.action ? control(b.action) : send(b.request);
+  };
+  return e;
+}
+
+/* 标题、说明和按钮都由投屏程序给出，和投屏窗口里的一致。 */
+function show({ running, reason, status }) {
+  const s = status || {}, hotspot = s.hotspot || {}, cp = s.carplay || null;
+  const page = running
+    ? s.page || { title: '正在启动', body: '车机热点马上就好。' }
+    : { title: '投屏没有运行', body: s.state === 'unsupported' ? s.message : reason || '启动后会打开车机热点，手机就能扫码连接。', buttons: [{ label: '启动', primary: true, action: 'start' }] };
+  const minutes = page.since_ms ? Math.floor((Date.now() - page.since_ms) / 60000) : 0;
+  const now = JSON.stringify([running, page, hotspot, cp, minutes, busy, asking]);
+  if (now === shown) return;
+  shown = now;
+
+  $('title').textContent = page.title;
+  $('body').textContent = page.body + (minutes > 0 ? `，已经 ${minutes} 分钟` : '');
+  $('note').textContent = page.note || '';
+  $('note').hidden = !page.note;
+  $('note').classList.toggle('warn', page.warning === true);
+  const steps = page.steps || [];
+  $('steps').hidden = !steps.length;
+  $('steps').replaceChildren(...steps.map((text, i) => {
+    const li = make('li', i < page.done ? 'done' : '', '');
+    if (i === page.done) li.setAttribute('aria-current', 'step');
+    li.append(make('i', '', i < page.done ? '✓' : i + 1), text);
+    return li;
+  }));
+  $('buttons').replaceChildren(...(page.buttons || []).map(button));
+  $('buttons').hidden = !(page.buttons || []).length;
+  $('phones').replaceChildren(...(page.phones || []).map((p) => {
+    const row = make('div', 'evui-card', ''), text = make('div', 'evui-grow', '');
+    text.append(make('b', '', p.name), make('div', 'evui-muted', p.status));
+    row.append(text);
+    if (p.button) row.append(button(p.button));
+    return row;
+  }));
+  $('code').hidden = !page.code || !hotspot.qr;
+  if (!$('code').hidden) {
+    drawCode(hotspot.qr);
+    $('ssid').textContent = hotspot.ssid;
+    $('pass').textContent = hotspot.passphrase;
+  }
+  const showCp = running && cp && cp.bt_type;
+  $('carplay').hidden = !showCp;
+  if (showCp) {
+    $('cp-title').textContent = cp.bluez_ready && cp.mfi_ready ? '无线 CarPlay（已就绪）' : '无线 CarPlay';
+    $('cp-detail').textContent = cp.detail || '';
+    const mfiText = cp.mfi_ready ? `MFi 认证：${cp.mfi_source === 'chip' ? '车载芯片正常' : '证书文件正常'}` : 'MFi 认证：未检测到';
+    const btText = cp.bluez_ready ? `蓝牙：BlueZ (${cp.bt_type}${cp.bt_mac ? ' · ' + cp.bt_mac : ''})` : `蓝牙：${cp.bt_type}`;
+    $('cp-meta').replaceChildren(make('span', '', mfiText), make('span', '', btText));
+    const cpButtons = [];
+    if (cp.stage !== 'switching') {
+      if (cp.can_switch_bluez && !cp.bluez_ready) {
+        cpButtons.push(button({ label: '开启无线 CarPlay 蓝牙', primary: true, confirm: '确认切换（纯内存无损）', request: { do: 'enable_carplay_bt' } }));
+      } else if (cp.bt_overridden) {
+        cpButtons.push(button({ label: '恢复原厂蓝牙栈', primary: false, confirm: '确认恢复原厂蓝牙', request: { do: 'restore_stock_bt' } }));
+      }
+    }
+    $('cp-actions').replaceChildren(...cpButtons);
+    $('cp-actions').hidden = !cpButtons.length;
+  }
+  $('more').hidden = !running;
+  $('restart').disabled = $('stop').disabled = busy;
+}
+
+const say = (title, body = '') => { shown = ''; $('title').textContent = title; $('body').textContent = body; };
+const refresh = async () => {
+  if (busy || document.hidden) return;
+  try { show(await evuios.call('native.status')); }
+  catch (e) { say('读不到投屏状态', e.message); }
+};
+const pause = (ms) => new Promise((done) => setTimeout(done, ms));
+
+/* EvuiOS 把应用文件放在程序的数据目录里，投屏程序每 250 毫秒取一次。 */
+async function send(request) {
+  try {
+    await evuios.call('files.write', { path: 'request.json', base64: btoa(unescape(encodeURIComponent(JSON.stringify(request)))) });
+  } catch (e) { return say('没有成功', e.message); }
+  for (const ms of [300, 400, 800]) { await pause(ms); await refresh(); }
+}
+async function control(action) {
+  busy = true;
+  document.querySelectorAll('button').forEach((b) => { b.disabled = true; });
+  say({ stop: '正在停止', start: '正在启动', restart: '正在重新启动' }[action], action === 'start' ? '' : '车机热点会断开。');
+  let failure = '';
+  try { await evuios.call('native.control', { action }); } catch (e) { failure = e.message; }
+  busy = false;
+  shown = '';
+  await refresh();
+  if (failure) say('没有成功', failure);
+}
+$('stop').onclick = () => control('stop');
+$('restart').onclick = () => control('restart');
+/* 投屏程序知道这一页开着，就把屏幕右边的标签缩到最窄，不挡这里的按钮。90 秒没有消息就当作已经关了。 */
+const seen = (open) => evuios.call('files.write', { path: 'page.json', base64: btoa(JSON.stringify({ open })) }).catch(() => {});
+document.addEventListener('visibilitychange', () => { seen(!document.hidden); refresh(); });
+window.addEventListener('pagehide', () => seen(false));
+setInterval(() => document.hidden || seen(true), 60000);
+seen(!document.hidden);
+setInterval(refresh, 1500);
+refresh();
+</script>
+</body>
+</html>

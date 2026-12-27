@@ -1,0 +1,18 @@
+{
+  "schema": "evuios-evpkg/v2",
+  "app_id": "evui.connect",
+  "version": "0.9.3",
+  "name": "EVUI 投屏",
+  "author": "EvuiOS",
+  "summary": "车机开热点，原生支持 EVUI、无线 CarPlay 与 CarLife / CarWith 投屏",
+  "icon": "icon.svg",
+  "category": "投屏",
+  "platform": { "api": 1 },
+  "ui": { "entry": "index.html", "driving": "allowed" },
+  "native": { "service": "service/run", "root": true },
+  "permissions": { "required": [{ "cap": "root", "reason": "打开车机热点、蓝牙 iAP2 与 mDNS 广播，把投屏窗口显示在屏幕上" }] },
+  "store": {
+    "description": "车机自己开 5 GHz 热点，支持 Android EVUI、iPhone 无线 CarPlay（蓝牙 iAP2 + MFi 认证 + mDNS + AirPlay 2 硬件解码）以及 CarLife / CarWith，画面直接显示在车机屏幕上，不经过浏览器。手机上网仍走自己的移动网络，声音默认沿用原车蓝牙。\n\n倒车、摄像头画面出现或读不到挡位时，投屏窗口会自动隐藏；行驶中只占屏幕右侧。",
+    "changelog": "补充完整无线 CarPlay 协议栈（蓝牙 iAP2、MFi 3.0 芯片/证书双通道、mDNS 旁路、SRP-6a 配对、ChaCha20-Poly1305 H.264/HEVC 解密与多点触控）"
+  }
+}

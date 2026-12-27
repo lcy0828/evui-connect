@@ -1,0 +1,48 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/evui-media-bus",
+    "crates/evui-proto",
+    "crates/evui-carlife",
+    "crates/evui-carplay",
+    "crates/evui-tesla-daemon",
+    "crates/evui-ui-preview",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+authors = ["EVUI Team"]
+publish = false
+
+[workspace.dependencies]
+bytes = "1.10"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tokio = { version = "1.44", features = ["rt-multi-thread", "net", "sync", "time", "macros", "io-util", "signal", "process"] }
+tokio-tungstenite = { version = "0.26", default-features = false, features = ["connect"] }
+futures-util = "0.3"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+libc = "0.2"
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+sha2 = "0.10"
+hkdf = "0.12"
+chacha20poly1305 = "0.10"
+ed25519-dalek = "2.1"
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+aes = "0.8"
+ctr = "0.9"
+getrandom = "0.2"
+num-bigint = "0.4"
+tiny-skia = "0.12"
+fontdue = "0.9"
+qrcodegen = "1.8"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+# Rasterizing the on-screen guide is unusably slow without optimization.
+[profile.dev.package."*"]
+opt-level = 2
