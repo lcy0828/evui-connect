@@ -9,6 +9,7 @@
 //! - `fanout`: Unix socket to `evui-tesla-presenter` (video, UI) and the optional `libEvuiQtCarView.so`.
 
 mod carplay_bt;
+mod evuios_feed;
 mod fanout;
 mod hub;
 mod ipc;
@@ -74,6 +75,7 @@ pub enum AudioRoutingPolicy {
 #[derive(Debug)]
 struct CliOptions {
     ipc_socket: PathBuf,
+    evuios_vehicle_socket: PathBuf,
     data_dir: PathBuf,
     mfi_dir: Option<PathBuf>,
     status_file: Option<PathBuf>,
@@ -99,6 +101,7 @@ impl CliOptions {
     fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut opts = Self {
             ipc_socket: PathBuf::from(DEFAULT_IPC_SOCKET),
+            evuios_vehicle_socket: PathBuf::from(evuios_feed::DEFAULT_EVUIOS_VEHICLE_FEED),
             data_dir: PathBuf::from(DEFAULT_DATA_DIR),
             mfi_dir: None,
             status_file: None,
@@ -143,6 +146,7 @@ impl CliOptions {
                 "--status-file" => opts.status_file = Some(PathBuf::from(value()?)),
                 "--request-file" => opts.request_file = Some(PathBuf::from(value()?)),
                 "--ipc-socket" => opts.ipc_socket = PathBuf::from(value()?),
+                "--evuios-vehicle-socket" => opts.evuios_vehicle_socket = PathBuf::from(value()?),
                 "--phone-ip" => opts.phone_ips.push(value()?.parse().map_err(|_| "--phone-ip: not an IPv4 address")?),
                 "--audio-mode" => match value()?.as_str() {
                     "bluetooth-safe" => opts.audio_policy = AudioRoutingPolicy::BluetoothSafe,
@@ -340,9 +344,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => tracing::error!("CarPlay port {} unavailable: {e}", opts.carplay_port),
     }
 
-    tokio::spawn(run_link_scan(leases_rx, busy_rx, phones_tx));
+    tokio::spawn(run_link_scan(leases_rx, busy_rx.clone(), phones_tx));
+    let (feed_tx, feed_rx) = watch::channel(evuios_feed::EvuiOsFeedState::default());
+    tokio::spawn(evuios_feed::run(
+        opts.evuios_vehicle_socket.clone(),
+        feed_tx,
+        clients_tx.clone(),
+        busy_rx,
+    ));
     let (car_tx, car) = watch::channel(None);
-    tokio::spawn(vehicle::watch_car(car_tx));
+    tokio::spawn(vehicle::watch_car(car_tx, feed_rx));
     let (switch_to_phone, switches) = mpsc::unbounded_channel();
     tokio::spawn(vehicle::switch_to_phone(switches));
     let carplay_port_range = using_car_hotspot

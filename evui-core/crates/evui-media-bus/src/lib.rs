@@ -159,6 +159,18 @@ impl HeadunitViewportLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpsFix {
+    pub utc_ms: u64,
+    pub lat_deg: f64,
+    pub lon_deg: f64,
+    pub altitude_m: Option<f32>,
+    pub hdop: Option<f32>,
+    pub satellites: Option<u8>,
+    pub speed_mps: Option<f32>,
+    pub course_deg: Option<f32>,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VehicleTelemetry {
     pub gear: VehicleGear,
@@ -170,6 +182,7 @@ pub struct VehicleTelemetry {
     pub charging: Option<bool>,
     pub outside_c: Option<f32>,
     pub inside_c: Option<f32>,
+    pub gps: Option<GpsFix>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

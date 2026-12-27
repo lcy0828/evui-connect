@@ -1,0 +1,254 @@
+//! Optional live client for EvuiOS's root-only vehicle feed socket (`/run/evuios/vehicle-feed.sock`).
+//!
+//! Receives:
+//! - Unredacted WGS-84 external-antenna GNSS fixes (`LOC_geo*` via `libEvuiOsHubView.so`)
+//! - Native Tesla UI popup / HVAC / Controls visibility (`ui_popup`)
+//! - Real-time steering-wheel keys (`next`, `prev`, `play_pause`, `voice_long`) even when the browser page is closed
+//!
+//! Sends:
+//! - `{"cmd":"voice_capture","active":true|false}` synchronized with active projection sessions so
+//!   steering-wheel long-press routes to Siri / phone assistant only while projecting (leaving short tap
+//!   always on Tesla native voice, and restoring native long press when disconnected).
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use evui_media_bus::{GpsFix, SemanticKey};
+use serde::Deserialize;
+use serde_json::json;
+use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+use tokio::net::UnixStream;
+use tokio::sync::{mpsc, watch};
+
+use crate::fanout::ClientEvent;
+use crate::ipc::{IpcRole, PresenterInboundEvent};
+
+pub const DEFAULT_EVUIOS_VEHICLE_FEED: &str = "/run/evuios/vehicle-feed.sock";
+const RECONNECT_DELAY: Duration = Duration::from_secs(2);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EvuiOsFeedState {
+    pub connected: bool,
+    pub ui_popup: Option<bool>,
+    pub gps: Option<GpsFix>,
+}
+
+#[derive(Deserialize)]
+struct WireGps {
+    utc_ms: u64,
+    lat: f64,
+    lon: f64,
+    #[serde(default)]
+    alt_m: Option<f64>,
+    #[serde(default)]
+    hdop: Option<f64>,
+    #[serde(default)]
+    sats: Option<u8>,
+    #[serde(default)]
+    speed_mps: Option<f64>,
+    #[serde(default)]
+    course_deg: Option<f64>,
+}
+
+impl From<WireGps> for GpsFix {
+    fn from(w: WireGps) -> Self {
+        Self {
+            utc_ms: w.utc_ms,
+            lat_deg: w.lat,
+            lon_deg: w.lon,
+            altitude_m: w.alt_m.map(|v| v as f32),
+            hdop: w.hdop.map(|v| v as f32),
+            satellites: w.sats,
+            speed_mps: w.speed_mps.map(|v| v as f32),
+            course_deg: w.course_deg.map(|v| v as f32),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum FeedEvent {
+    Telemetry {
+        #[serde(default)]
+        connected: bool,
+        #[serde(default)]
+        ui_popup: Option<bool>,
+        #[serde(default)]
+        gps: Option<WireGps>,
+    },
+    SteeringKey {
+        key: String,
+    },
+}
+
+fn map_steering_key(key: &str) -> Option<SemanticKey> {
+    match key {
+        "next" => Some(SemanticKey::MediaNext),
+        "prev" => Some(SemanticKey::MediaPrevious),
+        "play_pause" => Some(SemanticKey::MediaPlayPause),
+        "voice_long" => Some(SemanticKey::VoiceLongAssistant),
+        _ => None,
+    }
+}
+
+/// Runs for the life of the daemon, reconnecting whenever `vehicle-feed.sock` appears or restarts.
+pub async fn run(
+    socket_path: PathBuf,
+    state_tx: watch::Sender<EvuiOsFeedState>,
+    clients_tx: mpsc::UnboundedSender<ClientEvent>,
+    mut voice_capture_rx: watch::Receiver<bool>,
+) {
+    let mut logged_missing = false;
+    loop {
+        match UnixStream::connect(&socket_path).await {
+            Ok(stream) => {
+                if std::mem::take(&mut logged_missing) {
+                    tracing::info!(path = %socket_path.display(), "connected to EvuiOS vehicle feed");
+                } else {
+                    tracing::info!(path = %socket_path.display(), "EvuiOS vehicle feed ready");
+                }
+                serve_connection(stream, &state_tx, &clients_tx, &mut voice_capture_rx).await;
+                state_tx.send_if_modified(|s| {
+                    let changed = *s != EvuiOsFeedState::default();
+                    *s = EvuiOsFeedState::default();
+                    changed
+                });
+            }
+            Err(_) => {
+                if !std::mem::replace(&mut logged_missing, true) {
+                    tracing::debug!(path = %socket_path.display(), "EvuiOS vehicle feed not present; using D-Bus only");
+                }
+            }
+        }
+        tokio::time::sleep(RECONNECT_DELAY).await;
+    }
+}
+
+async fn serve_connection(
+    stream: UnixStream,
+    state_tx: &watch::Sender<EvuiOsFeedState>,
+    clients_tx: &mpsc::UnboundedSender<ClientEvent>,
+    voice_capture_rx: &mut watch::Receiver<bool>,
+) {
+    let (rd, mut wr) = stream.into_split();
+    let mut lines = BufReader::new(rd).lines();
+
+    let mut active = *voice_capture_rx.borrow_and_update();
+    if active {
+        let cmd = format!("{}\n", json!({"cmd": "voice_capture", "active": true}));
+        if wr.write_all(cmd.as_bytes()).await.is_err() {
+            return;
+        }
+    }
+
+    loop {
+        tokio::select! {
+            changed = voice_capture_rx.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+                let next = *voice_capture_rx.borrow_and_update();
+                if next != active {
+                    active = next;
+                    let cmd = format!("{}\n", json!({"cmd": "voice_capture", "active": active}));
+                    if wr.write_all(cmd.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            line = lines.next_line() => match line {
+                Ok(Some(raw)) => {
+                    let Ok(ev) = serde_json::from_str::<FeedEvent>(raw.trim()) else {
+                        continue;
+                    };
+                    match ev {
+                        FeedEvent::Telemetry { connected, ui_popup, gps } => {
+                            let next = if connected {
+                                EvuiOsFeedState {
+                                    connected: true,
+                                    ui_popup,
+                                    gps: gps.map(Into::into),
+                                }
+                            } else {
+                                EvuiOsFeedState::default()
+                            };
+                            state_tx.send_if_modified(|cur| {
+                                let diff = *cur != next;
+                                *cur = next;
+                                diff
+                            });
+                        }
+                        FeedEvent::SteeringKey { key } => {
+                            if let Some(sem) = map_steering_key(&key) {
+                                let _ = clients_tx.send(ClientEvent::Input(
+                                    IpcRole::VehiclePlugin,
+                                    PresenterInboundEvent::Key(sem),
+                                ));
+                            }
+                        }
+                    }
+                }
+                _ => return,
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::net::UnixListener;
+
+    #[tokio::test]
+    async fn receives_gps_popup_and_voice_long_and_toggles_voice_capture() {
+        let dir = crate::store::scratch_dir("evuios-feed");
+        let sock = dir.join("vehicle-feed.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+
+        let (state_tx, mut state_rx) = watch::channel(EvuiOsFeedState::default());
+        let (clients_tx, mut clients_rx) = mpsc::unbounded_channel();
+        let (capture_tx, capture_rx) = watch::channel(false);
+
+        let task = tokio::spawn(run(sock.clone(), state_tx, clients_tx, capture_rx));
+        let (server, _) = listener.accept().await.unwrap();
+        let (s_rd, mut s_wr) = server.into_split();
+        let mut s_lines = BufReader::new(s_rd).lines();
+
+        // Telemetry with GPS & ui_popup
+        s_wr.write_all(
+            br#"{"type":"telemetry","connected":true,"ui_popup":true,"gps":{"utc_ms":1773584736500,"lat":31.230416,"lon":121.473701,"alt_m":12.5,"hdop":0.8,"sats":8,"speed_mps":10.0,"course_deg":180.0}}
+"#,
+        )
+        .await
+        .unwrap();
+        state_rx.changed().await.unwrap();
+        let st = *state_rx.borrow();
+        assert!(st.connected);
+        assert_eq!(st.ui_popup, Some(true));
+        let fix = st.gps.unwrap();
+        assert_eq!(fix.utc_ms, 1_773_584_736_500);
+        assert_eq!(fix.satellites, Some(8));
+
+        // Steering key -> SemanticKey::VoiceLongAssistant
+        s_wr.write_all(br#"{"type":"steering_key","key":"voice_long"}
+"#)
+        .await
+        .unwrap();
+        let ev = tokio::time::timeout(Duration::from_secs(2), clients_rx.recv()).await.unwrap().unwrap();
+        assert!(matches!(
+            ev,
+            ClientEvent::Input(IpcRole::VehiclePlugin, PresenterInboundEvent::Key(SemanticKey::VoiceLongAssistant))
+        ));
+
+        // Projecting starts -> voice_capture active=true sent to EvuiOS
+        capture_tx.send_replace(true);
+        let cmd: serde_json::Value = serde_json::from_str(
+            &tokio::time::timeout(Duration::from_secs(2), s_lines.next_line()).await.unwrap().unwrap().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(cmd, json!({"cmd": "voice_capture", "active": true}));
+
+        task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

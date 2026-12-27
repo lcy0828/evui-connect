@@ -11,6 +11,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
 use zbus::Connection;
 
+use crate::evuios_feed::EvuiOsFeedState;
+
 const SERVICE: &str = "com.tesla.Debug";
 const PATH: &str = "/Debug";
 const POLL: Duration = Duration::from_millis(200);
@@ -35,6 +37,23 @@ const WARNINGS: [&str; 5] = [
     "GUI_showingAlertImageContextMessage",
     "GUI_autopilotNotificationTakeover",
     "GUI_centerDisplayTakeOverNow",
+];
+/// Native Tesla UI popups checked on every fast poll (200 ms) so the projection yields immediately.
+const FAST_POPUPS: [&str; 5] = [
+    "GUI_hvacPopupActive",
+    "GUI_controlsDrawerVizVisible",
+    "GUI_assistantViewOpen",
+    "GUI_carAssistViewOpen",
+    "GUI_voiceCommandViewOpen",
+];
+const VOICE_REC_STATE: &str = "GUI_voiceRecState";
+/// Secondary Tesla popups checked on the slow poll (800 ms).
+const SLOW_POPUPS: [&str; 5] = [
+    "GUI_bugReportPopupShowing",
+    "GUI_ponrPopupActive",
+    "GUI_mirrorsPopupVisibility",
+    "GUI_seatsPopupVisibility",
+    "GUI_ambientColorizerPopupOpen",
 ];
 
 /// The car's own number for "sound from a phone over Bluetooth", from `MediaSourceUtils`. Its own card that offers to
@@ -88,6 +107,8 @@ pub struct CarReading {
     pub gear_strip: bool,
     /// Something on the left of the screen the driver has to see.
     pub warning: bool,
+    /// Native Tesla popup / HVAC / Controls / Voice overlay that the projection must yield to.
+    pub ui_popup: bool,
     pub dark_mode: bool,
     pub right_hand_drive: bool,
     pub bluetooth: Bluetooth,
@@ -99,7 +120,7 @@ pub struct CarReading {
 pub fn decide(reading: Option<&CarReading>, preferred: HeadunitViewportLayout) -> VehicleStateSnapshot {
     let gear = reading.map_or(VehicleGear::Unknown, |r| r.gear);
     let layout = match reading {
-        Some(r) if !r.camera_showing => match r.gear {
+        Some(r) if !r.camera_showing && !r.ui_popup => match r.gear {
             VehicleGear::Park if !r.warning && !r.camera_on_the_left && !r.gear_strip => preferred,
             // The left part shows speed and surroundings, and is where a gear is picked.
             VehicleGear::Park | VehicleGear::Neutral | VehicleGear::Drive => HeadunitViewportLayout::RightSplit,
@@ -117,12 +138,13 @@ pub fn decide(reading: Option<&CarReading>, preferred: HeadunitViewportLayout) -
 }
 
 /// Runs for the life of the daemon. `None` means the gear is not known right now.
-pub async fn watch_car(out: watch::Sender<Option<CarReading>>) {
+pub async fn watch_car(out: watch::Sender<Option<CarReading>>, mut feed: watch::Receiver<EvuiOsFeedState>) {
     let mut tick = interval(POLL);
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut bus = None;
     let mut slow = Slow {
         warning: false,
+        slow_popup: false,
         dark_mode: true,
         right_hand_drive: false,
         blind_spot_on_the_left: false,
@@ -133,8 +155,25 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>) {
     let mut round = 0;
     let mut answered = Instant::now();
     let mut reported = false;
+    let mut last_dbus_reading: Option<CarReading> = None;
     loop {
-        tick.tick().await;
+        let feed_woke = tokio::select! {
+            _ = tick.tick() => false,
+            Ok(()) = feed.changed() => true,
+        };
+        let feed_state = *feed.borrow_and_update();
+        if feed_woke {
+            if let Some(mut r) = last_dbus_reading.clone() {
+                r.ui_popup = r.ui_popup || feed_state.ui_popup.unwrap_or(false);
+                r.telemetry.gps = feed_state.gps;
+                out.send_if_modified(|v| {
+                    let new = v.as_ref() != Some(&r);
+                    *v = Some(r);
+                    new
+                });
+            }
+            continue;
+        }
         let asked = Instant::now();
         let reading = timeout(ANSWER_TIMEOUT, async {
             if bus.is_none() {
@@ -148,12 +187,16 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>) {
         })
         .await;
         match reading {
-            Ok(Ok(r)) => {
+            Ok(Ok(dbus_r)) => {
                 answered = asked;
                 round = round.wrapping_add(1);
                 if std::mem::take(&mut reported) {
                     tracing::info!("the car answers again");
                 }
+                last_dbus_reading = Some(dbus_r.clone());
+                let mut r = dbus_r;
+                r.ui_popup = r.ui_popup || feed_state.ui_popup.unwrap_or(false);
+                r.telemetry.gps = feed_state.gps;
                 out.send_if_modified(|v| {
                     let new = v.as_ref() != Some(&r);
                     *v = Some(r);
@@ -165,6 +208,7 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>) {
                 round = 0;
                 bus = None;
                 if answered.elapsed() >= TRUST_FOR {
+                    last_dbus_reading = None;
                     if !std::mem::replace(&mut reported, true) {
                         let why = failed.map_or_else(|_| "timed out".to_owned(), |r| r.map_or_else(|e| e.to_string(), |_| String::new()));
                         tracing::warn!("the car's gear cannot be read ({why}); the window stays hidden");
@@ -178,6 +222,7 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>) {
 
 struct Slow {
     warning: bool,
+    slow_popup: bool,
     dark_mode: bool,
     right_hand_drive: bool,
     blind_spot_on_the_left: bool,
@@ -220,6 +265,11 @@ async fn slow_values(bus: &Connection) -> zbus::Result<Slow> {
         }
     };
     let rhd_fut = async { Ok(optional_bool(bus, "VAPI_rightHandDrive").await.unwrap_or(false)) };
+    let slow_popups_fut = async {
+        let [p0, p1, p2, p3, p4] = SLOW_POPUPS.map(|name| optional_bool(bus, name));
+        let (p0, p1, p2, p3, p4) = tokio::join!(p0, p1, p2, p3, p4);
+        Ok(p0 == Some(true) || p1 == Some(true) || p2 == Some(true) || p3 == Some(true) || p4 == Some(true))
+    };
     let telemetry_fut = async {
         let (soc, rated_mi, charging, full_kwh, buf_kwh, cur_kwh, out_c, in_c, in_valid) = tokio::join!(
             optional_f32(bus, "VAPI_usableBatteryLevel"),
@@ -252,6 +302,7 @@ async fn slow_values(bus: &Connection) -> zbus::Result<Slow> {
             charging,
             outside_c: out_c,
             inside_c: if in_valid == Some(true) { in_c } else { None },
+            gps: None,
         })
     };
     let sound = async {
@@ -259,12 +310,13 @@ async fn slow_values(bus: &Connection) -> zbus::Result<Slow> {
         let sound = if matches!(bluetooth, Bluetooth::On(_)) { sound(bus).await } else { Sound::default() };
         Ok((bluetooth, sound))
     };
-    let (a, b, c, d, e, hands, dark_mode, right_hand_drive, positions, telemetry, (bluetooth, sound)) =
-        tokio::try_join!(a, b, c, d, e, hands_on, dark_mode_fut, rhd_fut, positions, telemetry_fut, sound)?;
+    let (a, b, c, d, e, hands, slow_popup, dark_mode, right_hand_drive, positions, telemetry, (bluetooth, sound)) =
+        tokio::try_join!(a, b, c, d, e, hands_on, slow_popups_fut, dark_mode_fut, rhd_fut, positions, telemetry_fut, sound)?;
     static SEEN: std::sync::Once = std::sync::Once::new();
     SEEN.call_once(|| tracing::info!("blind spot picture position: {positions:?}"));
     Ok(Slow {
         warning: a || b || c || d || e || hands,
+        slow_popup,
         dark_mode,
         right_hand_drive,
         blind_spot_on_the_left: on_the_left(&positions),
@@ -345,8 +397,22 @@ async fn fast_values(bus: &Connection, slow: &Slow) -> zbus::Result<CarReading> 
             .filter(|&mph| (0.0..=250.0).contains(&mph))
             .map(|mph| mph * 0.44704))
     };
-    let (gear, power, a, b, blind_spot, strip, speed_mps) =
-        tokio::try_join!(read(bus, "VAPI_shiftState"), power, a, b, flag(bus, BLIND_SPOT), strip, speed)?;
+    let fast_popups = async {
+        let [p0, p1, p2, p3, p4] = FAST_POPUPS.map(|name| optional_bool(bus, name));
+        let vr = read(bus, VOICE_REC_STATE);
+        let (p0, p1, p2, p3, p4, vr) = tokio::join!(p0, p1, p2, p3, p4, vr);
+        let voice_active = vr
+            .ok()
+            .is_some_and(|v| !matches!(v.trim(), "" | "Inactive" | "None" | "0" | "<invalid>" | "@invalid"));
+        Ok(p0 == Some(true)
+            || p1 == Some(true)
+            || p2 == Some(true)
+            || p3 == Some(true)
+            || p4 == Some(true)
+            || voice_active)
+    };
+    let (gear, power, a, b, blind_spot, strip, speed_mps, fast_popup) =
+        tokio::try_join!(read(bus, "VAPI_shiftState"), power, a, b, flag(bus, BLIND_SPOT), strip, speed, fast_popups)?;
     static SEEN: std::sync::Once = std::sync::Once::new();
     SEEN.call_once(|| tracing::info!("gear strip: {strip:?}"));
     let resolved_gear = gear_with(&gear, &power);
@@ -359,6 +425,7 @@ async fn fast_values(bus: &Connection, slow: &Slow) -> zbus::Result<CarReading> 
         camera_on_the_left: blind_spot && slow.blind_spot_on_the_left,
         gear_strip: is_true(&strip),
         warning: slow.warning,
+        ui_popup: fast_popup || slow.slow_popup,
         dark_mode: slow.dark_mode,
         right_hand_drive: slow.right_hand_drive,
         bluetooth: slow.bluetooth.clone(),
@@ -425,6 +492,7 @@ mod tests {
             camera_on_the_left: false,
             gear_strip: false,
             warning: false,
+            ui_popup: false,
             dark_mode: false,
             right_hand_drive: false,
             bluetooth: Bluetooth::Unknown,
@@ -443,6 +511,7 @@ mod tests {
             }
             for gear in ["P", "N", "D"] {
                 assert_eq!(layout(Some(CarReading { camera_showing: true, ..car(gear) })), Hidden);
+                assert_eq!(layout(Some(CarReading { ui_popup: true, ..car(gear) })), Hidden);
             }
             assert_eq!(layout(Some(car("D"))), RightSplit);
             for gear in ["P", "D"] {

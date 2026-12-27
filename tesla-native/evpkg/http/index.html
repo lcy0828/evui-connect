@@ -71,7 +71,7 @@
   </section>
 
   <footer id="more" class="evui-row evui-wrap" hidden>
-    <p class="evui-muted evui-small evui-grow">倒车或摄像头画面出现时，投屏会自动隐藏。</p>
+    <p class="evui-muted evui-small evui-grow">倒车、摄像头或原车空调/控制弹窗出现时，投屏会自动避让隐藏。</p>
     <button id="restart" class="evui-btn evui-btn-quiet">重新启动</button>
     <button id="stop" class="evui-btn evui-btn-quiet">停止</button>
   </footer>
@@ -223,7 +223,12 @@ function syncMediaKeys(want) {
   evuios.call('media.keys.claim', { active: want }).catch(() => { mediaKeysClaimed = false; });
 }
 if (typeof evuios !== 'undefined' && typeof evuios.on === 'function') {
-  const keyMap = { next: 'media-next', prev: 'media-previous', play_pause: 'media-play-pause' };
+  const keyMap = {
+    next: 'media-next',
+    prev: 'media-previous',
+    play_pause: 'media-play-pause',
+    voice_long: 'voice-long-assistant',
+  };
   evuios.on('media.key', ({ key }) => {
     const mapped = keyMap[key];
     if (mapped) send({ do: 'key', phone: mapped });

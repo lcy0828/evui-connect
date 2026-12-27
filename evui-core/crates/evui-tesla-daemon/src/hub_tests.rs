@@ -33,7 +33,7 @@ use crate::vehicle::{Bluetooth, CarReading, Sound, Source};
 
 const WINDOW: (u16, u16) = (1920, 1040);
 const NAME: &str = "小米 17";
-const PARKED: CarReading = CarReading { gear: VehicleGear::Park, camera_showing: false, camera_on_the_left: false, gear_strip: false, warning: false, dark_mode: true, right_hand_drive: false, bluetooth: Bluetooth::Unknown, sound: Sound { source: Source::Unknown, phone_plays: false }, telemetry: evui_media_bus::VehicleTelemetry { gear: VehicleGear::Park, speed_mps: None, soc_percent: None, rated_range_km: None, energy_wh: None, capacity_wh: None, charging: None, outside_c: None, inside_c: None } };
+const PARKED: CarReading = CarReading { gear: VehicleGear::Park, camera_showing: false, camera_on_the_left: false, gear_strip: false, warning: false, ui_popup: false, dark_mode: true, right_hand_drive: false, bluetooth: Bluetooth::Unknown, sound: Sound { source: Source::Unknown, phone_plays: false }, telemetry: evui_media_bus::VehicleTelemetry { gear: VehicleGear::Park, speed_mps: None, soc_percent: None, rated_range_km: None, energy_wh: None, capacity_wh: None, charging: None, outside_c: None, inside_c: None, gps: None } };
 const FULL: HeadunitViewportLayout = HeadunitViewportLayout::FullWidth;
 
 struct Bench {
@@ -1183,4 +1183,29 @@ async fn while_the_page_is_open_the_tab_keeps_out_of_its_way() {
     b.shows(FullView::ThinTab(Lamp::Projecting)).await;
     page(false); // Now it says where the picture went.
     b.shows(FullView::Tab("投屏中")).await;
+}
+
+#[tokio::test]
+async fn native_tesla_popup_yields_window_and_voice_long_reaches_phone() {
+    let mut b = Bench::start().await;
+    b.phone_appears().await;
+    b.plays().await;
+    b.window_becomes(FULL).await;
+
+    // Opening Tesla HVAC / Controls popup yields the projection window immediately without dropping the phone.
+    b.car.send_replace(Some(CarReading { ui_popup: true, ..PARKED }));
+    b.window_becomes(HeadunitViewportLayout::Hidden).await;
+
+    // Closing the popup restores the projection window cleanly (session remained alive throughout).
+    b.car.send_replace(Some(PARKED));
+    b.window_becomes(FULL).await;
+
+    // Steering wheel long-press voice routes VoiceLongAssistant (Android KEYCODE_ASSIST = 231) to the phone.
+    b.clients
+        .send(ClientEvent::Input(
+            IpcRole::VehiclePlugin,
+            PresenterInboundEvent::Key(evui_media_bus::SemanticKey::VoiceLongAssistant),
+        ))
+        .unwrap();
+    b.phone_gets("voice long assistant key", |v| v["type"] == "key" && v["keyCode"] == 231).await;
 }
