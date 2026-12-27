@@ -31,6 +31,7 @@ const DRIVE_POWER: &str = "VAPI_driveRailOn";
 const BLIND_SPOT: &str = "GUI_blindspotCameraShowing";
 /// Where the driver has put the blind spot picture, one entry per driving mode.
 const BLIND_SPOT_POSITIONS: &str = "GUI_blindSpotCamPositions";
+/// Fast safety warnings polled every 200 ms so FCW / ADDW / DDAW / Park Assist shrink to RightSplit immediately.
 const WARNINGS: [&str; 5] = [
     "GUI_parkAssistActive",
     "PARK_AP_parkAssistActive",
@@ -38,6 +39,11 @@ const WARNINGS: [&str; 5] = [
     "GUI_autopilotNotificationTakeover",
     "GUI_centerDisplayTakeOverNow",
 ];
+const LONG_COLLISION_WARNING: &str = "DAS_longCollisionWarning";
+const ADDW_STATUS: &str = "APP_ADDWSystemStatus";
+const DDAW_STATUS: &str = "APP_DDAWSystemStatus";
+const ADDW_ENABLED: &str = "GUI_driverDistractionWarningEnabled";
+const DDAW_ENABLED: &str = "GUI_driverDrowsinessWarningEnabled";
 /// Native Tesla UI popups checked on every fast poll (200 ms) so the projection yields immediately.
 const FAST_POPUPS: [&str; 5] = [
     "GUI_hvacPopupActive",
@@ -143,7 +149,9 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>, mut feed: watch::
     tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
     let mut bus = None;
     let mut slow = Slow {
-        warning: false,
+        hands_on_warning: false,
+        addw_enabled: true,
+        ddaw_enabled: true,
         slow_popup: false,
         dark_mode: true,
         right_hand_drive: false,
@@ -165,6 +173,7 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>, mut feed: watch::
         if feed_woke {
             if let Some(mut r) = last_dbus_reading.clone() {
                 r.ui_popup = r.ui_popup || feed_state.ui_popup.unwrap_or(false);
+                r.warning = r.warning || feed_state.driver_alert.unwrap_or(false);
                 r.telemetry.gps = feed_state.gps;
                 out.send_if_modified(|v| {
                     let new = v.as_ref() != Some(&r);
@@ -196,6 +205,7 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>, mut feed: watch::
                 last_dbus_reading = Some(dbus_r.clone());
                 let mut r = dbus_r;
                 r.ui_popup = r.ui_popup || feed_state.ui_popup.unwrap_or(false);
+                r.warning = r.warning || feed_state.driver_alert.unwrap_or(false);
                 r.telemetry.gps = feed_state.gps;
                 out.send_if_modified(|v| {
                     let new = v.as_ref() != Some(&r);
@@ -221,7 +231,9 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>, mut feed: watch::
 }
 
 struct Slow {
-    warning: bool,
+    hands_on_warning: bool,
+    addw_enabled: bool,
+    ddaw_enabled: bool,
     slow_popup: bool,
     dark_mode: bool,
     right_hand_drive: bool,
@@ -248,27 +260,28 @@ async fn optional_bool(bus: &Connection, name: &str) -> Option<bool> {
 }
 
 async fn slow_values(bus: &Connection) -> zbus::Result<Slow> {
-    let [a, b, c, d, e] = WARNINGS.map(|name| flag(bus, name));
     // Not every software version has to know this one, so a failure only means "unknown".
-    let positions = async { Ok(read(bus, BLIND_SPOT_POSITIONS).await.unwrap_or_default()) };
+    let positions = async { read(bus, BLIND_SPOT_POSITIONS).await.unwrap_or_default() };
     let hands_on = async {
         let state = read(bus, "DAS_autopilotHandsOnState").await.ok().and_then(|v| v.trim().parse::<i32>().ok());
-        Ok(matches!(state, Some(3..=7 | 9..=10)))
+        matches!(state, Some(3..=7 | 9..=10))
     };
+    let addw_en_fut = async { optional_bool(bus, ADDW_ENABLED).await != Some(false) };
+    let ddaw_en_fut = async { optional_bool(bus, DDAW_ENABLED).await != Some(false) };
     let dark_mode_fut = async {
         if let Some(day) = optional_bool(bus, "GUI_dayMode").await {
-            Ok(!day)
+            !day
         } else if let Some(night) = optional_bool(bus, "VAPI_isNighttime").await {
-            Ok(night)
+            night
         } else {
-            Ok(true)
+            true
         }
     };
-    let rhd_fut = async { Ok(optional_bool(bus, "VAPI_rightHandDrive").await.unwrap_or(false)) };
+    let rhd_fut = async { optional_bool(bus, "VAPI_rightHandDrive").await.unwrap_or(false) };
     let slow_popups_fut = async {
         let [p0, p1, p2, p3, p4] = SLOW_POPUPS.map(|name| optional_bool(bus, name));
         let (p0, p1, p2, p3, p4) = tokio::join!(p0, p1, p2, p3, p4);
-        Ok(p0 == Some(true) || p1 == Some(true) || p2 == Some(true) || p3 == Some(true) || p4 == Some(true))
+        p0 == Some(true) || p1 == Some(true) || p2 == Some(true) || p3 == Some(true) || p4 == Some(true)
     };
     let telemetry_fut = async {
         let (soc, rated_mi, charging, full_kwh, buf_kwh, cur_kwh, out_c, in_c, in_valid) = tokio::join!(
@@ -292,7 +305,7 @@ async fn slow_values(bus: &Connection) -> zbus::Result<Slow> {
             }
             _ => (None, None),
         };
-        Ok(VehicleTelemetry {
+        VehicleTelemetry {
             gear: VehicleGear::Unknown,
             speed_mps: None,
             soc_percent: soc.filter(|&s| (0.0..=100.0).contains(&s)),
@@ -303,19 +316,21 @@ async fn slow_values(bus: &Connection) -> zbus::Result<Slow> {
             outside_c: out_c,
             inside_c: if in_valid == Some(true) { in_c } else { None },
             gps: None,
-        })
+        }
     };
     let sound = async {
         let bluetooth = bluetooth(bus).await;
         let sound = if matches!(bluetooth, Bluetooth::On(_)) { sound(bus).await } else { Sound::default() };
-        Ok((bluetooth, sound))
+        (bluetooth, sound)
     };
-    let (a, b, c, d, e, hands, slow_popup, dark_mode, right_hand_drive, positions, telemetry, (bluetooth, sound)) =
-        tokio::try_join!(a, b, c, d, e, hands_on, slow_popups_fut, dark_mode_fut, rhd_fut, positions, telemetry_fut, sound)?;
+    let (hands, addw_enabled, ddaw_enabled, slow_popup, dark_mode, right_hand_drive, positions, telemetry, (bluetooth, sound)) =
+        tokio::join!(hands_on, addw_en_fut, ddaw_en_fut, slow_popups_fut, dark_mode_fut, rhd_fut, positions, telemetry_fut, sound);
     static SEEN: std::sync::Once = std::sync::Once::new();
     SEEN.call_once(|| tracing::info!("blind spot picture position: {positions:?}"));
     Ok(Slow {
-        warning: a || b || c || d || e || hands,
+        hands_on_warning: hands,
+        addw_enabled,
+        ddaw_enabled,
         slow_popup,
         dark_mode,
         right_hand_drive,
@@ -411,8 +426,26 @@ async fn fast_values(bus: &Connection, slow: &Slow) -> zbus::Result<CarReading> 
             || p4 == Some(true)
             || voice_active)
     };
-    let (gear, power, a, b, blind_spot, strip, speed_mps, fast_popup) =
-        tokio::try_join!(read(bus, "VAPI_shiftState"), power, a, b, flag(bus, BLIND_SPOT), strip, speed, fast_popups)?;
+    let fast_warnings = async {
+        let [w0, w1, w2, w3, w4] = WARNINGS.map(|name| optional_bool(bus, name));
+        let fcw = read(bus, LONG_COLLISION_WARNING);
+        let addw = read(bus, ADDW_STATUS);
+        let ddaw = read(bus, DDAW_STATUS);
+        let (w0, w1, w2, w3, w4, fcw, addw, ddaw) = tokio::join!(w0, w1, w2, w3, w4, fcw, addw, ddaw);
+        let fcw_on = fcw.ok().is_some_and(|v| is_collision_warning_active(&v));
+        let addw_on = addw.ok().is_some_and(|v| is_addw_active(&v, slow.addw_enabled));
+        let ddaw_on = ddaw.ok().is_some_and(|v| is_ddaw_active(&v, slow.ddaw_enabled));
+        Ok(w0 == Some(true)
+            || w1 == Some(true)
+            || w2 == Some(true)
+            || w3 == Some(true)
+            || w4 == Some(true)
+            || fcw_on
+            || addw_on
+            || ddaw_on)
+    };
+    let (gear, power, a, b, blind_spot, strip, speed_mps, fast_popup, fast_warning) =
+        tokio::try_join!(read(bus, "VAPI_shiftState"), power, a, b, flag(bus, BLIND_SPOT), strip, speed, fast_popups, fast_warnings)?;
     static SEEN: std::sync::Once = std::sync::Once::new();
     SEEN.call_once(|| tracing::info!("gear strip: {strip:?}"));
     let resolved_gear = gear_with(&gear, &power);
@@ -424,7 +457,7 @@ async fn fast_values(bus: &Connection, slow: &Slow) -> zbus::Result<CarReading> 
         camera_showing: a || b || (blind_spot && !slow.blind_spot_on_the_left),
         camera_on_the_left: blind_spot && slow.blind_spot_on_the_left,
         gear_strip: is_true(&strip),
-        warning: slow.warning,
+        warning: slow.hands_on_warning || fast_warning,
         ui_popup: fast_popup || slow.slow_popup,
         dark_mode: slow.dark_mode,
         right_hand_drive: slow.right_hand_drive,
@@ -453,6 +486,33 @@ async fn read(bus: &Connection, name: &str) -> zbus::Result<String> {
 
 async fn flag(bus: &Connection, name: &str) -> zbus::Result<bool> {
     Ok(is_true(&read(bus, name).await?))
+}
+
+/// `DAS_longCollisionWarning`: 1..=12 are active collision warning levels; 0 (None), 15 (SNA), `<invalid>` are idle.
+fn is_collision_warning_active(raw: &str) -> bool {
+    let t = raw.trim();
+    if let Ok(code) = t.parse::<i32>() {
+        return (1..=12).contains(&code);
+    }
+    !matches!(t, "" | "None" | "NONE" | "SNA" | "<invalid>" | "@invalid" | "false" | "Off" | "Inactive")
+}
+
+/// `APP_ADDWSystemStatus`: 2 = distraction warning active (suppressed only when user explicitly disabled it).
+fn is_addw_active(raw: &str, enabled: bool) -> bool {
+    if !enabled {
+        return false;
+    }
+    let t = raw.trim();
+    t.parse::<i32>().ok() == Some(2) || t.eq_ignore_ascii_case("Warning") || t.eq_ignore_ascii_case("Active")
+}
+
+/// `APP_DDAWSystemStatus`: 1 = drowsiness warning active (suppressed only when user explicitly disabled it).
+fn is_ddaw_active(raw: &str, enabled: bool) -> bool {
+    if !enabled {
+        return false;
+    }
+    let t = raw.trim();
+    t.parse::<i32>().ok() == Some(1) || t.eq_ignore_ascii_case("Warning") || t.eq_ignore_ascii_case("Active")
 }
 
 /// "<invalid>" counts as false: some of these are only set once the feature was used.
@@ -568,5 +628,21 @@ mod tests {
         for unknown in ["", "[]", "2", "1,2,1", "10", "-1", "<invalid>", "QVariantList(1 items)", "true"] {
             assert!(!on_the_left(unknown), "{unknown}");
         }
+    }
+
+    #[test]
+    fn adas_fcw_addw_ddaw_alert_rules_match_tesla_enums() {
+        for active in ["1", "2", "7", "12", "ForwardCollision"] {
+            assert!(is_collision_warning_active(active), "{active}");
+        }
+        for idle in ["0", "13", "15", "", "None", "SNA", "<invalid>"] {
+            assert!(!is_collision_warning_active(idle), "{idle}");
+        }
+        assert!(is_addw_active("2", true));
+        assert!(!is_addw_active("2", false));
+        assert!(!is_addw_active("1", true));
+        assert!(is_ddaw_active("1", true));
+        assert!(!is_ddaw_active("1", false));
+        assert!(!is_ddaw_active("0", true));
     }
 }

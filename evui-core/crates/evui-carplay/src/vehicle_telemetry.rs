@@ -7,11 +7,12 @@
 //! - `LocationInformation (0xFFFB)`: NMEA `$GPGGA` + `$GPRMC` external-antenna WGS-84 position
 //!   fixes alongside `$PASCD` vehicle speed & gear motion sentences for tunnel dead-reckoning.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use evui_media_bus::{GpsFix, VehicleGear, VehicleTelemetry};
+use evui_media_bus::{GpsFix, PhoneCallState, ProjectionSink, ProtocolKind, VehicleGear, VehicleTelemetry};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -27,6 +28,9 @@ use crate::mfi::MfiAuthenticator;
 pub const IAP2_PROJECTION_CLIENT_UUID: &str = "E9459FD0-BCAD-4C45-820F-1E72447EF2F2";
 
 const SESSION_CTRL: u8 = 10;
+const MSG_START_CALL_STATE_UPDATES: u16 = 0x4154;
+const MSG_CALL_STATE_UPDATE: u16 = 0x4155;
+const MSG_STOP_CALL_STATE_UPDATES: u16 = 0x4156;
 const MSG_AUTH_FAILED: u16 = 0xAA04;
 const MSG_AUTH_SUCCEEDED: u16 = 0xAA05;
 const MSG_START_VEHICLE_STATUS: u16 = 0xA100;
@@ -35,6 +39,87 @@ const MSG_STOP_VEHICLE_STATUS: u16 = 0xA102;
 const MSG_START_LOCATION_INFO: u16 = 0xFFFA;
 const MSG_LOCATION_INFO: u16 = 0xFFFB;
 const MSG_STOP_LOCATION_INFO: u16 = 0xFFFC;
+
+/// Privacy-safe iAP2 `CallStateUpdate (0x4155)` tracker.
+/// Parses only call status (param 2), direction (param 3), and opaque call UUID (param 4);
+/// skips contact name/number fields in place and returns `PhoneCallState::None` when multiple
+/// simultaneous calls make HID accept/hangup ambiguous.
+#[derive(Clone, Debug, Default)]
+pub struct PhoneCallTracker {
+    calls: BTreeMap<String, PhoneCallState>,
+}
+
+impl PhoneCallTracker {
+    pub fn reset(&mut self) -> PhoneCallState {
+        self.calls.clear();
+        PhoneCallState::None
+    }
+
+    pub fn update(&mut self, body: &[u8]) -> PhoneCallState {
+        let mut status: Option<u8> = None;
+        let mut direction: Option<u8> = None;
+        let mut uuid: Option<String> = None;
+        let mut pos = 0usize;
+        while pos < body.len() {
+            if body.len() - pos < 4 {
+                return self.reset();
+            }
+            let len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+            let id = u16::from_be_bytes([body[pos + 2], body[pos + 3]]);
+            if len < 4 || pos + len > body.len() {
+                return self.reset();
+            }
+            let payload = &body[pos + 4..pos + len];
+            match id {
+                2 => {
+                    if status.is_some() || payload.len() != 1 || payload[0] > 6 {
+                        return self.reset();
+                    }
+                    status = Some(payload[0]);
+                }
+                3 => {
+                    if direction.is_some() || payload.len() != 1 || payload[0] > 2 {
+                        return self.reset();
+                    }
+                    direction = Some(payload[0]);
+                }
+                4 => {
+                    if uuid.is_some() || payload.len() < 2 || payload.len() > 65 || *payload.last().unwrap() != 0 {
+                        return self.reset();
+                    }
+                    let raw = &payload[..payload.len() - 1];
+                    if !raw.iter().all(|&b| (0x21..=0x7E).contains(&b)) {
+                        return self.reset();
+                    }
+                    uuid = Some(String::from_utf8_lossy(raw).into_owned());
+                }
+                _ => {}
+            }
+            pos += len;
+        }
+        let (Some(status), Some(uuid)) = (status, uuid) else {
+            return self.reset();
+        };
+        if status == 0 || status == 6 {
+            self.calls.remove(&uuid);
+        } else {
+            if self.calls.len() >= 8 && !self.calls.contains_key(&uuid) {
+                return self.reset();
+            }
+            let state = match (status, direction) {
+                (2, Some(1)) => PhoneCallState::Ringing,
+                (4, _) => PhoneCallState::Active,
+                _ => PhoneCallState::None,
+            };
+            self.calls.insert(uuid, state);
+        }
+        if self.calls.len() == 1 {
+            *self.calls.values().next().unwrap()
+        } else {
+            PhoneCallState::None
+        }
+    }
+}
 
 fn build_csm_frame(msg_id: u16, body: &[u8]) -> Vec<u8> {
     let total = (6 + body.len()) as u16;
@@ -362,8 +447,10 @@ pub fn build_telemetry_identification(name: &str) -> Vec<u8> {
     str_param(&mut out, 5, "1.0.0");
 
     // Messages sent by accessory (ascending order required by iOS):
-    // VehicleStatusUpdate (0xA101), AuthCert (0xAA01), AuthResp (0xAA03), LocationInfo (0xFFFB)
+    // Start/Stop CallStateUpdates (0x4154/0x4156), VehicleStatusUpdate (0xA101), Auth (0xAA01/0xAA03), LocationInfo (0xFFFB)
     let mut sent_ids = [
+        MSG_START_CALL_STATE_UPDATES,
+        MSG_STOP_CALL_STATE_UPDATES,
         MSG_VEHICLE_STATUS_UPDATE,
         MSG_AUTH_CERT_RESPONSE,
         MSG_AUTH_CHALLENGE_RESPONSE,
@@ -378,6 +465,7 @@ pub fn build_telemetry_identification(name: &str) -> Vec<u8> {
 
     // Messages received from device (ascending order required by iOS):
     let mut recv_ids = [
+        MSG_CALL_STATE_UPDATE,
         MSG_START_VEHICLE_STATUS,
         MSG_STOP_VEHICLE_STATUS,
         MSG_AUTH_CERT_REQUEST,
@@ -443,7 +531,7 @@ fn now_utc_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Run one encrypted CarPlay `type=130` iAP2 vehicle telemetry + GNSS tunnel.
+/// Run one encrypted CarPlay `type=130` iAP2 vehicle telemetry + GNSS + call-state tunnel.
 pub async fn run_iap2_projection_tunnel(
     listener: TcpListener,
     shared_secret: [u8; 32],
@@ -451,6 +539,7 @@ pub async fn run_iap2_projection_tunnel(
     accessory_name: String,
     mfi: Option<Arc<dyn MfiAuthenticator>>,
     telemetry_rx: watch::Receiver<VehicleTelemetry>,
+    sink: Arc<dyn ProjectionSink>,
     stop: Arc<AtomicBool>,
 ) {
     let Ok((mut sock, _)) = listener.accept().await else {
@@ -462,6 +551,11 @@ pub async fn run_iap2_projection_tunnel(
     let mut tx_seq: u8 = 1;
     let mut rx_ack: u8 = 0;
     let mut synced = false;
+    let mut identified = false;
+    let mut authenticated = false;
+    let mut calls_subscribed = false;
+    let mut calls = PhoneCallTracker::default();
+    let mut last_call_state = PhoneCallState::None;
     let mut status_mask: u32 = 0;
     let mut loc_sub = LocationSubscription::default();
     let started = Instant::now();
@@ -631,8 +725,26 @@ pub async fn run_iap2_projection_tunnel(
                                     }
                                 }
                                 MSG_START_IDENTIFICATION => {
+                                    identified = true;
+                                    calls_subscribed = false;
+                                    if last_call_state != PhoneCallState::None {
+                                        last_call_state = calls.reset();
+                                        sink.on_phone_call_state(ProtocolKind::CarPlay, PhoneCallState::None);
+                                    }
                                     let p = build_telemetry_identification(&accessory_name);
                                     reply_csm = Some(build_csm_frame(MSG_IDENTIFICATION_INFO, &p));
+                                }
+                                MSG_AUTH_SUCCEEDED => {
+                                    authenticated = true;
+                                }
+                                MSG_CALL_STATE_UPDATE => {
+                                    if calls_subscribed {
+                                        let next = calls.update(body);
+                                        if next != last_call_state {
+                                            last_call_state = next;
+                                            sink.on_phone_call_state(ProtocolKind::CarPlay, next);
+                                        }
+                                    }
                                 }
                                 MSG_START_VEHICLE_STATUS => {
                                     let mut mask = 0u32;
@@ -663,19 +775,45 @@ pub async fn run_iap2_projection_tunnel(
                                 let pkt = encode_iap2_link_packet(IAP2_CTRL_ACK, tx_seq, rx_ack, SESSION_CTRL, &csm);
                                 tx_seq = tx_seq.wrapping_add(1);
                                 if sock.write_all(&cipher.encrypt_bytes(&pkt)).await.is_err() {
+                                    if last_call_state != PhoneCallState::None {
+                                        sink.on_phone_call_state(ProtocolKind::CarPlay, PhoneCallState::None);
+                                    }
                                     return;
                                 }
                             } else {
                                 let ack = encode_iap2_link_packet(IAP2_CTRL_ACK, tx_seq, rx_ack, 0, &[]);
                                 if sock.write_all(&cipher.encrypt_bytes(&ack)).await.is_err() {
+                                    if last_call_state != PhoneCallState::None {
+                                        sink.on_phone_call_state(ProtocolKind::CarPlay, PhoneCallState::None);
+                                    }
                                     return;
                                 }
+                            }
+                            if identified && authenticated && !calls_subscribed {
+                                // Request only status (2), direction (3), and opaque call UUID (4) — zero contact PII.
+                                let mut p = Vec::new();
+                                push_param(&mut p, 2, &[]);
+                                push_param(&mut p, 3, &[]);
+                                push_param(&mut p, 4, &[]);
+                                let csm = build_csm_frame(MSG_START_CALL_STATE_UPDATES, &p);
+                                let pkt = encode_iap2_link_packet(IAP2_CTRL_ACK, tx_seq, rx_ack, SESSION_CTRL, &csm);
+                                tx_seq = tx_seq.wrapping_add(1);
+                                if sock.write_all(&cipher.encrypt_bytes(&pkt)).await.is_err() {
+                                    if last_call_state != PhoneCallState::None {
+                                        sink.on_phone_call_state(ProtocolKind::CarPlay, PhoneCallState::None);
+                                    }
+                                    return;
+                                }
+                                calls_subscribed = true;
                             }
                         }
                     }
                 }
             }
         }
+    }
+    if last_call_state != PhoneCallState::None {
+        sink.on_phone_call_state(ProtocolKind::CarPlay, PhoneCallState::None);
     }
 }
 
@@ -805,5 +943,32 @@ mod tests {
         assert_eq!(parsed[6], (22, &45920u32.to_be_bytes()[..]));
         assert_eq!(parsed[7], (23, &68420u32.to_be_bytes()[..]));
         assert_eq!(parsed[8], (25, &[0u8][..]));
+    }
+
+    #[test]
+    fn phone_call_tracker_handles_ringing_active_hangup_and_multicall_ambiguity() {
+        let mut t = PhoneCallTracker::default();
+        let make_update = |status: u8, direction: u8, uuid: &str| {
+            let mut body = Vec::new();
+            push_param(&mut body, 2, &[status]);
+            push_param(&mut body, 3, &[direction]);
+            let mut u = uuid.as_bytes().to_vec();
+            u.push(0);
+            push_param(&mut body, 4, &u);
+            // Unsolicited contact name (param 1) must be skipped safely.
+            push_param(&mut body, 1, b"Alice\0");
+            body
+        };
+
+        // Incoming ringing call (status=2, direction=1)
+        assert_eq!(t.update(&make_update(2, 1, "call-1")), PhoneCallState::Ringing);
+        // Answered -> active (status=4)
+        assert_eq!(t.update(&make_update(4, 1, "call-1")), PhoneCallState::Active);
+        // Second concurrent call arrives -> ambiguous, returns None
+        assert_eq!(t.update(&make_update(2, 1, "call-2")), PhoneCallState::None);
+        // Second call disconnects (status=0) -> back to single Active call
+        assert_eq!(t.update(&make_update(0, 1, "call-2")), PhoneCallState::Active);
+        // First call disconnects (status=6) -> idle
+        assert_eq!(t.update(&make_update(6, 1, "call-1")), PhoneCallState::None);
     }
 }

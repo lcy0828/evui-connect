@@ -228,6 +228,8 @@ if (typeof evuios !== 'undefined' && typeof evuios.on === 'function') {
     prev: 'media-previous',
     play_pause: 'media-play-pause',
     voice_long: 'voice-long-assistant',
+    call_accept: 'call-accept',
+    call_reject: 'call-reject',
   };
   evuios.on('media.key', ({ key }) => {
     const mapped = keyMap[key];

@@ -344,13 +344,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => tracing::error!("CarPlay port {} unavailable: {e}", opts.carplay_port),
     }
 
-    tokio::spawn(run_link_scan(leases_rx, busy_rx.clone(), phones_tx));
+    tokio::spawn(run_link_scan(leases_rx, busy_rx, phones_tx));
     let (feed_tx, feed_rx) = watch::channel(evuios_feed::EvuiOsFeedState::default());
+    let (wheel_state_tx, wheel_state_rx) = watch::channel(evuios_feed::WheelControlState::default());
     tokio::spawn(evuios_feed::run(
         opts.evuios_vehicle_socket.clone(),
         feed_tx,
         clients_tx.clone(),
-        busy_rx,
+        wheel_state_rx,
     ));
     let (car_tx, car) = watch::channel(None);
     tokio::spawn(vehicle::watch_car(car_tx, feed_rx));
@@ -373,6 +374,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         audio_policy: opts.audio_policy,
         status_file: opts.status_file.clone().map(StatusFile::new),
         requests: opts.request_file.clone().map(RequestFile::new),
+        wheel_state: Some(wheel_state_tx),
     };
     let hub = Hub::new(hub_cfg, store, fanout.clone(), router, busy_tx);
     let mut hub_task = tokio::spawn(hub.run(phones_rx, clients_rx, carplay_rx));
@@ -548,6 +550,7 @@ mod e2e_tests {
             events: mpsc::unbounded_channel().0,
             audio_policy: AudioRoutingPolicy::BluetoothSafe,
             showed_picture: AtomicBool::new(false),
+            last_prompt_notify_ms: std::sync::atomic::AtomicU64::new(0),
         });
 
         let mfi_sk = P256Sk::from_bytes(&[0x44u8; 32].into()).unwrap();

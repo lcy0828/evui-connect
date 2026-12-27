@@ -1,15 +1,16 @@
 //! The single running projection session: where driver input goes, and the sink its media comes through.
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use evui_carlife::CarLifeInputCommand;
 use evui_carplay::rtsp::CarPlaySessionCommand;
 use evui_media_bus::{
-    AudioFrame, AudioStreamConfig, EncodedVideoFrame, HeadunitViewportLayout, LinkHealth,
-    MicCaptureRequest, MicFrame, NormalizedTouch, Playback, ProjectionSink, ProtocolKind,
-    SemanticKey, SessionLifecycle, Speech, TextEditor, TouchPhase, VideoStreamConfig,
+    AudioChannelRole, AudioFrame, AudioStreamConfig, EncodedVideoFrame, HeadunitViewportLayout,
+    LinkHealth, MicCaptureRequest, MicFrame, NormalizedTouch, PhoneCallState, Playback,
+    ProjectionSink, ProtocolKind, SemanticKey, SessionLifecycle, Speech, TextEditor, TouchPhase,
+    VideoStreamConfig,
 };
 use evui_proto::{EvuiClientCommand, ImeCommand};
 use tokio::sync::mpsc;
@@ -186,6 +187,10 @@ pub enum SessionEvent {
     RequestHome,
     /// CarPlay Siri/telephony requested cabin mic capture start/stop.
     MicControl(Option<MicCaptureRequest>),
+    /// CarPlay iAP2 call state changed (`None` / `Ringing` / `Active`).
+    PhoneCallState(PhoneCallState),
+    /// Navigation TTS or voice prompt audio frame arrived (drives independent nav scroll-wheel volume).
+    PromptAudio,
     Ended(SessionEnd),
 }
 
@@ -207,6 +212,7 @@ pub struct SessionSink {
     pub events: mpsc::UnboundedSender<(SessionId, SessionEvent)>,
     pub audio_policy: AudioRoutingPolicy,
     pub showed_picture: AtomicBool,
+    pub last_prompt_notify_ms: AtomicU64,
 }
 
 impl ProjectionSink for SessionSink {
@@ -255,6 +261,12 @@ impl ProjectionSink for SessionSink {
         }
     }
 
+    fn on_phone_call_state(&self, _protocol: ProtocolKind, state: PhoneCallState) {
+        if self.router.is_active(self.id) {
+            let _ = self.events.send((self.id, SessionEvent::PhoneCallState(state)));
+        }
+    }
+
     fn on_video_config(&self, config: VideoStreamConfig) {
         tracing::info!(id = self.id, codec = %config.rfc6381_codec, w = config.width, h = config.height, fps = config.fps, "video format");
         if self.router.is_active(self.id) {
@@ -283,6 +295,15 @@ impl ProjectionSink for SessionSink {
             return;
         }
         if self.router.is_active(self.id) {
+            if matches!(frame.role, AudioChannelRole::NavigationTts | AudioChannelRole::VoicePrompt) {
+                let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+                let prev = self.last_prompt_notify_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(prev) >= 300
+                    && self.last_prompt_notify_ms.compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                {
+                    let _ = self.events.send((self.id, SessionEvent::PromptAudio));
+                }
+            }
             self.fanout.publish(PacketKind::Audio, encode_audio_frame_ipc(&frame));
         }
     }

@@ -159,6 +159,15 @@ impl HeadunitViewportLayout {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PhoneCallState {
+    #[default]
+    None,
+    Ringing,
+    Active,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpsFix {
     pub utc_ms: u64,
@@ -323,6 +332,8 @@ pub trait ProjectionSink: Send + Sync {
     fn on_request_home(&self, _protocol: ProtocolKind) {}
     /// CarPlay Siri/telephony requested cabin microphone capture (`Some`) or stopped it (`None`).
     fn on_mic_control(&self, _protocol: ProtocolKind, _req: Option<MicCaptureRequest>) {}
+    /// CarPlay iAP2 call state update (ringing / active / idle) for steering-wheel call keys.
+    fn on_phone_call_state(&self, _protocol: ProtocolKind, _state: PhoneCallState) {}
 }
 
 #[derive(Debug, Error)]

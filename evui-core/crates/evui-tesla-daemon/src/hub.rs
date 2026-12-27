@@ -6,7 +6,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::RangeInclusive;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use evui_carlife::{CarLifeError, CarLifeFormat, run_wireless_carlife_session};
@@ -15,7 +15,7 @@ use evui_carplay::crypto::AccessoryIdentity;
 use evui_carplay::mfi::MfiAuthenticator;
 use evui_carplay::pairing::PairingStore;
 use evui_carplay::rtsp::{CarPlayRtspOptions, CarPlaySessionCommand, run_carplay_rtsp_session_with_options};
-use evui_media_bus::{HeadunitViewportLayout, LinkHealth, ProtocolKind, SessionLifecycle, TextEditor, TouchPhase, VehicleGear, VehicleStateSnapshot, VehicleTelemetry};
+use evui_media_bus::{HeadunitViewportLayout, LinkHealth, PhoneCallState, ProtocolKind, SessionLifecycle, TextEditor, TouchPhase, VehicleGear, VehicleStateSnapshot, VehicleTelemetry};
 use evui_proto::{EvuiClientCommand, EvuiProtoError, EvuiSessionConfig, EvuiSessionEnd, ImeCommand, now_epoch_ms, run_evui_session};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
@@ -24,6 +24,7 @@ use tokio::time::Instant;
 
 use crate::AudioRoutingPolicy;
 use crate::carplay_bt::{CarPlayBtControl, CarPlayBtStatus};
+use crate::evuios_feed::WheelControlState;
 use crate::fanout::{ClientEvent, Fanout, PacketKind};
 use crate::ipc::{IpcRole, PresenterInboundEvent, SURFACE_EDGE, SURFACE_FULL, SURFACE_KEYBOARD, SURFACE_OVERLAY, encode_audio_stop_ipc, encode_layout_ipc, encode_mic_control_ipc, encode_ui_surface_ipc, encode_window_ipc};
 use crate::keyboard::{Key, Keyboard, KeyboardView, Stage};
@@ -77,6 +78,8 @@ const SEARCH_DONE_AFTER: Duration = Duration::from_millis(800);
 const CLEARED_AFTER: Duration = Duration::from_millis(120);
 const DELETE_REPEATS_AFTER: Duration = Duration::from_millis(400);
 const DELETE_REPEATS_EVERY: Duration = Duration::from_millis(70);
+/// Keep steering-wheel volume targeted to navigation audio briefly after the last prompt frame.
+const PROMPT_VOLUME_HOLD: Duration = Duration::from_millis(1200);
 
 const TAB_IDLE: &str = "EVUI";
 const TAB_PROJECTING: &str = "投屏中";
@@ -101,6 +104,8 @@ pub struct HubConfig {
     pub status_file: Option<StatusFile>,
     /// Taps on the EvuiOS page; without it there is no page.
     pub requests: Option<RequestFile>,
+    /// Optional steering-wheel state sync to EvuiOS (voice capture, call state, nav prompt volume).
+    pub wheel_state: Option<watch::Sender<WheelControlState>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -175,6 +180,8 @@ pub struct Hub {
 
     vehicle: VehicleStateSnapshot,
     telemetry_tx: watch::Sender<VehicleTelemetry>,
+    phone_state: PhoneCallState,
+    prompt_until: Option<Instant>,
     full_width_at: Option<Instant>,
     plugin_attached: bool,
     /// The presenter sees the screen of a phone held upright.
@@ -237,6 +244,8 @@ impl Hub {
             failure: None,
             vehicle: decide(None, HeadunitViewportLayout::FullWidth),
             telemetry_tx,
+            phone_state: PhoneCallState::None,
+            prompt_until: None,
             full_width_at: None,
             plugin_attached: false,
             upright: false,
@@ -328,6 +337,9 @@ impl Hub {
         for until in [&mut self.bar_until, &mut self.hint_until] {
             until.take_if(|t| now >= *t);
         }
+        if self.prompt_until.take_if(|t| now >= *t).is_some() {
+            self.sync_wheel_state();
+        }
         if self.active.is_none() {
             let last_seen = &self.last_seen;
             let gone = |id: &String| last_seen.get(id).is_none_or(|t| now - *t > PHONE_LEFT_AFTER);
@@ -379,6 +391,7 @@ impl Hub {
             events: self.session_tx.clone(),
             audio_policy: self.effective_audio_policy(),
             showed_picture: AtomicBool::new(false),
+            last_prompt_notify_ms: AtomicU64::new(0),
         });
         tokio::task::spawn_blocking(crate::pinyin::warm_up);
         let events = self.session_tx.clone();
@@ -429,6 +442,7 @@ impl Hub {
         };
         self.active = Some(Active { id, phone, phase: Phase::Connecting, since: Instant::now(), trouble: None, picture_since_ms: None, task: task.abort_handle(), was_playing: false, muted: false, link: LinkHealth::Good });
         let _ = self.busy.send(true);
+        self.sync_wheel_state();
     }
 
     fn on_carplay(&mut self, sock: TcpStream, peer: SocketAddr) {
@@ -451,6 +465,7 @@ impl Hub {
             events: self.session_tx.clone(),
             audio_policy,
             showed_picture: AtomicBool::new(false),
+            last_prompt_notify_ms: AtomicU64::new(0),
         });
         let right_hand_drive = self.cfg.car.borrow().as_ref().is_some_and(|r| r.right_hand_drive);
         let cabin_audio = audio_policy == AudioRoutingPolicy::CabinPipeWire;
@@ -499,6 +514,7 @@ impl Hub {
         };
         self.active = Some(Active { id, phone, phase: Phase::Connecting, since: Instant::now(), trouble: None, picture_since_ms: None, task: task.abort_handle(), was_playing: false, muted: false, link: LinkHealth::Good });
         let _ = self.busy.send(true);
+        self.sync_wheel_state();
     }
 
     fn on_session(&mut self, id: SessionId, event: SessionEvent) {
@@ -562,6 +578,19 @@ impl Hub {
             SessionEvent::MicControl(req) => {
                 self.fanout.publish(PacketKind::Audio, encode_mic_control_ipc(req));
             }
+            SessionEvent::PhoneCallState(state) => {
+                if self.phone_state != state {
+                    self.phone_state = state;
+                    self.sync_wheel_state();
+                }
+            }
+            SessionEvent::PromptAudio => {
+                let was_playing = self.prompt_until.is_some();
+                self.prompt_until = Some(Instant::now() + PROMPT_VOLUME_HOLD);
+                if !was_playing {
+                    self.sync_wheel_state();
+                }
+            }
             SessionEvent::Ended(end) => self.on_ended(end),
         }
     }
@@ -621,6 +650,21 @@ impl Hub {
         }
     }
 
+    fn sync_wheel_state(&self) {
+        if let Some(tx) = &self.cfg.wheel_state {
+            let next = WheelControlState {
+                voice_capture: self.active.is_some(),
+                phone_state: if self.active.is_some() { self.phone_state } else { PhoneCallState::None },
+                prompt_playing: self.active.is_some() && self.prompt_until.is_some(),
+            };
+            tx.send_if_modified(|cur| {
+                let diff = *cur != next;
+                *cur = next;
+                diff
+            });
+        }
+    }
+
     fn release_session(&mut self) {
         self.cfg.carplay_airplay_active.store(false, Ordering::Release);
         self.router.deactivate();
@@ -628,8 +672,11 @@ impl Hub {
         self.fanout.clear_video();
         self.bar_until = None;
         self.hint_until = None;
+        self.phone_state = PhoneCallState::None;
+        self.prompt_until = None;
         self.close_keyboard();
         let _ = self.busy.send(false);
+        self.sync_wheel_state();
     }
 
     /// Ends the session now, even if the phone no longer answers.

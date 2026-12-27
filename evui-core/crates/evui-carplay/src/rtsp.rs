@@ -711,6 +711,7 @@ pub async fn run_carplay_rtsp_session_with_options(
                                             display_spec.name.clone(),
                                             options.mfi.clone(),
                                             telem_rx.clone(),
+                                            sink.clone(),
                                             stop_flag.clone(),
                                         ));
                                         active_streams.push(ActiveStream {

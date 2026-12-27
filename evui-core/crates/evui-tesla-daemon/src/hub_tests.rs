@@ -103,6 +103,7 @@ impl Bench {
             carplay_airplay_active: Arc::new(AtomicBool::new(false)),
             carplay_port_range: None,
             audio_policy: AudioRoutingPolicy::BluetoothSafe,
+            wheel_state: None,
         };
         let mut store = DeviceStore::open(&dir);
         if knows_controls {
@@ -1208,4 +1209,26 @@ async fn native_tesla_popup_yields_window_and_voice_long_reaches_phone() {
         ))
         .unwrap();
     b.phone_gets("voice long assistant key", |v| v["type"] == "key" && v["keyCode"] == 231).await;
+
+    // Steering wheel call accept/reject keys route KEYCODE_CALL (5) / KEYCODE_ENDCALL (6) to the phone.
+    b.clients
+        .send(ClientEvent::Input(
+            IpcRole::VehiclePlugin,
+            PresenterInboundEvent::Key(evui_media_bus::SemanticKey::CallAccept),
+        ))
+        .unwrap();
+    b.phone_gets("call accept key", |v| v["type"] == "key" && v["keyCode"] == 5).await;
+    b.clients
+        .send(ClientEvent::Input(
+            IpcRole::VehiclePlugin,
+            PresenterInboundEvent::Key(evui_media_bus::SemanticKey::CallReject),
+        ))
+        .unwrap();
+    b.phone_gets("call reject key", |v| v["type"] == "key" && v["keyCode"] == 6).await;
+
+    // ADAS warning (FCW / ADDW / DDAW) shrinks full-width to RightSplit immediately and restores after settle.
+    b.car.send_replace(Some(CarReading { warning: true, ..PARKED }));
+    b.window_becomes(HeadunitViewportLayout::RightSplit).await;
+    b.car.send_replace(Some(PARKED));
+    b.window_becomes(FULL).await;
 }
