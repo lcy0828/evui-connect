@@ -15,7 +15,7 @@ use evui_carplay::crypto::AccessoryIdentity;
 use evui_carplay::mfi::MfiAuthenticator;
 use evui_carplay::pairing::PairingStore;
 use evui_carplay::rtsp::{CarPlayRtspOptions, CarPlaySessionCommand, run_carplay_rtsp_session_with_options};
-use evui_media_bus::{HeadunitViewportLayout, LinkHealth, PhoneCallState, ProtocolKind, SessionLifecycle, TextEditor, TouchPhase, VehicleGear, VehicleStateSnapshot, VehicleTelemetry};
+use evui_media_bus::{HeadunitViewportLayout, LinkHealth, PhoneCallState, ProtocolKind, RouteGuidanceSnapshot, SessionLifecycle, TextEditor, TouchPhase, VehicleGear, VehicleStateSnapshot, VehicleTelemetry};
 use evui_proto::{EvuiClientCommand, EvuiProtoError, EvuiSessionConfig, EvuiSessionEnd, ImeCommand, now_epoch_ms, run_evui_session};
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, watch};
@@ -26,14 +26,18 @@ use crate::AudioRoutingPolicy;
 use crate::carplay_bt::{CarPlayBtControl, CarPlayBtStatus};
 use crate::evuios_feed::WheelControlState;
 use crate::fanout::{ClientEvent, Fanout, PacketKind};
-use crate::ipc::{IpcRole, PresenterInboundEvent, SURFACE_EDGE, SURFACE_FULL, SURFACE_KEYBOARD, SURFACE_OVERLAY, encode_audio_stop_ipc, encode_layout_ipc, encode_mic_control_ipc, encode_ui_surface_ipc, encode_window_ipc};
+use crate::ipc::{
+    IpcRole, PresenterInboundEvent, SURFACE_EDGE, SURFACE_FULL, SURFACE_KEYBOARD, SURFACE_OVERLAY,
+    encode_audio_duck_ipc, encode_audio_flush_ipc, encode_audio_stop_ipc, encode_layout_ipc,
+    encode_mic_control_ipc, encode_ui_surface_ipc, encode_window_ipc,
+};
 use crate::keyboard::{Key, Keyboard, KeyboardView, Stage};
 use crate::link_scan::{FoundPhone, Scan};
 use crate::session::{Router, SessionCommands, SessionEnd, SessionEvent, SessionId, SessionSink};
-use crate::store::{DeviceStore, RememberedPhone};
+use crate::store::{CarPlayScale, DeviceStore, ProjectionMode, RememberedPhone};
 use crate::trouble::Trouble;
-use crate::softap::HotspotStatus;
-use crate::status::{AppState, AppStatus, CarPlayInfo, Page, PageButton, PhoneInfo, Request, RequestFile, StatusFile};
+use crate::softap::{HotspotControl, HotspotStatus};
+use crate::status::{AppState, AppStatus, CarPlayInfo, HotspotInfo, Page, PageButton, PhoneInfo, Request, RequestFile, StatusFile};
 use crate::vehicle::{Bluetooth, CarReading, Sound, Source, decide};
 use crate::ui::{self, Bar, Disconnect, EdgeView, Effort, FullView, Lamp, OverlayView, PhoneRow, Rendered, Silence, Switch, UiAction, Wait, Width};
 
@@ -89,15 +93,21 @@ const TAB_FAILED: &str = "未连上";
 
 pub struct HubConfig {
     pub hotspot: watch::Receiver<HotspotStatus>,
+    pub hotspot_share_cellular: watch::Receiver<Option<bool>>,
+    pub hotspot_control: Option<mpsc::UnboundedSender<HotspotControl>>,
+    pub external_hotspot: bool,
     pub car: watch::Receiver<Option<CarReading>>,
     /// Makes the car play the phone.
     pub switch_to_phone: mpsc::UnboundedSender<()>,
+    /// Optional non-toggling native Tesla media pause channel (used when cabin media plays over native audio).
+    pub pause_native_media: Option<mpsc::UnboundedSender<()>>,
     pub carplay_identity: AccessoryIdentity,
     pub carplay_pairings: PairingStore,
     pub carplay_mfi: Option<Arc<dyn MfiAuthenticator>>,
     pub carplay_bt_mac: watch::Receiver<Option<String>>,
     pub carplay_bt_status: watch::Receiver<CarPlayBtStatus>,
     pub carplay_bt_control: mpsc::UnboundedSender<CarPlayBtControl>,
+    pub carplay_enabled: watch::Sender<bool>,
     pub carplay_airplay_active: Arc<AtomicBool>,
     pub carplay_port_range: Option<RangeInclusive<u16>>,
     pub audio_policy: AudioRoutingPolicy,
@@ -181,7 +191,10 @@ pub struct Hub {
     vehicle: VehicleStateSnapshot,
     telemetry_tx: watch::Sender<VehicleTelemetry>,
     phone_state: PhoneCallState,
+    guidance: Option<RouteGuidanceSnapshot>,
     prompt_until: Option<Instant>,
+    cabin_audio_live: Arc<AtomicBool>,
+    last_native_pause_at: Option<Instant>,
     full_width_at: Option<Instant>,
     plugin_attached: bool,
     /// The presenter sees the screen of a phone held upright.
@@ -226,6 +239,16 @@ impl Hub {
     pub fn new(cfg: HubConfig, store: DeviceStore, fanout: Arc<Fanout>, router: Arc<Router>, busy: watch::Sender<bool>) -> Self {
         let (session_tx, session_rx) = mpsc::unbounded_channel();
         let (telemetry_tx, _) = watch::channel(VehicleTelemetry::default());
+        cfg.carplay_enabled.send_replace(store.projection_mode().allows_carplay());
+        if store.auto_hotspot()
+            && let Some(tx) = &cfg.hotspot_control
+        {
+            let _ = tx.send(HotspotControl::SetEnabled(true));
+        }
+        let initial_cabin = match store.cabin_audio() {
+            Some(v) => v,
+            None => cfg.audio_policy == AudioRoutingPolicy::CabinPipeWire,
+        };
         Self {
             cfg,
             store,
@@ -245,7 +268,10 @@ impl Hub {
             vehicle: decide(None, HeadunitViewportLayout::FullWidth),
             telemetry_tx,
             phone_state: PhoneCallState::None,
+            guidance: None,
             prompt_until: None,
+            cabin_audio_live: Arc::new(AtomicBool::new(initial_cabin)),
+            last_native_pause_at: None,
             full_width_at: None,
             plugin_attached: false,
             upright: false,
@@ -286,6 +312,8 @@ impl Hub {
     ) {
         let mut sessions = self.session_rx.take().expect("run is called once");
         let mut hotspot = self.cfg.hotspot.clone();
+        let mut hotspot_share = self.cfg.hotspot_share_cellular.clone();
+        let mut bt_status = self.cfg.carplay_bt_status.clone();
         let mut car = self.cfg.car.clone();
         self.apply_car();
         let mut tick = tokio::time::interval(Duration::from_millis(250));
@@ -298,6 +326,8 @@ impl Hub {
                 Some(found) = phones.recv() => self.on_phones(found),
                 Some((sock, peer)) = carplay.recv() => self.on_carplay(sock, peer),
                 Ok(()) = hotspot.changed() => {}
+                Ok(()) = hotspot_share.changed() => {}
+                Ok(()) = bt_status.changed() => {}
                 Ok(()) = car.changed() => self.apply_car(),
                 _ = tick.tick() => self.on_tick(),
                 () = tokio::time::sleep_until(typing_due.unwrap_or_else(Instant::now)), if typing_due.is_some() => self.on_typing_due(),
@@ -360,8 +390,10 @@ impl Hub {
             return;
         }
         let now = Instant::now();
+        let mode = self.store.projection_mode();
         let ready = |p: &&FoundPhone| {
             p.casting_enabled
+                && mode.allows_phone(p.protocol)
                 && !self.held_back.contains(&p.device_id)
                 && self.retries.get(&p.device_id).is_none_or(|r| now >= r.at)
         };
@@ -389,9 +421,10 @@ impl Hub {
             router: self.router.clone(),
             fanout: self.fanout.clone(),
             events: self.session_tx.clone(),
-            audio_policy: self.effective_audio_policy(),
+            cabin_audio_live: self.cabin_audio_live.clone(),
             showed_picture: AtomicBool::new(false),
             last_prompt_notify_ms: AtomicU64::new(0),
+            last_media_notify_ms: AtomicU64::new(0),
         });
         tokio::task::spawn_blocking(crate::pinyin::warm_up);
         let events = self.session_tx.clone();
@@ -446,6 +479,10 @@ impl Hub {
     }
 
     fn on_carplay(&mut self, sock: TcpStream, peer: SocketAddr) {
+        if !self.store.projection_mode().allows_carplay() {
+            tracing::info!(%peer, mode = self.store.projection_mode().as_str(), "CarPlay paused by selected projection mode");
+            return;
+        }
         if self.active.is_some() {
             tracing::warn!(%peer, "another session is running; CarPlay connection refused");
             return;
@@ -458,22 +495,27 @@ impl Hub {
         let _ = tx.try_send(CarPlaySessionCommand::SetDarkMode(self.vehicle.dark_mode));
         self.router.activate(id, SessionCommands::CarPlay(tx));
         let audio_policy = self.effective_audio_policy();
+        let cabin_audio = audio_policy == AudioRoutingPolicy::CabinPipeWire;
+        self.cabin_audio_live.store(cabin_audio, Ordering::Release);
         let sink = Arc::new(SessionSink {
             id,
             router: self.router.clone(),
             fanout: self.fanout.clone(),
             events: self.session_tx.clone(),
-            audio_policy,
+            cabin_audio_live: self.cabin_audio_live.clone(),
             showed_picture: AtomicBool::new(false),
             last_prompt_notify_ms: AtomicU64::new(0),
+            last_media_notify_ms: AtomicU64::new(0),
         });
         let right_hand_drive = self.cfg.car.borrow().as_ref().is_some_and(|r| r.right_hand_drive);
-        let cabin_audio = audio_policy == AudioRoutingPolicy::CabinPipeWire;
+        let (width_mm, height_mm) = self.store.carplay_scale().physical_mm();
         let spec = EnhancedCarPlayDisplaySpec {
             device_id: self.cfg.carplay_identity.device_id.clone(),
             pi: self.cfg.carplay_identity.accessory_id.clone(),
             pk_hex: Some(self.cfg.carplay_identity.public_key_hex()),
             bt_mac: self.cfg.carplay_bt_mac.borrow().clone(),
+            width_mm,
+            height_mm,
             bluetooth_audio_passthrough: !cabin_audio,
             supports_microphone: cabin_audio,
             right_hand_drive,
@@ -500,6 +542,14 @@ impl Hub {
             airplay_flag.store(false, Ordering::Release);
             let _ = events.send((id, SessionEvent::Ended(end)));
         });
+        let initial_name = self
+            .cfg
+            .carplay_bt_status
+            .borrow()
+            .connected_phone
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "iPhone (CarPlay)".to_owned());
         let phone = FoundPhone {
             ip: match peer.ip() {
                 IpAddr::V4(ip) => ip,
@@ -507,7 +557,7 @@ impl Hub {
             },
             protocol: ProtocolKind::CarPlay,
             device_id: format!("carplay-{}", peer.ip()),
-            name: "iPhone (CarPlay)".to_owned(),
+            name: initial_name,
             signal_port: 0,
             casting_enabled: true,
             clock_offset_ms: 0,
@@ -591,6 +641,35 @@ impl Hub {
                     self.sync_wheel_state();
                 }
             }
+            SessionEvent::MediaAudio => {
+                let sound = self.sound();
+                if self.effective_audio_policy() == AudioRoutingPolicy::CabinPipeWire
+                    && sound.source == Source::Other
+                    && sound.native_playing
+                    && self
+                        .last_native_pause_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(6))
+                {
+                    self.last_native_pause_at = Some(Instant::now());
+                    if let Some(tx) = &self.cfg.pause_native_media {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            SessionEvent::AudioDuck { gain_pct, ramp_ms } => {
+                self.fanout.publish(PacketKind::Audio, encode_audio_duck_ipc(gain_pct, ramp_ms));
+            }
+            SessionEvent::AudioFlush => {
+                self.fanout.publish(PacketKind::Audio, encode_audio_flush_ipc());
+            }
+            SessionEvent::PeerName(name) => {
+                if !name.is_empty() {
+                    active.phone.name = name;
+                }
+            }
+            SessionEvent::RouteGuidance(guidance) => {
+                self.guidance = guidance;
+            }
             SessionEvent::Ended(end) => self.on_ended(end),
         }
     }
@@ -673,6 +752,7 @@ impl Hub {
         self.bar_until = None;
         self.hint_until = None;
         self.phone_state = PhoneCallState::None;
+        self.guidance = None;
         self.prompt_until = None;
         self.close_keyboard();
         let _ = self.busy.send(false);
@@ -681,6 +761,10 @@ impl Hub {
 
     /// Ends the session now, even if the phone no longer answers.
     fn disconnect(&mut self) {
+        let was_carplay = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.phone.protocol == ProtocolKind::CarPlay);
         self.router.disconnect();
         if let Some(active) = &self.active {
             let task = active.task.clone();
@@ -689,6 +773,9 @@ impl Hub {
                 task.abort();
             });
             self.on_ended(SessionEnd::LocalRequest);
+        }
+        if was_carplay {
+            let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::HoldBack);
         }
     }
 
@@ -822,11 +909,112 @@ impl Hub {
                 let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::RestoreStockBt);
                 return;
             }
+            Request::ReconnectCarplay => {
+                let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectNow);
+                return;
+            }
+            Request::ClearCarplayPairings => {
+                let removed = self.cfg.carplay_pairings.clear();
+                tracing::info!(removed, "cleared persisted CarPlay controller pairings");
+                return;
+            }
             Request::SetAudioMode(mode) => {
-                match mode.as_str() {
-                    "cabin_pipewire" | "cabin-pipewire" => self.store.set_cabin_audio(true),
-                    "bluetooth_safe" | "bluetooth-safe" => self.store.set_cabin_audio(false),
+                let next_cabin = match mode.as_str() {
+                    "cabin_pipewire" | "cabin-pipewire" => Some(true),
+                    "bluetooth_safe" | "bluetooth-safe" => Some(false),
+                    _ => None,
+                };
+                if let Some(cabin) = next_cabin {
+                    let prev_cabin = self.effective_audio_policy() == AudioRoutingPolicy::CabinPipeWire;
+                    self.store.set_cabin_audio(cabin);
+                    self.cabin_audio_live.store(cabin, Ordering::Release);
+                    if !cabin {
+                        self.fanout.publish(PacketKind::Audio, encode_audio_stop_ipc());
+                    }
+                    // CarPlay negotiates AirPlay `audioFormats` & microphone at `/info` connect time;
+                    // cleanly bounce the active CarPlay session and immediately re-trigger so the new audio route takes effect.
+                    if prev_cabin != cabin
+                        && self.active.as_ref().is_some_and(|a| a.phone.protocol == ProtocolKind::CarPlay)
+                    {
+                        self.router.disconnect();
+                        if let Some(active) = self.active.take() {
+                            active.task.abort();
+                            self.release_session();
+                        }
+                        let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectNow);
+                    }
+                }
+                return;
+            }
+            Request::SetProjectionMode(mode) => {
+                if let Some(parsed) = ProjectionMode::parse(&mode) {
+                    self.store.set_projection_mode(parsed);
+                    self.cfg.carplay_enabled.send_replace(parsed.allows_carplay());
+                    if self.active.is_none() {
+                        self.connect_automatically();
+                    }
+                }
+                return;
+            }
+            Request::SetHotspotEnabled(val) => {
+                let enabled = match val.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => Some(true),
+                    "off" | "false" | "0" => Some(false),
+                    _ => None,
+                };
+                if let (Some(enabled), Some(tx)) = (enabled, &self.cfg.hotspot_control) {
+                    let _ = tx.send(HotspotControl::SetEnabled(enabled));
+                }
+                return;
+            }
+            Request::SetShareCellular(val) => {
+                let enabled = match val.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => Some(true),
+                    "off" | "false" | "0" => Some(false),
+                    _ => None,
+                };
+                if let (Some(enabled), Some(tx)) = (enabled, &self.cfg.hotspot_control) {
+                    let _ = tx.send(HotspotControl::SetShareCellular(enabled));
+                }
+                return;
+            }
+            Request::SetAutoHotspot(val) => {
+                let enabled = match val.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => Some(true),
+                    "off" | "false" | "0" => Some(false),
+                    _ => None,
+                };
+                if let Some(enabled) = enabled {
+                    self.store.set_auto_hotspot(enabled);
+                    if enabled
+                        && matches!(*self.cfg.hotspot.borrow(), HotspotStatus::Off)
+                        && let Some(tx) = &self.cfg.hotspot_control
+                    {
+                        let _ = tx.send(HotspotControl::SetEnabled(true));
+                    }
+                }
+                return;
+            }
+            Request::SetDefaultLayout(val) => {
+                match val.trim().to_ascii_lowercase().as_str() {
+                    "right_split" | "right-split" | "split" => {
+                        self.store.set_prefers_split(true);
+                        self.fanout.plugin_layout.send_replace(Some(encode_layout_ipc(HeadunitViewportLayout::RightSplit)));
+                        self.apply_car();
+                    }
+                    "full_width" | "full-width" | "full" => {
+                        self.store.set_prefers_split(false);
+                        self.full_width_at = Some(Instant::now());
+                        self.fanout.plugin_layout.send_replace(Some(encode_layout_ipc(HeadunitViewportLayout::FullWidth)));
+                        self.apply_car();
+                    }
                     _ => {}
+                }
+                return;
+            }
+            Request::SetCarplayScale(val) => {
+                if let Some(scale) = CarPlayScale::parse(&val) {
+                    self.store.set_carplay_scale(scale);
                 }
                 return;
             }
@@ -878,6 +1066,11 @@ impl Hub {
             UiAction::Restore => {
                 self.store.set_knows_tab();
                 self.minimized = false;
+            }
+            UiAction::EnableHotspot => {
+                if let Some(tx) = &self.cfg.hotspot_control {
+                    let _ = tx.send(HotspotControl::SetEnabled(true));
+                }
             }
             UiAction::Dismiss => self.failure = None,
             UiAction::HearPhone => {
@@ -1061,11 +1254,15 @@ impl Hub {
     fn silence(&self) -> Option<Silence> {
         let active = self.active.as_ref().filter(|a| a.phase == Phase::Playing)?;
         match active.phone.protocol {
-            ProtocolKind::CarPlay | ProtocolKind::Evui if self.effective_audio_policy() == AudioRoutingPolicy::CabinPipeWire => None,
+            ProtocolKind::CarPlay | ProtocolKind::Evui | ProtocolKind::CarLife
+                if self.effective_audio_policy() == AudioRoutingPolicy::CabinPipeWire =>
+            {
+                None
+            }
             _ if active.muted => Some(Silence::Muted),
             _ => match (self.bluetooth(), self.sound()) {
                 (Bluetooth::Off, _) => Some(Silence::OnThePhone),
-                (Bluetooth::On(_), Sound { source: Source::Other, phone_plays: true }) => Some(Silence::OtherSource),
+                (Bluetooth::On(_), Sound { source: Source::Other, phone_plays: true, .. }) => Some(Silence::OtherSource),
                 _ => None,
             },
         }
@@ -1451,22 +1648,67 @@ impl Hub {
             }
             _ => "等待手机接入".to_owned(),
         };
+        let hotspot_now = self.cfg.hotspot.borrow().clone();
+        let hotspot_ready = matches!(hotspot_now, HotspotStatus::Ready { .. });
+        let mode = self.store.projection_mode();
+        let mode_allows_carplay = mode.allows_carplay();
         let bt = self.cfg.carplay_bt_status.borrow();
-        let carplay = (!bt.bt_type.is_empty()).then(|| CarPlayInfo {
-            bt_type: bt.bt_type.clone(),
-            bluez_ready: bt.bluez_ready,
-            can_switch_bluez: bt.can_switch_bluez,
-            bt_overridden: bt.bt_overridden,
-            bt_mac: bt.bt_mac.clone(),
-            mfi_source: bt.mfi_source.clone(),
-            mfi_ready: bt.mfi_ready,
-            stage: bt.active_stage.clone(),
-            detail: bt.detail.clone(),
+        let paired_count = self.cfg.carplay_pairings.count();
+        let carplay = (!bt.bt_type.is_empty()).then(|| {
+            let ready = bt.bluez_ready && bt.mfi_ready && hotspot_ready && mode_allows_carplay && !bt.held_back;
+            let (stage, detail) = if !bt.bluez_ready || bt.active_stage == "switching" || bt.active_stage == "switch_error" {
+                (bt.active_stage.clone(), bt.detail.clone())
+            } else if !bt.mfi_ready {
+                ("need_mfi".to_owned(), bt.detail.clone())
+            } else if !hotspot_ready {
+                let why = match &hotspot_now {
+                    HotspotStatus::Off => "蓝牙与 MFi 芯片已就绪；请先开启车机 5 GHz 热点，开启后用 iPhone 连原车蓝牙即可自动拉起无线 CarPlay（无需手机开热点或扫码）".to_owned(),
+                    HotspotStatus::Starting => "蓝牙与 MFi 芯片已就绪，正在等待车机 5 GHz 热点启动…".to_owned(),
+                    HotspotStatus::Waiting(w) => format!("蓝牙与 MFi 芯片已就绪，但车机 5 GHz 热点暂不可用：{w}"),
+                    HotspotStatus::Unsupported(w) => format!("无线 CarPlay 依赖车机 5 GHz 热点：{w}"),
+                    HotspotStatus::Ready { .. } => unreachable!(),
+                };
+                ("need_hotspot".to_owned(), why)
+            } else if !mode_allows_carplay {
+                (
+                    "paused_by_mode".to_owned(),
+                    "当前已锁定为其他投屏模式；切回「无线 CarPlay」或「自动识别」即可自动拉起".to_owned(),
+                )
+            } else if bt.held_back {
+                (
+                    "held_back".to_owned(),
+                    "已手动断开无线 CarPlay，不会自动弹回；点「重新拉起无线 CarPlay」可立刻重连".to_owned(),
+                )
+            } else {
+                (bt.active_stage.clone(), bt.detail.clone())
+            };
+            CarPlayInfo {
+                bt_type: bt.bt_type.clone(),
+                bluez_ready: bt.bluez_ready,
+                can_switch_bluez: bt.can_switch_bluez,
+                bt_overridden: bt.bt_overridden,
+                bt_mac: bt.bt_mac.clone(),
+                mfi_source: bt.mfi_source.clone(),
+                mfi_ready: bt.mfi_ready,
+                hotspot_ready,
+                ready,
+                connected_phone: bt.connected_phone.clone(),
+                held_back: bt.held_back,
+                paired_count,
+                stage,
+                detail,
+            }
         });
         let audio_mode = match self.effective_audio_policy() {
             AudioRoutingPolicy::CabinPipeWire => "cabin_pipewire",
             AudioRoutingPolicy::BluetoothSafe => "bluetooth_safe",
         };
+        let default_layout = if self.store.prefers_split() { "right_split" } else { "full_width" };
+        let active_protocol = self.active.as_ref().map_or("", |a| match a.phone.protocol {
+            ProtocolKind::CarPlay => "carplay",
+            ProtocolKind::Evui => "evui",
+            ProtocolKind::CarLife => "carlife",
+        });
         AppStatus {
             state: match (blind, playing) {
                 (true, _) => AppState::Error,
@@ -1474,14 +1716,25 @@ impl Hub {
                 (false, false) => AppState::Ready,
             },
             message,
+            projection_mode: mode.as_str(),
+            auto_hotspot: self.store.auto_hotspot(),
             audio_mode,
-            hotspot: (&*self.cfg.hotspot.borrow()).into(),
+            default_layout,
+            carplay_scale: self.store.carplay_scale().as_str(),
+            hotspot: HotspotInfo::from_status(
+                &hotspot_now,
+                self.cfg.hotspot_control.is_some(),
+                self.cfg.external_hotspot,
+                *self.cfg.hotspot_share_cellular.borrow(),
+            ),
             phone: PhoneInfo {
                 name: self.active.as_ref().map(|a| a.phone.name.clone()).unwrap_or_default(),
                 connected: self.active.is_some(),
+                protocol: active_protocol,
             },
             page: self.status_page(blind),
             carplay,
+            guidance: self.guidance.clone(),
         }
     }
 }

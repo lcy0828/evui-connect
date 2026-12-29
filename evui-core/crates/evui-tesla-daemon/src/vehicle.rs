@@ -90,6 +90,8 @@ pub struct Sound {
     pub source: Source,
     /// The phone says over Bluetooth that it is playing something. Spoken directions do not count as that.
     pub phone_plays: bool,
+    /// Native Tesla media playback (`MEDIA_playbackState` == Playing) so cabin media can avoid double audio.
+    pub native_playing: bool,
 }
 
 /// The car's Bluetooth link that carries a phone's sound.
@@ -319,8 +321,7 @@ async fn slow_values(bus: &Connection) -> zbus::Result<Slow> {
         }
     };
     let sound = async {
-        let bluetooth = bluetooth(bus).await;
-        let sound = if matches!(bluetooth, Bluetooth::On(_)) { sound(bus).await } else { Sound::default() };
+        let (bluetooth, sound) = tokio::join!(bluetooth(bus), sound(bus));
         (bluetooth, sound)
     };
     let (hands, addw_enabled, ddaw_enabled, slow_popup, dark_mode, right_hand_drive, positions, telemetry, (bluetooth, sound)) =
@@ -367,11 +368,56 @@ fn parse_bluetooth(state: &str) -> Bluetooth {
 
 /// Like `bluetooth`, only a nicety.
 async fn sound(bus: &Connection) -> Sound {
-    let source = read(bus, "GUI_mediaNowPlayingSource").await.unwrap_or_default();
-    let player = read(bus, "PARROT_playerState").await.unwrap_or_default();
+    let (source, player, media_state) = tokio::join!(
+        read(bus, "GUI_mediaNowPlayingSource"),
+        read(bus, "PARROT_playerState"),
+        read(bus, "MEDIA_playbackState"),
+    );
+    let source = source.unwrap_or_default();
+    let player = player.unwrap_or_default();
+    let media_state = media_state.unwrap_or_default();
     static SEEN: std::sync::Once = std::sync::Once::new();
-    SEEN.call_once(|| tracing::info!("the car plays source {source:?}, the phone's player is {player:?}"));
-    Sound { source: parse_source(&source), phone_plays: player == "Play" || player == "2" }
+    SEEN.call_once(|| {
+        tracing::info!("the car plays source {source:?}, native state {media_state:?}, phone player {player:?}")
+    });
+    Sound {
+        source: parse_source(&source),
+        phone_plays: player == "Play" || player == "2",
+        native_playing: is_native_media_playing(&media_state),
+    }
+}
+
+fn is_native_media_playing(raw: &str) -> bool {
+    let t = raw.trim();
+    t.eq_ignore_ascii_case("Playing") || t.eq_ignore_ascii_case("Play") || t == "2"
+}
+
+/// Safely pause Tesla's native media player ONLY when `MEDIA_playbackState` positively reports playing
+/// on a non-Bluetooth source (`Source::Other`). Never invokes a toggle method that could accidentally unpause.
+pub async fn pause_native_media(mut requests: mpsc::UnboundedReceiver<()>) {
+    while requests.recv().await.is_some() {
+        let _ = timeout(Duration::from_secs(2), async {
+            let Ok(bus) = Connection::system().await else { return };
+            let src = read(&bus, "GUI_mediaNowPlayingSource").await.unwrap_or_default();
+            let state = read(&bus, "MEDIA_playbackState").await.unwrap_or_default();
+            if parse_source(&src) != Source::Other || !is_native_media_playing(&state) {
+                return;
+            }
+            // Try explicit non-toggling `Pause` methods only.
+            let candidates: [(&str, &str, &str, &str); 2] = [
+                ("com.tesla.Media", "/Media", "com.tesla.Media", "Pause"),
+                ("org.mpris.MediaPlayer2.tesla", "/org/mpris/MediaPlayer2", "org.mpris.MediaPlayer2.Player", "Pause"),
+            ];
+            for (dest, path, iface, method) in candidates {
+                if bus.call_method(Some(dest), path, Some(iface), method, &()).await.is_ok() {
+                    tracing::info!(dest, method, "paused Tesla native media before cabin projection playback");
+                    return;
+                }
+            }
+            tracing::debug!(source = %src, "native Tesla media is playing alongside cabin media; no non-toggling D-Bus Pause endpoint responded");
+        })
+        .await;
+    }
 }
 
 /// Most are numbers, the newer ones names. A value that is not known is not trusted to be another source.

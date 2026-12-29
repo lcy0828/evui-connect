@@ -168,6 +168,51 @@ pub enum PhoneCallState {
     Active,
 }
 
+/// High-level CarPlay iAP2 RouteGuidance (`0x5201` param 1) navigation session state.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RouteGuidanceState {
+    #[default]
+    Idle,
+    Active,
+    Arrived,
+    Loading,
+    Locating,
+    Rerouting,
+    Proceeding,
+}
+
+/// Single lane arrow guidance element from CarPlay iAP2 `0x5204` (`LaneInformation` group 2).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuidanceLane {
+    pub position: u16,
+    /// Possible arrow headings in degrees (`0` straight, `-90` left, `+90` right, `180` U-turn).
+    pub angles: Vec<i16>,
+    /// `0` = not recommended, `1` = usable, `2` = preferred.
+    pub status: u8,
+}
+
+/// Live turn-by-turn navigation guidance reported by Apple Maps / AMap / Baidu Maps over CarPlay iAP2 (`0x5201..0x5204`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RouteGuidanceSnapshot {
+    pub active: bool,
+    pub state: RouteGuidanceState,
+    pub source_app: Option<String>,
+    pub current_road: Option<String>,
+    pub destination: Option<String>,
+    pub remaining_m: Option<u32>,
+    pub remaining_s: Option<u64>,
+    pub next_maneuver_m: Option<u32>,
+    pub next_maneuver_display: Option<String>,
+    /// Apple iAP2 maneuver type enum (`0x5202` param 3), e.g. `1`=left, `2`=right, `3`=straight, `4`=u-turn.
+    pub maneuver_type: Option<u8>,
+    pub instruction: Option<String>,
+    pub after_road: Option<String>,
+    pub exit_info: Option<String>,
+    pub lane_description: Option<String>,
+    pub lanes: Vec<GuidanceLane>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GpsFix {
     pub utc_ms: u64,
@@ -334,6 +379,14 @@ pub trait ProjectionSink: Send + Sync {
     fn on_mic_control(&self, _protocol: ProtocolKind, _req: Option<MicCaptureRequest>) {}
     /// CarPlay iAP2 call state update (ringing / active / idle) for steering-wheel call keys.
     fn on_phone_call_state(&self, _protocol: ProtocolKind, _state: PhoneCallState) {}
+    /// Connected peer device display name learned during session handshake (e.g. iPhone name from RTSP SETUP).
+    fn on_peer_name(&self, _protocol: ProtocolKind, _name: String) {}
+    /// CarPlay iAP2 Route Guidance turn-by-turn update (`0x5201..0x5204`); `None` clears active guidance.
+    fn on_route_guidance(&self, _protocol: ProtocolKind, _guidance: Option<RouteGuidanceSnapshot>) {}
+    /// CarPlay `duckAudio` / `unduckAudio` media gain attenuation (`gain_pct` in `5..=100`, ramp in ms).
+    fn on_audio_duck(&self, _protocol: ProtocolKind, _gain_pct: u8, _ramp_ms: u16) {}
+    /// RTSP `FLUSH` — clear queued media audio buffers immediately (e.g. track seek/skip).
+    fn on_audio_flush(&self, _protocol: ProtocolKind) {}
 }
 
 #[derive(Debug, Error)]

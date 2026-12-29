@@ -766,6 +766,10 @@ private:
                             mic_.start(read_be32(body + 1), read_be16(body + 5), body[7] != 0);
                         } else if (action == 2) {
                             mic_.stop();
+                        } else if (action == 3 && len >= 4) {
+                            audio_.set_media_duck(body[1], read_be16(body + 2));
+                        } else if (action == 4) {
+                            audio_.flush_media();
                         }
                     }
                     break;

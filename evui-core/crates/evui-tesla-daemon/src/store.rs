@@ -3,12 +3,97 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use evui_media_bus::ProtocolKind;
 use serde::{Deserialize, Serialize};
 
 const MAX_REMEMBERED_PHONES: usize = 16;
 const MAX_SEARCHES: usize = 60;
 /// The screen row for the grip and the tab until the driver moves one of them. Clear of the keyboard.
 pub const TAB_Y: u16 = 484;
+
+/// Active protocol filter chosen in the EvuiOS projection page.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProjectionMode {
+    #[default]
+    Auto,
+    CarPlay,
+    Evui,
+    CarLife,
+}
+
+impl ProjectionMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::CarPlay => "carplay",
+            Self::Evui => "evui",
+            Self::CarLife => "carlife",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Some(Self::Auto),
+            "carplay" => Some(Self::CarPlay),
+            "evui" => Some(Self::Evui),
+            "carlife" | "carwith" => Some(Self::CarLife),
+            _ => None,
+        }
+    }
+
+    pub fn allows_carplay(self) -> bool {
+        matches!(self, Self::Auto | Self::CarPlay)
+    }
+
+    pub fn allows_phone(self, protocol: ProtocolKind) -> bool {
+        match (self, protocol) {
+            (Self::Auto, _) => true,
+            (Self::CarPlay, ProtocolKind::CarPlay) => true,
+            (Self::Evui, ProtocolKind::Evui) => true,
+            (Self::CarLife, ProtocolKind::CarLife) => true,
+            _ => false,
+        }
+    }
+}
+
+/// CarPlay virtual physical display size preset controlling iOS CarPlay icon/UI scaling (DPI).
+/// Smaller reported physical mm yields higher computed DPI -> larger touch targets on the 15" display.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CarPlayScale {
+    #[default]
+    Standard,
+    Large,
+    Compact,
+}
+
+impl CarPlayScale {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Standard => "standard",
+            Self::Large => "large",
+            Self::Compact => "compact",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "standard" => Some(Self::Standard),
+            "large" => Some(Self::Large),
+            "compact" => Some(Self::Compact),
+            _ => None,
+        }
+    }
+
+    pub const fn physical_mm(self) -> (u32, u32) {
+        match self {
+            Self::Standard => (344, 186),
+            Self::Large => (244, 132),
+            Self::Compact => (440, 238),
+        }
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RememberedPhone {
@@ -35,6 +120,12 @@ struct StoredState {
     searches: Vec<(String, String)>,
     /// Persisted audio routing preference (`Some(true)` = CabinPipeWire, `Some(false)` = BluetoothSafe).
     cabin_audio: Option<bool>,
+    /// Preferred projection protocol (`auto` listens to CarPlay + EVUI + CarLife simultaneously).
+    projection_mode: ProjectionMode,
+    /// Whether starting `evui.connect` automatically requests enabling the car 5 GHz hotspot.
+    auto_hotspot: bool,
+    /// CarPlay display scaling preset (maps to AirPlay `widthPhysical`/`heightPhysical`).
+    carplay_scale: CarPlayScale,
 }
 
 pub struct DeviceStore {
@@ -101,6 +192,39 @@ impl DeviceStore {
     pub fn set_cabin_audio(&mut self, enabled: bool) {
         if self.state.cabin_audio != Some(enabled) {
             self.state.cabin_audio = Some(enabled);
+            self.save();
+        }
+    }
+
+    pub fn projection_mode(&self) -> ProjectionMode {
+        self.state.projection_mode
+    }
+
+    pub fn set_projection_mode(&mut self, mode: ProjectionMode) {
+        if self.state.projection_mode != mode {
+            self.state.projection_mode = mode;
+            self.save();
+        }
+    }
+
+    pub fn auto_hotspot(&self) -> bool {
+        self.state.auto_hotspot
+    }
+
+    pub fn set_auto_hotspot(&mut self, enabled: bool) {
+        if self.state.auto_hotspot != enabled {
+            self.state.auto_hotspot = enabled;
+            self.save();
+        }
+    }
+
+    pub fn carplay_scale(&self) -> CarPlayScale {
+        self.state.carplay_scale
+    }
+
+    pub fn set_carplay_scale(&mut self, scale: CarPlayScale) {
+        if self.state.carplay_scale != scale {
+            self.state.carplay_scale = scale;
             self.save();
         }
     }
@@ -277,5 +401,33 @@ mod tests {
         assert_ne!(a.hotspot().1, b.hotspot().1);
         std::fs::remove_dir_all(d1).unwrap();
         std::fs::remove_dir_all(d2).unwrap();
+    }
+
+    #[test]
+    fn projection_mode_and_auto_hotspot_survive_a_restart() {
+        let dir = scratch_dir("prefs");
+        let mut a = DeviceStore::open(&dir);
+        assert_eq!(a.projection_mode(), ProjectionMode::Auto);
+        assert!(!a.auto_hotspot());
+        assert!(ProjectionMode::Auto.allows_carplay());
+        assert!(ProjectionMode::CarPlay.allows_carplay());
+        assert!(!ProjectionMode::Evui.allows_carplay());
+        assert!(!ProjectionMode::CarLife.allows_carplay());
+        assert!(ProjectionMode::Evui.allows_phone(ProtocolKind::Evui));
+        assert!(!ProjectionMode::Evui.allows_phone(ProtocolKind::CarLife));
+        assert!(ProjectionMode::CarLife.allows_phone(ProtocolKind::CarLife));
+        assert_eq!(ProjectionMode::parse("carwith"), Some(ProjectionMode::CarLife));
+
+        a.set_projection_mode(ProjectionMode::CarPlay);
+        a.set_auto_hotspot(true);
+        a.set_carplay_scale(CarPlayScale::Large);
+        let b = DeviceStore::open(&dir);
+        assert_eq!(b.projection_mode(), ProjectionMode::CarPlay);
+        assert!(b.auto_hotspot());
+        assert_eq!(b.carplay_scale(), CarPlayScale::Large);
+        assert_eq!(CarPlayScale::Large.physical_mm(), (244, 132));
+        assert_eq!(CarPlayScale::Standard.physical_mm(), (344, 186));
+        assert_eq!(CarPlayScale::Compact.physical_mm(), (440, 238));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

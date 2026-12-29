@@ -24,7 +24,7 @@ use crate::ipc::{IpcRole, PresenterInboundEvent, SURFACE_EDGE, SURFACE_FULL, SUR
 use crate::keyboard::{Key, Keyboard, KeyboardView, Pad};
 use crate::link_scan::{FoundPhone, Scan};
 use crate::session::Router;
-use crate::softap::HotspotStatus;
+use crate::softap::{HotspotControl, HotspotStatus};
 use crate::status::{RequestFile, StatusFile};
 use crate::store::{DeviceStore, TAB_Y, scratch_dir};
 use crate::trouble::Trouble;
@@ -33,7 +33,7 @@ use crate::vehicle::{Bluetooth, CarReading, Sound, Source};
 
 const WINDOW: (u16, u16) = (1920, 1040);
 const NAME: &str = "小米 17";
-const PARKED: CarReading = CarReading { gear: VehicleGear::Park, camera_showing: false, camera_on_the_left: false, gear_strip: false, warning: false, ui_popup: false, dark_mode: true, right_hand_drive: false, bluetooth: Bluetooth::Unknown, sound: Sound { source: Source::Unknown, phone_plays: false }, telemetry: evui_media_bus::VehicleTelemetry { gear: VehicleGear::Park, speed_mps: None, soc_percent: None, rated_range_km: None, energy_wh: None, capacity_wh: None, charging: None, outside_c: None, inside_c: None, gps: None } };
+const PARKED: CarReading = CarReading { gear: VehicleGear::Park, camera_showing: false, camera_on_the_left: false, gear_strip: false, warning: false, ui_popup: false, dark_mode: true, right_hand_drive: false, bluetooth: Bluetooth::Unknown, sound: Sound { source: Source::Unknown, phone_plays: false, native_playing: false }, telemetry: evui_media_bus::VehicleTelemetry { gear: VehicleGear::Park, speed_mps: None, soc_percent: None, rated_range_km: None, energy_wh: None, capacity_wh: None, charging: None, outside_c: None, inside_c: None, gps: None } };
 const FULL: HeadunitViewportLayout = HeadunitViewportLayout::FullWidth;
 
 struct Bench {
@@ -45,6 +45,13 @@ struct Bench {
     fanout: Arc<Fanout>,
     dir: PathBuf,
     car: watch::Sender<Option<CarReading>>,
+    hotspot_tx: watch::Sender<HotspotStatus>,
+    hotspot_share_tx: watch::Sender<Option<bool>>,
+    hotspot_ctrl_rx: mpsc::UnboundedReceiver<HotspotControl>,
+    carplay_bt_status_tx: watch::Sender<CarPlayBtStatus>,
+    carplay_bt_ctrl_rx: mpsc::UnboundedReceiver<CarPlayBtControl>,
+    carplay_pairings: PairingStore,
+    carplay_enabled_rx: watch::Receiver<bool>,
     /// Requests to play the phone, for the car.
     switches: mpsc::UnboundedReceiver<()>,
     _carplay: mpsc::Sender<(tokio::net::TcpStream, std::net::SocketAddr)>,
@@ -87,19 +94,31 @@ impl Bench {
         let (clients, clients_rx) = mpsc::unbounded_channel();
         let (carplay, carplay_rx) = mpsc::channel(1);
         let (car_tx, car) = watch::channel(Some(PARKED));
+        let (hotspot_tx, hotspot) = watch::channel(HotspotStatus::Off);
+        let (hotspot_share_tx, hotspot_share_cellular) = watch::channel(Some(false));
+        let (hotspot_ctrl_tx, hotspot_ctrl_rx) = mpsc::unbounded_channel();
+        let (carplay_bt_status_tx, carplay_bt_status) = watch::channel(CarPlayBtStatus::default());
+        let (carplay_bt_ctrl_tx, carplay_bt_ctrl_rx) = mpsc::unbounded_channel::<CarPlayBtControl>();
+        let (carplay_enabled_tx, carplay_enabled_rx) = watch::channel(true);
+        let carplay_pairings = PairingStore::in_memory();
         let (switch_to_phone, switches) = mpsc::unbounded_channel();
         let cfg = HubConfig {
             switch_to_phone,
-            hotspot: watch::channel(HotspotStatus::Off).1,
+            pause_native_media: None,
+            hotspot,
+            hotspot_share_cellular,
+            hotspot_control: Some(hotspot_ctrl_tx),
+            external_hotspot: true,
             car,
             status_file: with_page.then(|| StatusFile::new(dir.join("status.json"))),
             requests: with_page.then(|| RequestFile::new(dir.join("request.json"))),
             carplay_identity: AccessoryIdentity::generate("58:55:CA:1A:EE:01").unwrap(),
-            carplay_pairings: PairingStore::in_memory(),
+            carplay_pairings: carplay_pairings.clone(),
             carplay_mfi: None,
             carplay_bt_mac: watch::channel(None).1,
-            carplay_bt_status: watch::channel(CarPlayBtStatus::default()).1,
-            carplay_bt_control: mpsc::unbounded_channel::<CarPlayBtControl>().0,
+            carplay_bt_status,
+            carplay_bt_control: carplay_bt_ctrl_tx,
+            carplay_enabled: carplay_enabled_tx,
             carplay_airplay_active: Arc::new(AtomicBool::new(false)),
             carplay_port_range: None,
             audio_policy: AudioRoutingPolicy::BluetoothSafe,
@@ -122,7 +141,26 @@ impl Bench {
             casting_enabled: true,
             clock_offset_ms: 0,
         };
-        let bench = Self { phone, log, seen, phones, clients, fanout, dir, car: car_tx, switches, _carplay: carplay, _busy: busy };
+        let bench = Self {
+            phone,
+            log,
+            seen,
+            phones,
+            clients,
+            fanout,
+            dir,
+            car: car_tx,
+            hotspot_tx,
+            hotspot_share_tx,
+            hotspot_ctrl_rx,
+            carplay_bt_status_tx,
+            carplay_bt_ctrl_rx,
+            carplay_pairings,
+            carplay_enabled_rx,
+            switches,
+            _carplay: carplay,
+            _busy: busy,
+        };
         let tab = if knows_controls {
             FullView::Tab("EVUI")
         } else {
@@ -1011,7 +1049,7 @@ async fn listening_stops_with_the_keyboard_and_is_not_asked_of_an_older_app() {
 
 /// On the car's Bluetooth.
 fn playing(source: Source, phone_plays: bool) -> Option<CarReading> {
-    Some(CarReading { bluetooth: Bluetooth::On(NAME.into()), sound: Sound { source, phone_plays }, ..PARKED })
+    Some(CarReading { bluetooth: Bluetooth::On(NAME.into()), sound: Sound { source, phone_plays, native_playing: false }, ..PARKED })
 }
 
 #[tokio::test]
@@ -1231,4 +1269,109 @@ async fn native_tesla_popup_yields_window_and_voice_long_reaches_phone() {
     b.window_becomes(HeadunitViewportLayout::RightSplit).await;
     b.car.send_replace(Some(PARKED));
     b.window_becomes(FULL).await;
+}
+
+#[tokio::test]
+async fn projection_mode_hotspot_control_and_truthful_carplay_status() {
+    let mut b = Bench::start_as(true, true).await;
+    let dir = b.dir.clone();
+    let send_req = |req: &str| {
+        std::fs::write(dir.join("new"), req).unwrap();
+        std::fs::rename(dir.join("new"), dir.join("request.json")).unwrap();
+    };
+    let wait_status = |pred: Box<dyn Fn(&Value) -> bool>| {
+        let path = dir.join("status.json");
+        async move {
+            for _ in 0..100 {
+                if let Ok(raw) = std::fs::read(&path)
+                    && let Ok(v) = serde_json::from_slice::<Value>(&raw)
+                    && pred(&v)
+                {
+                    return v;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("status.json never matched predicate; latest={:?}", std::fs::read_to_string(&path));
+        }
+    };
+
+    // BlueZ + MFi are ready, but hotspot is Off -> CarPlay must NOT claim ready=true.
+    b.carplay_pairings.save("iphone-1".into(), [0x11u8; 32]);
+    b.carplay_bt_status_tx.send_replace(CarPlayBtStatus {
+        bt_type: "bluez-qca".into(),
+        bluez_ready: true,
+        can_switch_bluez: false,
+        bt_overridden: false,
+        bt_mac: Some("AA:BB:CC:DD:EE:01".into()),
+        mfi_source: "chip".into(),
+        mfi_ready: true,
+        connected_phone: Some("林的 iPhone 16 Pro".into()),
+        held_back: false,
+        active_stage: "ready".into(),
+        detail: "蓝牙与 MFi 就绪".into(),
+    });
+    let st = wait_status(Box::new(|v| v["carplay"]["stage"] == "need_hotspot")).await;
+    assert_eq!(st["carplay"]["ready"], false);
+    assert_eq!(st["carplay"]["hotspot_ready"], false);
+    assert_eq!(st["carplay"]["connected_phone"], "林的 iPhone 16 Pro");
+    assert_eq!(st["carplay"]["paired_count"], 1);
+    assert_eq!(st["projection_mode"], "auto");
+    assert_eq!(st["default_layout"], "full_width");
+    assert_eq!(st["carplay_scale"], "standard");
+    assert_eq!(st["hotspot"]["can_toggle"], true);
+    assert_eq!(st["hotspot"]["share_cellular"], false);
+
+    // Cellular share, default layout, CarPlay DPI scale, pairing clear, and CarPlay reconnect work via request.json.
+    send_req(r#"{"do":"set_share_cellular","phone":"on"}"#);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), b.hotspot_ctrl_rx.recv()).await.unwrap(),
+        Some(HotspotControl::SetShareCellular(true))
+    );
+    b.hotspot_share_tx.send_replace(Some(true));
+    wait_status(Box::new(|v| v["hotspot"]["share_cellular"] == true)).await;
+
+    send_req(r#"{"do":"set_default_layout","phone":"right_split"}"#);
+    wait_status(Box::new(|v| v["default_layout"] == "right_split")).await;
+    send_req(r#"{"do":"set_carplay_scale","phone":"large"}"#);
+    wait_status(Box::new(|v| v["carplay_scale"] == "large")).await;
+    send_req(r#"{"do":"clear_carplay_pairings"}"#);
+    wait_status(Box::new(|v| v["carplay"]["paired_count"] == 0)).await;
+    send_req(r#"{"do":"reconnect_carplay"}"#);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), b.carplay_bt_ctrl_rx.recv()).await.unwrap(),
+        Some(CarPlayBtControl::ReconnectNow)
+    );
+
+    // Clicking "开启车机热点" forwards HotspotControl::SetEnabled(true).
+    send_req(r#"{"do":"set_hotspot_enabled","phone":"on"}"#);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), b.hotspot_ctrl_rx.recv()).await.unwrap(),
+        Some(HotspotControl::SetEnabled(true))
+    );
+
+    // Once hotspot becomes Ready, CarPlay truthfully becomes ready=true.
+    b.hotspot_tx.send_replace(HotspotStatus::Ready {
+        ssid: "EVUI-TEST".into(),
+        passphrase: "1234567890".into(),
+        channel: 149,
+    });
+    let st = wait_status(Box::new(|v| v["carplay"]["ready"] == true)).await;
+    assert_eq!(st["carplay"]["stage"], "ready");
+    assert_eq!(st["carplay"]["hotspot_ready"], true);
+
+    // Switching mode to "carplay" blocks EVUI auto-connect while keeping CarPlay enabled.
+    send_req(r#"{"do":"set_projection_mode","phone":"carplay"}"#);
+    wait_status(Box::new(|v| v["projection_mode"] == "carplay")).await;
+    assert!(*b.carplay_enabled_rx.borrow());
+    b.phone_appears().await;
+    b.phone_stays_quiet(Duration::from_millis(500)).await;
+
+    // Switching mode to "evui" disables CarPlay trigger and immediately auto-connects the waiting EVUI phone.
+    send_req(r#"{"do":"set_projection_mode","phone":"evui"}"#);
+    let st = wait_status(Box::new(|v| v["projection_mode"] == "evui" && v["carplay"]["stage"] == "paused_by_mode")).await;
+    assert_eq!(st["carplay"]["ready"], false);
+    assert!(!*b.carplay_enabled_rx.borrow());
+    b.plays().await;
+    let st = wait_status(Box::new(|v| v["phone"]["connected"] == true && v["phone"]["protocol"] == "evui")).await;
+    assert_eq!(st["state"], "projecting");
 }

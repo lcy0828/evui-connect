@@ -54,7 +54,7 @@ use crate::fanout::{Fanout, serve_client};
 use crate::hub::{Hub, HubConfig};
 use crate::link_scan::run_link_scan;
 use crate::session::Router;
-use crate::softap::{CARPLAY_PORT_SPAN, HotspotConfig, HotspotStatus, SOFTAP_IFACE, SOFTAP_IPV4};
+use crate::softap::{CARPLAY_PORT_SPAN, HotspotConfig, HotspotControl, HotspotStatus, SOFTAP_IFACE, SOFTAP_IPV4};
 use crate::status::{RequestFile, StatusFile};
 use crate::store::DeviceStore;
 
@@ -267,11 +267,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (leases_tx, leases_rx) = watch::channel(opts.phone_ips.iter().copied().collect::<BTreeSet<_>>());
     let (hotspot_tx, hotspot) = watch::channel(HotspotStatus::Off);
+    let (hotspot_share_tx, hotspot_share_cellular) = watch::channel(None);
     let (stop_hotspot, hotspot_stopped) = watch::channel(false);
-    let using_car_hotspot = opts.enable_softap || opts.external_hotspot.is_some();
-    let hotspot_task = if let Some(ext_path) = opts.external_hotspot.clone() {
+    let is_external_hotspot = opts.external_hotspot.is_some();
+    let using_car_hotspot = opts.enable_softap || is_external_hotspot;
+    let (hotspot_control, hotspot_task) = if let Some(ext_path) = opts.external_hotspot.clone() {
         tracing::info!(path = %ext_path.display(), "reusing standalone EvuiOS car hotspot service");
-        Some(tokio::spawn(softap::follow_external(ext_path, leases_tx, hotspot_tx, hotspot_stopped)))
+        let (tx, rx) = mpsc::unbounded_channel::<HotspotControl>();
+        let task = tokio::spawn(softap::follow_external(
+            ext_path,
+            opts.data_dir.clone(),
+            leases_tx,
+            hotspot_tx,
+            hotspot_share_tx,
+            rx,
+            hotspot_stopped,
+        ));
+        (Some(tx), Some(task))
     } else if opts.enable_softap {
         let (ssid, passphrase) = store.hotspot();
         let cfg = HotspotConfig {
@@ -280,13 +292,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             carplay_port: opts.carplay_port,
         };
         cfg.check()?;
-        Some(tokio::spawn(softap::run(cfg, leases_tx, hotspot_tx, hotspot_stopped)))
+        let (tx, rx) = mpsc::unbounded_channel::<HotspotControl>();
+        let task = tokio::spawn(softap::run(cfg, leases_tx, hotspot_tx, rx, hotspot_stopped));
+        (Some(tx), Some(task))
     } else {
-        None
+        (None, None)
     };
 
     let (stop_carplay, carplay_stopped) = watch::channel(false);
     let carplay_airplay_active = Arc::new(AtomicBool::new(false));
+    let (carplay_enabled_tx, carplay_enabled_rx) = watch::channel(store.projection_mode().allows_carplay());
     let (carplay_bt_mac_tx, carplay_bt_mac) = watch::channel(None);
     let (carplay_bt_status_tx, carplay_bt_status) = watch::channel(CarPlayBtStatus::default());
     let (carplay_bt_control_tx, carplay_bt_control_rx) = mpsc::unbounded_channel::<CarPlayBtControl>();
@@ -297,6 +312,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             mfi: carplay_mfi.clone(),
             carplay_port: opts.carplay_port,
             hotspot: hotspot.clone(),
+            carplay_enabled: carplay_enabled_rx,
             airplay_connected: carplay_airplay_active.clone(),
             allow_bt_switch: opts.enable_carplay_bt_switch,
         },
@@ -357,18 +373,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(vehicle::watch_car(car_tx, feed_rx));
     let (switch_to_phone, switches) = mpsc::unbounded_channel();
     tokio::spawn(vehicle::switch_to_phone(switches));
+    let (pause_native_tx, pause_native_rx) = mpsc::unbounded_channel();
+    tokio::spawn(vehicle::pause_native_media(pause_native_rx));
     let carplay_port_range = using_car_hotspot
         .then(|| opts.carplay_port.saturating_add(1)..=opts.carplay_port.saturating_add(CARPLAY_PORT_SPAN));
     let hub_cfg = HubConfig {
         hotspot,
+        hotspot_share_cellular,
+        hotspot_control,
+        external_hotspot: is_external_hotspot,
         car,
         switch_to_phone,
+        pause_native_media: Some(pause_native_tx),
         carplay_identity,
         carplay_pairings,
         carplay_mfi,
         carplay_bt_mac,
         carplay_bt_status,
         carplay_bt_control: carplay_bt_control_tx,
+        carplay_enabled: carplay_enabled_tx,
         carplay_airplay_active,
         carplay_port_range,
         audio_policy: opts.audio_policy,
@@ -548,9 +571,10 @@ mod e2e_tests {
             router: router.clone(),
             fanout,
             events: mpsc::unbounded_channel().0,
-            audio_policy: AudioRoutingPolicy::BluetoothSafe,
+            cabin_audio_live: Arc::new(AtomicBool::new(false)),
             showed_picture: AtomicBool::new(false),
             last_prompt_notify_ms: std::sync::atomic::AtomicU64::new(0),
+            last_media_notify_ms: std::sync::atomic::AtomicU64::new(0),
         });
 
         let mfi_sk = P256Sk::from_bytes(&[0x44u8; 32].into()).unwrap();

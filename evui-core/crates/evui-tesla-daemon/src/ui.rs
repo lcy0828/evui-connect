@@ -206,6 +206,7 @@ pub enum UiAction {
     Disconnect,
     Minimize,
     Restore,
+    EnableHotspot,
     Key(Key),
 }
 
@@ -955,13 +956,24 @@ fn guide<'a>(hotspot: &'a HotspotStatus, phones: &'a [PhoneRow], joined: bool) -
                 flow.body = "稍等几秒，这里会出现二维码。".into();
                 flow.hero = Hero::CodeSoon;
             }
-            HotspotStatus::Off | HotspotStatus::Waiting(_) | HotspotStatus::Unsupported(_) => {
+            HotspotStatus::Off => {
+                flow.title = "开启车机 5 GHz 热点".into();
+                flow.body = "无需打开手机个人热点。开启车机热点后，iPhone 连原车蓝牙自动拉起 CarPlay，安卓扫码即可投屏。".into();
+                flow.done = None;
+                flow.hero = Hero::Phone(Mock::App("等待开启热点"));
+                flow.buttons = vec![("开启车机热点", Button::Primary, UiAction::EnableHotspot)];
+            }
+            HotspotStatus::Waiting(why) => {
+                flow.title = "等待车机 Wi-Fi 就绪".into();
+                flow.body = "打开车机顶部 Wi-Fi 后，车机 5 GHz 热点会自动开启（也可暂连手机个人热点使用 EVUI）。".into();
+                flow.hero = Hero::Phone(Mock::Hotspot);
+                flow.note = Some(why);
+            }
+            HotspotStatus::Unsupported(why) => {
                 flow.title = "打开手机的个人热点".into();
                 flow.body = "让车机的 Wi-Fi 连上它，再打开手机上的 EVUI。".into();
                 flow.hero = Hero::Phone(Mock::Hotspot);
-                if let HotspotStatus::Waiting(why) | HotspotStatus::Unsupported(why) = hotspot {
-                    flow.note = Some(why);
-                }
+                flow.note = Some(why);
             }
         }
     }
@@ -1374,6 +1386,7 @@ mod tests {
             ("guide-one", guide(&hs, &rows()[..2], true)),
             ("guide-choose", guide(&hs, &[rows()[1].clone(), PhoneRow { can_connect: true, ..rows()[0].clone() }], true)),
             ("guide-no-ap", guide(&off, &rows()[2..], false)),
+            ("guide-off", guide(&HotspotStatus::Off, &rows()[2..], false)),
             ("guide-starting", guide(&HotspotStatus::Starting, &[], false)),
             ("tab", FullView::Tab("投屏中")),
             ("tab-thin", FullView::ThinTab(Lamp::Off)),

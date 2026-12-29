@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use tokio::process::Command;
-use tokio::sync::watch;
+use tokio::sync::{mpsc, watch};
 use tokio::time::{Instant, sleep, timeout};
 use zbus::Connection;
 
@@ -90,16 +90,60 @@ impl From<std::io::Error> for StartError {
     }
 }
 
-/// Keeps the hotspot up until `stop` turns true (or its sender is gone), then removes every trace of it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HotspotControl {
+    SetEnabled(bool),
+    SetShareCellular(bool),
+}
+
+/// Keeps the built-in car hotspot up while enabled, reacting to live enable/disable control requests,
+/// and removes every trace of it when disabled or when `stop` turns true.
 pub async fn run(
     cfg: HotspotConfig,
     leases: watch::Sender<BTreeSet<Ipv4Addr>>,
     status: watch::Sender<HotspotStatus>,
+    mut control_rx: mpsc::UnboundedReceiver<HotspotControl>,
     mut stop: watch::Receiver<bool>,
 ) {
-    tokio::select! {
-        () = keep_up(&cfg, &leases, &status) => {}
-        _ = stop.wait_for(|s| *s) => {}
+    let fixed = leases.borrow().clone();
+    let mut enabled = true;
+    loop {
+        if *stop.borrow() {
+            break;
+        }
+        if enabled {
+            let mut next_enabled = enabled;
+            tokio::select! {
+                () = keep_up(&cfg, &leases, &status) => {
+                    // Unsupported hardware returned early; wait for explicit stop or re-enable.
+                    enabled = false;
+                    continue;
+                }
+                ctrl = control_rx.recv() => {
+                    if let Some(HotspotControl::SetEnabled(v)) = ctrl {
+                        next_enabled = v;
+                    }
+                }
+                _ = stop.wait_for(|s| *s) => break,
+            }
+            if !next_enabled {
+                remove_everything().await;
+                leases.send_if_modified(|cur| std::mem::replace(cur, fixed.clone()) != fixed);
+                status.send_if_modified(|cur| std::mem::replace(cur, HotspotStatus::Off) != HotspotStatus::Off);
+            }
+            enabled = next_enabled;
+        } else {
+            tokio::select! {
+                ctrl = control_rx.recv() => {
+                    match ctrl {
+                        Some(HotspotControl::SetEnabled(true)) => enabled = true,
+                        Some(HotspotControl::SetEnabled(false) | HotspotControl::SetShareCellular(_)) => {}
+                        None => break,
+                    }
+                }
+                _ = stop.wait_for(|s| *s) => break,
+            }
+        }
     }
     remove_everything().await;
 }
@@ -117,6 +161,10 @@ struct ExternalHotspotState {
     #[serde(default)]
     channel: u8,
     #[serde(default)]
+    share_cellular_active: bool,
+    #[serde(default)]
+    control_path: String,
+    #[serde(default)]
     leases: Vec<Ipv4Addr>,
 }
 
@@ -133,21 +181,82 @@ fn read_external_hotspot(path: &Path) -> Option<ExternalHotspotState> {
     Some(st)
 }
 
+fn is_allowed_control_path(path: &Path, data_dir: &Path) -> bool {
+    use std::path::Component;
+    if !path.is_absolute()
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+        || path.file_name().and_then(|n| n.to_str()) != Some("request.json")
+    {
+        return false;
+    }
+    path.starts_with(Path::new("/run/evuios/hotspot"))
+        || data_dir.parent().is_some_and(|parent| path.starts_with(parent))
+}
+
+fn resolve_external_control_path(advertised: Option<&Path>, data_dir: &Path) -> Option<PathBuf> {
+    if let Some(p) = advertised.filter(|p| !p.as_os_str().is_empty()) {
+        if is_allowed_control_path(p, data_dir) {
+            return Some(p.to_path_buf());
+        }
+        tracing::warn!(path = %p.display(), "ignoring out-of-scope advertised hotspot control_path");
+    }
+    // Backward compatibility with `evui.hotspot` 1.0.0/1.0.1 which only polls `$EVUIOS_DATA_DIR/files/request.json`.
+    let parent = data_dir.parent()?;
+    let entries = std::fs::read_dir(parent).ok()?;
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else { continue };
+        if name == "evui.hotspot" || name.starts_with("evui.hotspot@") {
+            let path = entry.path().join("files/request.json");
+            return Some(path);
+        }
+    }
+    None
+}
+
+fn write_external_hotspot_request(target: &Path, ctrl: HotspotControl) -> Result<(), String> {
+    use std::io::Write;
+    if let Some(parent) = target.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    }
+    let tmp = target.with_extension("json.new");
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut f = opts.open(&tmp).map_err(|e| format!("open {}: {e}", tmp.display()))?;
+    let payload = match ctrl {
+        HotspotControl::SetEnabled(enabled) => format!(r#"{{"do":"set_enabled","enabled":{enabled}}}"#),
+        HotspotControl::SetShareCellular(enabled) => format!(r#"{{"do":"set_share_cellular","enabled":{enabled}}}"#),
+    };
+    f.write_all(payload.as_bytes()).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+    std::fs::rename(&tmp, target).map_err(|e| format!("rename {}: {e}", target.display()))?;
+    Ok(())
+}
+
 /// Follows a standalone EvuiOS hotspot service (`evui.hotspot`) via its shared runtime JSON
-/// (`/run/evuios/hotspot/state.json`), reusing its AP credentials, channel, and DHCP leases
-/// without touching `ve-evui0` or `EVUI_AP`.
+/// (`/run/evuios/hotspot/state.json`), reusing its AP credentials, channel, cellular-share state, and DHCP leases
+/// without touching `ve-evui0` or `EVUI_AP`, and forwarding enable/disable and cellular-share requests cleanly.
 pub async fn follow_external(
     state_path: PathBuf,
+    data_dir: PathBuf,
     leases: watch::Sender<BTreeSet<Ipv4Addr>>,
     status: watch::Sender<HotspotStatus>,
+    share_cellular: watch::Sender<Option<bool>>,
+    mut control_rx: mpsc::UnboundedReceiver<HotspotControl>,
     mut stop: watch::Receiver<bool>,
 ) {
     let fixed = leases.borrow().clone();
+    let mut advertised_control: Option<PathBuf> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
-        let (next_status, next_leases) = match read_external_hotspot(&state_path) {
+        let (next_status, next_leases, next_share) = match read_external_hotspot(&state_path) {
             Some(ext) => {
+                if !ext.control_path.is_empty() {
+                    advertised_control = Some(PathBuf::from(ext.control_path));
+                }
                 let mut merged = fixed.clone();
                 for ip in ext.leases {
                     merged.insert(ip);
@@ -163,16 +272,37 @@ pub async fn follow_external(
                     "failed" => HotspotStatus::Unsupported(ext.message),
                     _ => HotspotStatus::Off,
                 };
-                (st, merged)
+                (st, merged, Some(ext.share_cellular_active))
             }
-            None => (HotspotStatus::Off, fixed.clone()),
+            None => (HotspotStatus::Off, fixed.clone(), None),
         };
         status.send_if_modified(|cur| std::mem::replace(cur, next_status.clone()) != next_status);
         leases.send_if_modified(|cur| std::mem::replace(cur, next_leases.clone()) != next_leases);
+        share_cellular.send_if_modified(|cur| std::mem::replace(cur, next_share) != next_share);
 
-        tokio::select! {
-            _ = tick.tick() => {}
+        let next_ctrl = tokio::select! {
+            _ = tick.tick() => None,
+            ctrl = control_rx.recv() => ctrl,
             _ = stop.wait_for(|s| *s) => return,
+        };
+        if let Some(ctrl) = next_ctrl {
+            let Some(target) = resolve_external_control_path(advertised_control.as_deref(), &data_dir) else {
+                tracing::warn!(?ctrl, "failed to control external car hotspot: 未找到车机热点控制通道（evui.hotspot）");
+                continue;
+            };
+            // `evui.hotspot` polls & deletes `request.json` every 250 ms; wait briefly if an earlier
+            // command is still pending so rapid back-to-back toggles don't clobber each other.
+            let wait_deadline = tokio::time::Instant::now() + Duration::from_millis(600);
+            while target.exists() && tokio::time::Instant::now() < wait_deadline {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(30)) => {}
+                    _ = stop.wait_for(|s| *s) => return,
+                }
+            }
+            match write_external_hotspot_request(&target, ctrl) {
+                Ok(()) => tracing::info!(?ctrl, path = %target.display(), "forwarded hotspot control to evui.hotspot"),
+                Err(e) => tracing::warn!(?ctrl, "failed to control external car hotspot: {e}"),
+            }
         }
     }
 }
@@ -491,18 +621,39 @@ mod tests {
 
     #[tokio::test]
     async fn follow_external_tracks_shared_hotspot_state_and_leases() {
-        let path = std::env::temp_dir().join(format!("evui-ext-hs-{}.json", std::process::id()));
-        let _ = std::fs::remove_file(&path);
+        let root = std::env::temp_dir().join(format!("evui-ext-hs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let connect_dir = root.join("evui.connect@abc");
+        let hotspot_dir = root.join("evui.hotspot@abc");
+        std::fs::create_dir_all(&connect_dir).unwrap();
+        std::fs::create_dir_all(&hotspot_dir).unwrap();
+        let path = root.join("state.json");
+        let ctrl_file = root.join("request.json");
         let (leases_tx, mut leases_rx) = super::watch::channel(super::BTreeSet::new());
         let (status_tx, mut status_rx) = super::watch::channel(super::HotspotStatus::Off);
+        let (share_tx, mut share_rx) = super::watch::channel(None);
+        let (ctrl_tx, ctrl_rx) = super::mpsc::unbounded_channel();
         let (stop_tx, stop_rx) = super::watch::channel(false);
 
-        let task = tokio::spawn(super::follow_external(path.clone(), leases_tx, status_tx, stop_rx));
+        let task = tokio::spawn(super::follow_external(path.clone(), connect_dir.clone(), leases_tx, status_tx, share_tx, ctrl_rx, stop_rx));
         let pid = std::process::id();
+
+        // Fallback sibling control path works even before advertised control_path is present.
+        ctrl_tx.send(super::HotspotControl::SetEnabled(true)).unwrap();
+        let fallback_req = hotspot_dir.join("files/request.json");
+        for _ in 0..40 {
+            if fallback_req.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&fallback_req).unwrap(), r#"{"do":"set_enabled","enabled":true}"#);
+
         std::fs::write(
             &path,
             format!(
-                r#"{{"pid":{pid},"state":"ready","ssid":"EVUI-EXT","passphrase":"1234567890","channel":149,"leases":["192.168.49.10"]}}"#
+                r#"{{"pid":{pid},"state":"ready","ssid":"EVUI-EXT","passphrase":"1234567890","channel":149,"share_cellular_active":true,"control_path":"{}","leases":["192.168.49.10"]}}"#,
+                ctrl_file.display()
             ),
         )
         .unwrap();
@@ -515,7 +666,27 @@ mod tests {
             *status_rx.borrow(),
             super::HotspotStatus::Ready { ssid: "EVUI-EXT".into(), passphrase: "1234567890".into(), channel: 149 }
         );
+        assert_eq!(*share_rx.borrow_and_update(), Some(true));
         assert!(leases_rx.borrow_and_update().contains(&super::Ipv4Addr::new(192, 168, 49, 10)));
+
+        // Once control_path is advertised by evui.hotspot >= 1.0.2, toggle & cellular share requests go there.
+        ctrl_tx.send(super::HotspotControl::SetShareCellular(false)).unwrap();
+        for _ in 0..40 {
+            if ctrl_file.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&ctrl_file).unwrap(), r#"{"do":"set_share_cellular","enabled":false}"#);
+        let _ = std::fs::remove_file(&ctrl_file);
+        ctrl_tx.send(super::HotspotControl::SetEnabled(false)).unwrap();
+        for _ in 0..40 {
+            if ctrl_file.exists() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+        }
+        assert_eq!(std::fs::read_to_string(&ctrl_file).unwrap(), r#"{"do":"set_enabled","enabled":false}"#);
 
         std::fs::remove_file(&path).unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(2), status_rx.wait_for(|s| *s == super::HotspotStatus::Off))
@@ -524,5 +695,31 @@ mod tests {
             .unwrap();
         stop_tx.send_replace(true);
         task.await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn advertised_control_path_rejects_traversal_and_foreign_paths() {
+        let data_dir = std::path::Path::new("/opt/games/usr/evuios/data/evui.connect");
+        assert!(super::is_allowed_control_path(
+            std::path::Path::new("/run/evuios/hotspot/request.json"),
+            data_dir
+        ));
+        assert!(super::is_allowed_control_path(
+            std::path::Path::new("/opt/games/usr/evuios/data/evui.hotspot/files/request.json"),
+            data_dir
+        ));
+        assert!(!super::is_allowed_control_path(
+            std::path::Path::new("/run/evuios/hotspot/../../etc/request.json"),
+            data_dir
+        ));
+        assert!(!super::is_allowed_control_path(
+            std::path::Path::new("/etc/cron.d/request.json"),
+            data_dir
+        ));
+        assert!(!super::is_allowed_control_path(
+            std::path::Path::new("/run/evuios/hotspot/other.json"),
+            data_dir
+        ));
     }
 }

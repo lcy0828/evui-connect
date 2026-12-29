@@ -9,13 +9,12 @@ use evui_carplay::rtsp::CarPlaySessionCommand;
 use evui_media_bus::{
     AudioChannelRole, AudioFrame, AudioStreamConfig, EncodedVideoFrame, HeadunitViewportLayout,
     LinkHealth, MicCaptureRequest, MicFrame, NormalizedTouch, PhoneCallState, Playback,
-    ProjectionSink, ProtocolKind, SemanticKey, SessionLifecycle, Speech, TextEditor, TouchPhase,
-    VideoStreamConfig,
+    ProjectionSink, ProtocolKind, RouteGuidanceSnapshot, SemanticKey, SessionLifecycle, Speech,
+    TextEditor, TouchPhase, VideoStreamConfig,
 };
 use evui_proto::{EvuiClientCommand, ImeCommand};
 use tokio::sync::mpsc;
 
-use crate::AudioRoutingPolicy;
 use crate::fanout::{Fanout, PacketKind};
 use crate::ipc::{encode_audio_frame_ipc, encode_video_config_ipc, encode_video_frame_ipc};
 
@@ -191,6 +190,16 @@ pub enum SessionEvent {
     PhoneCallState(PhoneCallState),
     /// Navigation TTS or voice prompt audio frame arrived (drives independent nav scroll-wheel volume).
     PromptAudio,
+    /// Media audio frame arrived in cabin mode (used to pause conflicting Tesla native media).
+    MediaAudio,
+    /// CarPlay `duckAudio` / `unduckAudio` command (`gain_pct` in `5..=100`).
+    AudioDuck { gain_pct: u8, ramp_ms: u16 },
+    /// RTSP `FLUSH` — clear queued buffered media audio immediately without cutting off prompts.
+    AudioFlush,
+    /// Real display name learned from peer handshake (e.g. iPhone name from AirPlay SETUP).
+    PeerName(String),
+    /// Live CarPlay iAP2 Route Guidance turn-by-turn navigation snapshot (`None` when idle).
+    RouteGuidance(Option<RouteGuidanceSnapshot>),
     Ended(SessionEnd),
 }
 
@@ -210,9 +219,10 @@ pub struct SessionSink {
     pub router: Arc<Router>,
     pub fanout: Arc<Fanout>,
     pub events: mpsc::UnboundedSender<(SessionId, SessionEvent)>,
-    pub audio_policy: AudioRoutingPolicy,
+    pub cabin_audio_live: Arc<AtomicBool>,
     pub showed_picture: AtomicBool,
     pub last_prompt_notify_ms: AtomicU64,
+    pub last_media_notify_ms: AtomicU64,
 }
 
 impl ProjectionSink for SessionSink {
@@ -267,6 +277,30 @@ impl ProjectionSink for SessionSink {
         }
     }
 
+    fn on_peer_name(&self, _protocol: ProtocolKind, name: String) {
+        if self.router.is_active(self.id) && !name.is_empty() {
+            let _ = self.events.send((self.id, SessionEvent::PeerName(name)));
+        }
+    }
+
+    fn on_route_guidance(&self, _protocol: ProtocolKind, guidance: Option<RouteGuidanceSnapshot>) {
+        if self.router.is_active(self.id) {
+            let _ = self.events.send((self.id, SessionEvent::RouteGuidance(guidance)));
+        }
+    }
+
+    fn on_audio_duck(&self, _protocol: ProtocolKind, gain_pct: u8, ramp_ms: u16) {
+        if self.router.is_active(self.id) && self.cabin_audio_live.load(Ordering::Acquire) {
+            let _ = self.events.send((self.id, SessionEvent::AudioDuck { gain_pct, ramp_ms }));
+        }
+    }
+
+    fn on_audio_flush(&self, _protocol: ProtocolKind) {
+        if self.router.is_active(self.id) && self.cabin_audio_live.load(Ordering::Acquire) {
+            let _ = self.events.send((self.id, SessionEvent::AudioFlush));
+        }
+    }
+
     fn on_video_config(&self, config: VideoStreamConfig) {
         tracing::info!(id = self.id, codec = %config.rfc6381_codec, w = config.width, h = config.height, fps = config.fps, "video format");
         if self.router.is_active(self.id) {
@@ -287,21 +321,29 @@ impl ProjectionSink for SessionSink {
     }
 
     fn on_audio_config(&self, config: AudioStreamConfig) {
-        tracing::info!(id = self.id, rate = config.sample_rate, channels = config.channels, policy = ?self.audio_policy, "audio format");
+        let cabin = self.cabin_audio_live.load(Ordering::Acquire);
+        tracing::info!(id = self.id, rate = config.sample_rate, channels = config.channels, cabin_audio = cabin, "audio format");
     }
 
     fn on_audio_frame(&self, frame: AudioFrame) {
-        if self.audio_policy == AudioRoutingPolicy::BluetoothSafe {
+        if !self.cabin_audio_live.load(Ordering::Acquire) {
             return;
         }
         if self.router.is_active(self.id) {
+            let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
             if matches!(frame.role, AudioChannelRole::NavigationTts | AudioChannelRole::VoicePrompt) {
-                let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
                 let prev = self.last_prompt_notify_ms.load(Ordering::Relaxed);
                 if now_ms.saturating_sub(prev) >= 300
                     && self.last_prompt_notify_ms.compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok()
                 {
                     let _ = self.events.send((self.id, SessionEvent::PromptAudio));
+                }
+            } else if frame.role == AudioChannelRole::Media {
+                let prev = self.last_media_notify_ms.load(Ordering::Relaxed);
+                if now_ms.saturating_sub(prev) >= 2000
+                    && self.last_media_notify_ms.compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                {
+                    let _ = self.events.send((self.id, SessionEvent::MediaAudio));
                 }
             }
             self.fanout.publish(PacketKind::Audio, encode_audio_frame_ipc(&frame));

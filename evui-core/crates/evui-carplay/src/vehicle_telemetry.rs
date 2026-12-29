@@ -12,7 +12,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use evui_media_bus::{GpsFix, PhoneCallState, ProjectionSink, ProtocolKind, VehicleGear, VehicleTelemetry};
+use evui_media_bus::{
+    GpsFix, GuidanceLane, PhoneCallState, ProjectionSink, ProtocolKind, RouteGuidanceSnapshot,
+    RouteGuidanceState, VehicleGear, VehicleTelemetry,
+};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -31,6 +34,14 @@ const SESSION_CTRL: u8 = 10;
 const MSG_START_CALL_STATE_UPDATES: u16 = 0x4154;
 const MSG_CALL_STATE_UPDATE: u16 = 0x4155;
 const MSG_STOP_CALL_STATE_UPDATES: u16 = 0x4156;
+const MSG_START_ROUTE_GUIDANCE: u16 = 0x5200;
+const MSG_ROUTE_GUIDANCE_UPDATE: u16 = 0x5201;
+const MSG_ROUTE_GUIDANCE_MANEUVER: u16 = 0x5202;
+const MSG_STOP_ROUTE_GUIDANCE: u16 = 0x5203;
+const MSG_ROUTE_GUIDANCE_LANES: u16 = 0x5204;
+const ROUTE_GUIDANCE_COMPONENT_ID: u16 = 42;
+const ROUTE_GUIDANCE_MAX_MANEUVERS: usize = 512;
+const ROUTE_GUIDANCE_MAX_LANES: usize = 16;
 const MSG_AUTH_FAILED: u16 = 0xAA04;
 const MSG_AUTH_SUCCEEDED: u16 = 0xAA05;
 const MSG_START_VEHICLE_STATUS: u16 = 0xA100;
@@ -119,6 +130,411 @@ impl PhoneCallTracker {
             PhoneCallState::None
         }
     }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ManeuverEntry {
+    instruction: Option<String>,
+    maneuver_type: Option<u8>,
+    after_road: Option<String>,
+    leg_m: Option<u32>,
+    leg_display: Option<String>,
+    lane_index: Option<u16>,
+    exit_info: Option<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+struct LaneGuidanceEntry {
+    lanes: Vec<GuidanceLane>,
+    description: Option<String>,
+}
+
+/// Stateful parser for Apple CarPlay iAP2 Route Guidance (`0x5200..0x5204`).
+/// Merges delta `RouteGuidanceUpdate (0x5201)` frames with bounded maneuver (`0x5202`) and
+/// lane (`0x5204`) tables into a single `RouteGuidanceSnapshot` for EvuiOS / headunit UI.
+#[derive(Clone, Debug, Default)]
+pub struct RouteGuidanceTracker {
+    state: RouteGuidanceState,
+    source_app: Option<String>,
+    current_road: Option<String>,
+    destination: Option<String>,
+    remaining_m: Option<u32>,
+    remaining_s: Option<u64>,
+    next_maneuver_m: Option<u32>,
+    next_maneuver_display: Option<String>,
+    current_maneuver_index: Option<u16>,
+    maneuver_count: Option<u16>,
+    lane_index: Option<u16>,
+    lane_shown: bool,
+    maneuvers: BTreeMap<u16, ManeuverEntry>,
+    lanes: BTreeMap<u16, LaneGuidanceEntry>,
+}
+
+fn decode_cstr_param(payload: &[u8], max_chars: usize) -> Option<String> {
+    let raw = payload.strip_suffix(&[0]).unwrap_or(payload);
+    if raw.is_empty() {
+        return None;
+    }
+    let text = std::str::from_utf8(raw).ok()?;
+    let clean: String = text.chars().filter(|c| !c.is_control()).take(max_chars).collect();
+    let trimmed = clean.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+fn decode_be_u64(payload: &[u8]) -> Option<u64> {
+    match payload.len() {
+        1 => Some(u64::from(payload[0])),
+        2 => Some(u64::from(u16::from_be_bytes([payload[0], payload[1]]))),
+        4 => Some(u64::from(u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]))),
+        8 => Some(u64::from_be_bytes(payload.try_into().ok()?)),
+        _ => None,
+    }
+}
+
+fn format_units_suffix(unit: u8) -> &'static str {
+    match unit {
+        0 => "公里",
+        1 => "英里",
+        2 => "米",
+        3 => "码",
+        4 => "英尺",
+        _ => "",
+    }
+}
+
+fn decode_guidance_state(raw: u8) -> RouteGuidanceState {
+    match raw {
+        0 => RouteGuidanceState::Idle,
+        1 => RouteGuidanceState::Active,
+        2 => RouteGuidanceState::Arrived,
+        3 => RouteGuidanceState::Loading,
+        4 => RouteGuidanceState::Locating,
+        5 => RouteGuidanceState::Rerouting,
+        6 => RouteGuidanceState::Proceeding,
+        _ => RouteGuidanceState::Active,
+    }
+}
+
+impl RouteGuidanceTracker {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    /// Parse one incoming `0x5201` / `0x5202` / `0x5204` payload and return the latest snapshot
+    /// if the frame was valid for component `42`.
+    pub fn handle_message(&mut self, msg_id: u16, body: &[u8]) -> Option<Option<RouteGuidanceSnapshot>> {
+        if body.len() > 65_529 {
+            return None;
+        }
+        let params = parse_csm_params_strict(body)?;
+        if params.is_empty() || params.len() > 512 {
+            return None;
+        }
+        // Reject explicit foreign component IDs (omitted component ID is permitted in delta updates).
+        for &(id, payload) in &params {
+            if id == 0 {
+                if payload.len() != 2
+                    || u16::from_be_bytes([payload[0], payload[1]]) != ROUTE_GUIDANCE_COMPONENT_ID
+                {
+                    return None;
+                }
+            }
+        }
+        match msg_id {
+            MSG_ROUTE_GUIDANCE_UPDATE => {
+                self.apply_state_update(&params)?;
+                Some(self.snapshot())
+            }
+            MSG_ROUTE_GUIDANCE_MANEUVER => {
+                self.apply_maneuver_update(&params)?;
+                Some(self.snapshot())
+            }
+            MSG_ROUTE_GUIDANCE_LANES => {
+                self.apply_lane_update(&params)?;
+                Some(self.snapshot())
+            }
+            _ => None,
+        }
+    }
+
+    fn apply_state_update(&mut self, params: &[(u16, &[u8])]) -> Option<()> {
+        let mut next_state: Option<RouteGuidanceState> = None;
+        let mut next_source: Option<String> = None;
+        let mut next_dest: Option<String> = None;
+        let mut next_count: Option<u16> = None;
+        let mut next_disp_text: Option<String> = None;
+        let mut next_disp_unit: Option<u8> = None;
+        let mut saw_non_component = false;
+
+        for &(id, payload) in params {
+            if id != 0 {
+                saw_non_component = true;
+            }
+            match id {
+                1 => {
+                    if payload.len() != 1 {
+                        return None;
+                    }
+                    next_state = Some(decode_guidance_state(payload[0]));
+                }
+                3 => self.current_road = decode_cstr_param(payload, 96),
+                4 => next_dest = decode_cstr_param(payload, 96),
+                6 => {
+                    if !matches!(payload.len(), 4 | 8) {
+                        return None;
+                    }
+                    self.remaining_s = decode_be_u64(payload);
+                }
+                7 => {
+                    if payload.len() != 4 {
+                        return None;
+                    }
+                    self.remaining_m = Some(u32::from_be_bytes(payload.try_into().ok()?));
+                }
+                10 => {
+                    if payload.len() != 4 {
+                        return None;
+                    }
+                    self.next_maneuver_m = Some(u32::from_be_bytes(payload.try_into().ok()?));
+                }
+                11 => next_disp_text = decode_cstr_param(payload, 32),
+                12 => {
+                    if payload.len() != 1 {
+                        return None;
+                    }
+                    next_disp_unit = Some(payload[0]);
+                }
+                13 => {
+                    if payload.len() % 2 != 0 {
+                        return None;
+                    }
+                    self.current_maneuver_index = (payload.len() >= 2)
+                        .then(|| u16::from_be_bytes([payload[0], payload[1]]));
+                }
+                14 => {
+                    if payload.len() != 2 {
+                        return None;
+                    }
+                    next_count = Some(u16::from_be_bytes([payload[0], payload[1]]));
+                }
+                16 => {
+                    if payload.len() != 2 {
+                        return None;
+                    }
+                    self.lane_index = Some(u16::from_be_bytes([payload[0], payload[1]]));
+                }
+                18 => {
+                    if payload.len() != 1 {
+                        return None;
+                    }
+                    self.lane_shown = payload[0] != 0;
+                }
+                19 => next_source = decode_cstr_param(payload, 48),
+                _ => {}
+            }
+        }
+        if !saw_non_component {
+            return None;
+        }
+
+        let boundary = next_state == Some(RouteGuidanceState::Idle)
+            || (next_state == Some(RouteGuidanceState::Rerouting) && self.state != RouteGuidanceState::Rerouting)
+            || (next_source.is_some() && self.source_app.is_some() && next_source != self.source_app)
+            || (next_dest.is_some() && self.destination.is_some() && next_dest != self.destination)
+            || (next_count.is_some_and(|c| c > 0 && self.maneuver_count.is_some_and(|old| old > 0 && old != c)));
+        if boundary {
+            self.maneuvers.clear();
+            self.lanes.clear();
+            self.lane_index = None;
+            self.lane_shown = false;
+            if next_state == Some(RouteGuidanceState::Idle) {
+                self.current_maneuver_index = None;
+                self.current_road = None;
+                self.remaining_m = None;
+                self.remaining_s = None;
+                self.next_maneuver_m = None;
+                self.next_maneuver_display = None;
+                self.destination = None;
+                self.source_app = None;
+                self.maneuver_count = None;
+            }
+        }
+        if let Some(st) = next_state {
+            self.state = st;
+        }
+        if let Some(src) = next_source {
+            self.source_app = Some(src);
+        }
+        if let Some(dest) = next_dest {
+            self.destination = Some(dest);
+        }
+        if let Some(cnt) = next_count {
+            self.maneuver_count = Some(cnt);
+        }
+        if let Some(disp) = next_disp_text {
+            let suffix = next_disp_unit.map_or("", format_units_suffix);
+            self.next_maneuver_display = Some(if suffix.is_empty() || disp.contains(suffix) {
+                disp
+            } else {
+                format!("{disp} {suffix}")
+            });
+        }
+        Some(())
+    }
+
+    fn apply_maneuver_update(&mut self, params: &[(u16, &[u8])]) -> Option<()> {
+        let mut index: Option<u16> = None;
+        let mut entry = ManeuverEntry::default();
+        let mut leg_unit: Option<u8> = None;
+        for &(id, payload) in params {
+            match id {
+                1 => {
+                    if payload.len() != 2 {
+                        return None;
+                    }
+                    index = Some(u16::from_be_bytes([payload[0], payload[1]]));
+                }
+                2 => entry.instruction = decode_cstr_param(payload, 160),
+                3 => {
+                    if payload.len() != 1 {
+                        return None;
+                    }
+                    entry.maneuver_type = Some(payload[0]);
+                }
+                4 => entry.after_road = decode_cstr_param(payload, 96),
+                5 => {
+                    if payload.len() != 4 {
+                        return None;
+                    }
+                    entry.leg_m = Some(u32::from_be_bytes(payload.try_into().ok()?));
+                }
+                6 => entry.leg_display = decode_cstr_param(payload, 32),
+                7 => {
+                    if payload.len() != 1 {
+                        return None;
+                    }
+                    leg_unit = Some(payload[0]);
+                }
+                12 => {
+                    if payload.len() != 2 {
+                        return None;
+                    }
+                    entry.lane_index = Some(u16::from_be_bytes([payload[0], payload[1]]));
+                }
+                13 => entry.exit_info = decode_cstr_param(payload, 48),
+                _ => {}
+            }
+        }
+        let idx = index?;
+        if let (Some(disp), Some(u)) = (entry.leg_display.as_mut(), leg_unit) {
+            let suffix = format_units_suffix(u);
+            if !suffix.is_empty() && !disp.contains(suffix) {
+                *disp = format!("{disp} {suffix}");
+            }
+        }
+        if self.maneuvers.len() < ROUTE_GUIDANCE_MAX_MANEUVERS || self.maneuvers.contains_key(&idx) {
+            self.maneuvers.insert(idx, entry);
+        }
+        Some(())
+    }
+
+    fn apply_lane_update(&mut self, params: &[(u16, &[u8])]) -> Option<()> {
+        let mut index: Option<u16> = None;
+        let mut entry = LaneGuidanceEntry::default();
+        for &(id, payload) in params {
+            match id {
+                1 => {
+                    if payload.len() != 2 {
+                        return None;
+                    }
+                    index = Some(u16::from_be_bytes([payload[0], payload[1]]));
+                }
+                2 => {
+                    let nested = parse_csm_params_strict(payload)?;
+                    let mut lane = GuidanceLane::default();
+                    for (nid, np) in nested {
+                        match nid {
+                            0 if np.len() == 2 => lane.position = u16::from_be_bytes([np[0], np[1]]),
+                            1 if np.len() % 2 == 0 => {
+                                for pair in np.chunks_exact(2) {
+                                    lane.angles.push(i16::from_be_bytes([pair[0], pair[1]]));
+                                }
+                            }
+                            2 if np.len() == 1 => lane.status = np[0],
+                            _ => {}
+                        }
+                    }
+                    if entry.lanes.len() < 12 {
+                        entry.lanes.push(lane);
+                    }
+                }
+                3 => entry.description = decode_cstr_param(payload, 128),
+                _ => {}
+            }
+        }
+        let idx = index?;
+        if self.lanes.len() < ROUTE_GUIDANCE_MAX_LANES || self.lanes.contains_key(&idx) {
+            self.lanes.insert(idx, entry);
+        }
+        Some(())
+    }
+
+    pub fn snapshot(&self) -> Option<RouteGuidanceSnapshot> {
+        let active = !matches!(self.state, RouteGuidanceState::Idle);
+        if !active {
+            return None;
+        }
+        let maneuver = self
+            .current_maneuver_index
+            .and_then(|idx| self.maneuvers.get(&idx))
+            .or_else(|| self.maneuvers.values().next());
+        let lane_idx = self.lane_index.or_else(|| maneuver.and_then(|m| m.lane_index));
+        let lane_entry = if self.lane_shown || lane_idx.is_some() {
+            lane_idx.and_then(|idx| self.lanes.get(&idx))
+        } else {
+            None
+        };
+        let next_m = self.next_maneuver_m.or_else(|| maneuver.and_then(|m| m.leg_m));
+        let next_disp = self
+            .next_maneuver_display
+            .clone()
+            .or_else(|| maneuver.and_then(|m| m.leg_display.clone()));
+        Some(RouteGuidanceSnapshot {
+            active: true,
+            state: self.state,
+            source_app: self.source_app.clone(),
+            current_road: self.current_road.clone(),
+            destination: self.destination.clone(),
+            remaining_m: self.remaining_m,
+            remaining_s: self.remaining_s,
+            next_maneuver_m: next_m,
+            next_maneuver_display: next_disp,
+            maneuver_type: maneuver.and_then(|m| m.maneuver_type),
+            instruction: maneuver.and_then(|m| m.instruction.clone()),
+            after_road: maneuver.and_then(|m| m.after_road.clone()),
+            exit_info: maneuver.and_then(|m| m.exit_info.clone()),
+            lane_description: lane_entry.and_then(|l| l.description.clone()),
+            lanes: lane_entry.map_or_else(Vec::new, |l| l.lanes.clone()),
+        })
+    }
+}
+
+fn parse_csm_params_strict(body: &[u8]) -> Option<Vec<(u16, &[u8])>> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < body.len() {
+        if body.len() - pos < 4 {
+            return None;
+        }
+        let len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+        let id = u16::from_be_bytes([body[pos + 2], body[pos + 3]]);
+        if len < 4 || pos + len > body.len() {
+            return None;
+        }
+        out.push((id, &body[pos + 4..pos + len]));
+        pos += len;
+    }
+    Some(out)
 }
 
 fn build_csm_frame(msg_id: u16, body: &[u8]) -> Vec<u8> {
@@ -447,10 +863,13 @@ pub fn build_telemetry_identification(name: &str) -> Vec<u8> {
     str_param(&mut out, 5, "1.0.0");
 
     // Messages sent by accessory (ascending order required by iOS):
-    // Start/Stop CallStateUpdates (0x4154/0x4156), VehicleStatusUpdate (0xA101), Auth (0xAA01/0xAA03), LocationInfo (0xFFFB)
+    // Start/Stop CallStateUpdates (0x4154/0x4156), Start/Stop RouteGuidance (0x5200/0x5203),
+    // VehicleStatusUpdate (0xA101), Auth (0xAA01/0xAA03), LocationInfo (0xFFFB)
     let mut sent_ids = [
         MSG_START_CALL_STATE_UPDATES,
         MSG_STOP_CALL_STATE_UPDATES,
+        MSG_START_ROUTE_GUIDANCE,
+        MSG_STOP_ROUTE_GUIDANCE,
         MSG_VEHICLE_STATUS_UPDATE,
         MSG_AUTH_CERT_RESPONSE,
         MSG_AUTH_CHALLENGE_RESPONSE,
@@ -466,6 +885,9 @@ pub fn build_telemetry_identification(name: &str) -> Vec<u8> {
     // Messages received from device (ascending order required by iOS):
     let mut recv_ids = [
         MSG_CALL_STATE_UPDATE,
+        MSG_ROUTE_GUIDANCE_UPDATE,
+        MSG_ROUTE_GUIDANCE_MANEUVER,
+        MSG_ROUTE_GUIDANCE_LANES,
         MSG_START_VEHICLE_STATUS,
         MSG_STOP_VEHICLE_STATUS,
         MSG_AUTH_CERT_REQUEST,
@@ -522,6 +944,19 @@ pub fn build_telemetry_identification(name: &str) -> Vec<u8> {
     push_param(&mut wireless, 4, &[]);
     push_param(&mut out, 24, &wireless);
 
+    // Group 30: RouteGuidanceDisplayComponent (Component ID 42, supports maneuvers & lane guidance)
+    let mut rg = Vec::new();
+    push_param(&mut rg, 0, &ROUTE_GUIDANCE_COMPONENT_ID.to_be_bytes());
+    str_param(&mut rg, 1, "RouteGuidance");
+    push_param(&mut rg, 2, &256u16.to_be_bytes()); // MaxCurrentRoadNameLength
+    push_param(&mut rg, 3, &256u16.to_be_bytes()); // MaxDestinationRoadNameLength
+    push_param(&mut rg, 4, &256u16.to_be_bytes()); // MaxAfterManeuverRoadNameLength
+    push_param(&mut rg, 5, &512u16.to_be_bytes()); // MaxManeuverDescriptionLength
+    push_param(&mut rg, 6, &(ROUTE_GUIDANCE_MAX_MANEUVERS as u16).to_be_bytes());
+    push_param(&mut rg, 7, &256u16.to_be_bytes()); // MaxLaneGuidanceDescriptionLength
+    push_param(&mut rg, 8, &8u16.to_be_bytes());   // MaxLaneGuidanceStorageCapacity
+    push_param(&mut out, 30, &rg);
+
     out
 }
 
@@ -554,8 +989,32 @@ pub async fn run_iap2_projection_tunnel(
     let mut identified = false;
     let mut authenticated = false;
     let mut calls_subscribed = false;
+    let mut guidance_subscribed = false;
+    struct TunnelCleanupGuard {
+        sink: Arc<dyn ProjectionSink>,
+        had_call: bool,
+        had_guidance: bool,
+    }
+    impl Drop for TunnelCleanupGuard {
+        fn drop(&mut self) {
+            if self.had_call {
+                self.sink.on_phone_call_state(ProtocolKind::CarPlay, PhoneCallState::None);
+            }
+            if self.had_guidance {
+                self.sink.on_route_guidance(ProtocolKind::CarPlay, None);
+            }
+        }
+    }
+
     let mut calls = PhoneCallTracker::default();
     let mut last_call_state = PhoneCallState::None;
+    let mut guidance = RouteGuidanceTracker::default();
+    let mut last_guidance: Option<RouteGuidanceSnapshot> = None;
+    let mut cleanup = TunnelCleanupGuard {
+        sink: sink.clone(),
+        had_call: false,
+        had_guidance: false,
+    };
     let mut status_mask: u32 = 0;
     let mut loc_sub = LocationSubscription::default();
     let started = Instant::now();
@@ -727,9 +1186,16 @@ pub async fn run_iap2_projection_tunnel(
                                 MSG_START_IDENTIFICATION => {
                                     identified = true;
                                     calls_subscribed = false;
+                                    guidance_subscribed = false;
                                     if last_call_state != PhoneCallState::None {
                                         last_call_state = calls.reset();
+                                        cleanup.had_call = false;
                                         sink.on_phone_call_state(ProtocolKind::CarPlay, PhoneCallState::None);
+                                    }
+                                    guidance.reset();
+                                    if last_guidance.take().is_some() {
+                                        cleanup.had_guidance = false;
+                                        sink.on_route_guidance(ProtocolKind::CarPlay, None);
                                     }
                                     let p = build_telemetry_identification(&accessory_name);
                                     reply_csm = Some(build_csm_frame(MSG_IDENTIFICATION_INFO, &p));
@@ -742,8 +1208,21 @@ pub async fn run_iap2_projection_tunnel(
                                         let next = calls.update(body);
                                         if next != last_call_state {
                                             last_call_state = next;
+                                            cleanup.had_call = next != PhoneCallState::None;
                                             sink.on_phone_call_state(ProtocolKind::CarPlay, next);
                                         }
+                                    }
+                                }
+                                MSG_ROUTE_GUIDANCE_UPDATE
+                                | MSG_ROUTE_GUIDANCE_MANEUVER
+                                | MSG_ROUTE_GUIDANCE_LANES => {
+                                    if guidance_subscribed
+                                        && let Some(next) = guidance.handle_message(msg_id, body)
+                                        && next != last_guidance
+                                    {
+                                        last_guidance = next.clone();
+                                        cleanup.had_guidance = last_guidance.is_some();
+                                        sink.on_route_guidance(ProtocolKind::CarPlay, next);
                                     }
                                 }
                                 MSG_START_VEHICLE_STATUS => {
@@ -775,17 +1254,11 @@ pub async fn run_iap2_projection_tunnel(
                                 let pkt = encode_iap2_link_packet(IAP2_CTRL_ACK, tx_seq, rx_ack, SESSION_CTRL, &csm);
                                 tx_seq = tx_seq.wrapping_add(1);
                                 if sock.write_all(&cipher.encrypt_bytes(&pkt)).await.is_err() {
-                                    if last_call_state != PhoneCallState::None {
-                                        sink.on_phone_call_state(ProtocolKind::CarPlay, PhoneCallState::None);
-                                    }
                                     return;
                                 }
                             } else {
                                 let ack = encode_iap2_link_packet(IAP2_CTRL_ACK, tx_seq, rx_ack, 0, &[]);
                                 if sock.write_all(&cipher.encrypt_bytes(&ack)).await.is_err() {
-                                    if last_call_state != PhoneCallState::None {
-                                        sink.on_phone_call_state(ProtocolKind::CarPlay, PhoneCallState::None);
-                                    }
                                     return;
                                 }
                             }
@@ -799,12 +1272,23 @@ pub async fn run_iap2_projection_tunnel(
                                 let pkt = encode_iap2_link_packet(IAP2_CTRL_ACK, tx_seq, rx_ack, SESSION_CTRL, &csm);
                                 tx_seq = tx_seq.wrapping_add(1);
                                 if sock.write_all(&cipher.encrypt_bytes(&pkt)).await.is_err() {
-                                    if last_call_state != PhoneCallState::None {
-                                        sink.on_phone_call_state(ProtocolKind::CarPlay, PhoneCallState::None);
-                                    }
                                     return;
                                 }
                                 calls_subscribed = true;
+                            }
+                            if identified && authenticated && !guidance_subscribed {
+                                let mut p = Vec::new();
+                                push_param(&mut p, 0, &ROUTE_GUIDANCE_COMPONENT_ID.to_be_bytes());
+                                push_param(&mut p, 1, &[]);
+                                push_param(&mut p, 2, &[]);
+                                push_param(&mut p, 3, &[]);
+                                let csm = build_csm_frame(MSG_START_ROUTE_GUIDANCE, &p);
+                                let pkt = encode_iap2_link_packet(IAP2_CTRL_ACK, tx_seq, rx_ack, SESSION_CTRL, &csm);
+                                tx_seq = tx_seq.wrapping_add(1);
+                                if sock.write_all(&cipher.encrypt_bytes(&pkt)).await.is_err() {
+                                    return;
+                                }
+                                guidance_subscribed = true;
                             }
                         }
                     }
@@ -812,9 +1296,7 @@ pub async fn run_iap2_projection_tunnel(
             }
         }
     }
-    if last_call_state != PhoneCallState::None {
-        sink.on_phone_call_state(ProtocolKind::CarPlay, PhoneCallState::None);
-    }
+    drop(cleanup);
 }
 
 #[cfg(test)]
@@ -970,5 +1452,126 @@ mod tests {
         assert_eq!(t.update(&make_update(0, 1, "call-2")), PhoneCallState::Active);
         // First call disconnects (status=6) -> idle
         assert_eq!(t.update(&make_update(6, 1, "call-1")), PhoneCallState::None);
+    }
+
+    #[test]
+    fn route_guidance_tracker_parses_amap_turns_lanes_and_resets_on_reroute_or_idle() {
+        // Verify identification advertises Group 30 (component 42) and sorted 0x5200..0x5204 IDs
+        let ident = build_telemetry_identification("EVUI Tesla");
+        let ident_params = parse_csm_params(&ident);
+        assert!(ident_params.iter().any(|(id, _)| *id == 30), "missing Group 30 RouteGuidanceDisplayComponent");
+        let sent_bytes = ident_params.iter().find(|(id, _)| *id == 6).unwrap().1;
+        let sent: Vec<u16> = sent_bytes.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        assert!(sent.windows(2).all(|w| w[0] < w[1]), "sent IDs must be strictly ascending");
+        assert!(sent.contains(&MSG_START_ROUTE_GUIDANCE) && sent.contains(&MSG_STOP_ROUTE_GUIDANCE));
+        let recv_bytes = ident_params.iter().find(|(id, _)| *id == 7).unwrap().1;
+        let recv: Vec<u16> = recv_bytes.chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        assert!(recv.windows(2).all(|w| w[0] < w[1]), "recv IDs must be strictly ascending");
+        assert!(recv.contains(&MSG_ROUTE_GUIDANCE_UPDATE));
+        assert!(recv.contains(&MSG_ROUTE_GUIDANCE_MANEUVER));
+        assert!(recv.contains(&MSG_ROUTE_GUIDANCE_LANES));
+
+        let mut tracker = RouteGuidanceTracker::default();
+        let cstr = |s: &str| {
+            let mut v = s.as_bytes().to_vec();
+            v.push(0);
+            v
+        };
+
+        // 1. Maneuver 0 (RightTurn into 世纪大道, linked to lane index 0)
+        let mut m0 = Vec::new();
+        push_param(&mut m0, 0, &ROUTE_GUIDANCE_COMPONENT_ID.to_be_bytes());
+        push_param(&mut m0, 1, &0u16.to_be_bytes());
+        push_param(&mut m0, 2, &cstr("前方右转进入世纪大道"));
+        push_param(&mut m0, 3, &[2]); // RightTurn
+        push_param(&mut m0, 4, &cstr("世纪大道"));
+        push_param(&mut m0, 5, &250u32.to_be_bytes());
+        push_param(&mut m0, 12, &0u16.to_be_bytes());
+        push_param(&mut m0, 13, &cstr("出口 12"));
+        assert!(tracker.handle_message(MSG_ROUTE_GUIDANCE_MANEUVER, &m0).is_some());
+
+        // 2. Lane guidance 0: left-straight (usable) + right (preferred)
+        let mut lane_left = Vec::new();
+        push_param(&mut lane_left, 0, &0u16.to_be_bytes());
+        let mut a1 = Vec::new();
+        a1.extend_from_slice(&(-90i16).to_be_bytes());
+        a1.extend_from_slice(&0i16.to_be_bytes());
+        push_param(&mut lane_left, 1, &a1);
+        push_param(&mut lane_left, 2, &[1]); // Good
+        let mut lane_right = Vec::new();
+        push_param(&mut lane_right, 0, &1u16.to_be_bytes());
+        push_param(&mut lane_right, 1, &90i16.to_be_bytes());
+        push_param(&mut lane_right, 2, &[2]); // Preferred
+
+        let mut l0 = Vec::new();
+        push_param(&mut l0, 0, &ROUTE_GUIDANCE_COMPONENT_ID.to_be_bytes());
+        push_param(&mut l0, 1, &0u16.to_be_bytes());
+        push_param(&mut l0, 2, &lane_left);
+        push_param(&mut l0, 2, &lane_right);
+        push_param(&mut l0, 3, &cstr("请走最右侧车道"));
+        assert!(tracker.handle_message(MSG_ROUTE_GUIDANCE_LANES, &l0).is_some());
+
+        // 3. State update (Active, AMap, remaining 3.4 km / 7 min, 200 m to maneuver 0)
+        let mut s1 = Vec::new();
+        push_param(&mut s1, 0, &ROUTE_GUIDANCE_COMPONENT_ID.to_be_bytes());
+        push_param(&mut s1, 1, &[1]); // Active
+        push_param(&mut s1, 3, &cstr("张杨路"));
+        push_param(&mut s1, 4, &cstr("东方明珠"));
+        push_param(&mut s1, 6, &420u32.to_be_bytes());
+        push_param(&mut s1, 7, &3400u32.to_be_bytes());
+        push_param(&mut s1, 10, &200u32.to_be_bytes());
+        push_param(&mut s1, 11, &cstr("200"));
+        push_param(&mut s1, 12, &[2]); // meters
+        push_param(&mut s1, 13, &0u16.to_be_bytes());
+        push_param(&mut s1, 14, &12u16.to_be_bytes());
+        push_param(&mut s1, 16, &0u16.to_be_bytes());
+        push_param(&mut s1, 18, &[1]);
+        push_param(&mut s1, 19, &cstr("高德地图"));
+
+        let snap = tracker
+            .handle_message(MSG_ROUTE_GUIDANCE_UPDATE, &s1)
+            .flatten()
+            .expect("active guidance snapshot");
+        assert!(snap.active);
+        assert_eq!(snap.state, RouteGuidanceState::Active);
+        assert_eq!(snap.source_app.as_deref(), Some("高德地图"));
+        assert_eq!(snap.current_road.as_deref(), Some("张杨路"));
+        assert_eq!(snap.destination.as_deref(), Some("东方明珠"));
+        assert_eq!(snap.next_maneuver_m, Some(200));
+        assert_eq!(snap.next_maneuver_display.as_deref(), Some("200 米"));
+        assert_eq!(snap.maneuver_type, Some(2));
+        assert_eq!(snap.instruction.as_deref(), Some("前方右转进入世纪大道"));
+        assert_eq!(snap.after_road.as_deref(), Some("世纪大道"));
+        assert_eq!(snap.exit_info.as_deref(), Some("出口 12"));
+        assert_eq!(snap.lane_description.as_deref(), Some("请走最右侧车道"));
+        assert_eq!(snap.lanes.len(), 2);
+        assert_eq!(snap.lanes[1].angles, vec![90]);
+        assert_eq!(snap.lanes[1].status, 2);
+
+        // Foreign component ID must be rejected without corrupting state
+        let mut foreign = Vec::new();
+        push_param(&mut foreign, 0, &99u16.to_be_bytes());
+        push_param(&mut foreign, 1, &[0]);
+        assert!(tracker.handle_message(MSG_ROUTE_GUIDANCE_UPDATE, &foreign).is_none());
+        assert!(tracker.snapshot().is_some());
+
+        // Idle state (0) clears active guidance cleanly including current_road & source_app
+        let mut idle = Vec::new();
+        push_param(&mut idle, 1, &[0]);
+        assert_eq!(tracker.handle_message(MSG_ROUTE_GUIDANCE_UPDATE, &idle), Some(None));
+        assert!(tracker.snapshot().is_none());
+
+        // Starting a second session without road/source fields must not inherit stale values from trip 1
+        let mut s2 = Vec::new();
+        push_param(&mut s2, 0, &ROUTE_GUIDANCE_COMPONENT_ID.to_be_bytes());
+        push_param(&mut s2, 1, &[1]); // Active
+        push_param(&mut s2, 4, &cstr("虹桥机场"));
+        let snap2 = tracker
+            .handle_message(MSG_ROUTE_GUIDANCE_UPDATE, &s2)
+            .flatten()
+            .expect("second guidance session");
+        assert_eq!(snap2.destination.as_deref(), Some("虹桥机场"));
+        assert_eq!(snap2.current_road, None);
+        assert_eq!(snap2.source_app, None);
     }
 }

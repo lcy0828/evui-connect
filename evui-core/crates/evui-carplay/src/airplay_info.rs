@@ -401,6 +401,7 @@ pub fn build_enhanced_airplay_info_bplist(spec: &EnhancedCarPlayDisplaySpec) -> 
                 mk_latency(100, "speechRecognition"),
                 mk_latency(100, "alert"),
                 mk_latency(101, "default"),
+                mk_latency(102, "media"),
                 mk_latency(102, "default"),
             ]),
         ));

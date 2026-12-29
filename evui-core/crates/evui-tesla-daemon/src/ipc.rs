@@ -167,6 +167,30 @@ pub fn encode_audio_stop_ipc() -> Bytes {
     buf.freeze()
 }
 
+pub fn encode_audio_duck_ipc(gain_pct: u8, ramp_ms: u16) -> Bytes {
+    let mut buf = BytesMut::with_capacity(IPC_HEADER_BYTES + 4);
+    buf.put_u32(IPC_MAGIC);
+    buf.put_u8(IPC_MSG_AUDIO_CONTROL);
+    buf.put_u8(3);
+    buf.put_u16(0);
+    buf.put_u32(4);
+    buf.put_u8(3);
+    buf.put_u8(gain_pct.clamp(5, 100));
+    buf.put_u16(ramp_ms);
+    buf.freeze()
+}
+
+pub fn encode_audio_flush_ipc() -> Bytes {
+    let mut buf = BytesMut::with_capacity(IPC_HEADER_BYTES + 1);
+    buf.put_u32(IPC_MAGIC);
+    buf.put_u8(IPC_MSG_AUDIO_CONTROL);
+    buf.put_u8(4);
+    buf.put_u16(0);
+    buf.put_u32(1);
+    buf.put_u8(4);
+    buf.freeze()
+}
+
 pub fn encode_mic_control_ipc(req: Option<MicCaptureRequest>) -> Bytes {
     match req {
         Some(r) => {
@@ -417,6 +441,14 @@ mod tests {
         }));
         assert_eq!(mic_start[4], IPC_MSG_AUDIO_CONTROL);
         assert_eq!(mic_start[12], 1);
+
+        let duck = encode_audio_duck_ipc(25, 300);
+        assert_eq!(duck[4], IPC_MSG_AUDIO_CONTROL);
+        assert_eq!(&duck[12..16], &[3, 25, 0x01, 0x2C]);
+
+        let flush = encode_audio_flush_ipc();
+        assert_eq!(flush[4], IPC_MSG_AUDIO_CONTROL);
+        assert_eq!(flush[12], 4);
 
         let mut wire = BytesMut::new();
         wire.put_u32(IPC_MAGIC);

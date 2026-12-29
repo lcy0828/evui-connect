@@ -634,7 +634,8 @@ impl AirPlayScreenDecryptor {
     }
 }
 
-/// AirPlay CarPlay Audio Stream (`type=100/101/102`) UDP RTP ChaCha20-Poly1305 AEAD decryptor.
+/// AirPlay CarPlay Audio Stream (`type=100/101/102/103`) RTP ChaCha20-Poly1305 AEAD decryptor.
+#[derive(Clone)]
 pub struct AirPlayAudioDecryptor {
     key: [u8; 32],
 }
@@ -662,6 +663,52 @@ impl AirPlayAudioDecryptor {
         let ct = &datagram[12..datagram.len() - 8];
         let plain = chacha20_poly1305_open_64(&self.key, &nonce8, aad, ct)?;
         Ok((seq, sample, plain))
+    }
+
+    /// Decrypt one TCP buffered audio packet (`type=102/103`, after stripping the 2-byte BE length prefix).
+    ///
+    /// Accepts `[12B RTP header][ciphertext][16B Poly1305 tag][8B nonce]`, trying both standard CarPlay
+    /// AAD (`&packet[4..12]`) and full-header AirPlay 2 buffered AAD (`&packet[0..12]`).
+    pub fn decrypt_buffered_packet(&self, packet: &[u8]) -> Result<(u16, u32, Vec<u8>), CryptoError> {
+        if packet.len() < 12 + 16 + 8 {
+            return Err(CryptoError::AeadAuthFailed);
+        }
+        let seq = u16::from_be_bytes([packet[2], packet[3]]);
+        let sample = u32::from_be_bytes([packet[4], packet[5], packet[6], packet[7]]);
+        let nonce8: [u8; 8] = packet[packet.len() - 8..].try_into().unwrap();
+        let ct = &packet[12..packet.len() - 8];
+        if let Ok(plain) = chacha20_poly1305_open_64(&self.key, &nonce8, &packet[4..12], ct) {
+            return Ok((seq, sample, plain));
+        }
+        let plain = chacha20_poly1305_open_64(&self.key, &nonce8, &packet[0..12], ct)?;
+        Ok((seq, sample, plain))
+    }
+
+    /// Encrypt one TCP buffered audio frame prefixed with its 2-byte big-endian total length (`2 + pkt.len()`).
+    pub fn encrypt_buffered_frame(
+        &self,
+        seq: u16,
+        sample: u32,
+        ssrc: u32,
+        nonce8: [u8; 8],
+        plaintext: &[u8],
+        full_header_aad: bool,
+    ) -> Vec<u8> {
+        let mut hdr = [0u8; 12];
+        hdr[0] = 0x80;
+        hdr[1] = 0x67; // PT=103 buffered audio
+        hdr[2..4].copy_from_slice(&seq.to_be_bytes());
+        hdr[4..8].copy_from_slice(&sample.to_be_bytes());
+        hdr[8..12].copy_from_slice(&ssrc.to_be_bytes());
+        let aad = if full_header_aad { &hdr[0..12] } else { &hdr[4..12] };
+        let sealed = chacha20_poly1305_seal_64(&self.key, &nonce8, aad, plaintext);
+        let total_len = (2 + 12 + sealed.len() + 8) as u16;
+        let mut out = Vec::with_capacity(usize::from(total_len));
+        out.extend_from_slice(&total_len.to_be_bytes());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(&sealed);
+        out.extend_from_slice(&nonce8);
+        out
     }
 
     pub fn encrypt_rtp(&self, seq: u16, sample: u32, ssrc: u32, nonce8: [u8; 8], plaintext: &[u8]) -> Vec<u8> {
@@ -921,5 +968,21 @@ mod tests {
         let (k_srv, m2) = srv.verify(&a_pad, &m1).expect("SRP-6a must accept valid proof");
         assert_eq!(k_srv, k_client);
         assert_eq!(m2.len(), 64);
+    }
+
+    #[test]
+    fn buffered_audio_decryptor_handles_both_carplay_and_full_header_aad() {
+        let secret = [0x42u8; 32];
+        let dec = AirPlayAudioDecryptor::new(&secret, 9001);
+        let aac_payload = b"\x21\x10\x05\x20\xA4\x1B\xCC\xDD";
+
+        for full_aad in [false, true] {
+            let framed = dec.encrypt_buffered_frame(42, 48000, 0x11223344, [1, 2, 3, 4, 5, 6, 7, 8], aac_payload, full_aad);
+            let total = u16::from_be_bytes([framed[0], framed[1]]) as usize;
+            assert_eq!(total, framed.len());
+            let (seq, sample, plain) = dec.decrypt_buffered_packet(&framed[2..]).unwrap();
+            assert_eq!((seq, sample), (42, 48000));
+            assert_eq!(plain, aac_payload);
+        }
     }
 }

@@ -99,33 +99,46 @@ impl PairingStore {
         self.inner.lock().unwrap().controllers.len()
     }
 
+    fn persist_locked(inner: &PairingStoreInner) {
+        let Some(path) = inner.path.as_ref() else {
+            return;
+        };
+        let disk = StoredPairings {
+            controllers: inner
+                .controllers
+                .iter()
+                .map(|(k, v)| (k.clone(), encode_hex(v)))
+                .collect(),
+        };
+        if let Some(parent) = Path::new(path).parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if let Ok(bytes) = serde_json::to_vec_pretty(&disk) {
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, bytes).is_ok() {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+                }
+                let _ = std::fs::rename(&tmp, path);
+            }
+        }
+    }
+
+    /// Remove all paired iOS controllers from memory and disk so a fresh `/pair-setup` can proceed cleanly.
+    pub fn clear(&self) -> usize {
+        let mut inner = self.inner.lock().unwrap();
+        let removed = inner.controllers.len();
+        inner.controllers.clear();
+        Self::persist_locked(&inner);
+        removed
+    }
+
     pub fn save(&self, controller_id: String, ltpk: [u8; 32]) {
         let mut inner = self.inner.lock().unwrap();
         inner.controllers.insert(controller_id, ltpk);
-        if let Some(path) = inner.path.clone() {
-            let disk = StoredPairings {
-                controllers: inner
-                    .controllers
-                    .iter()
-                    .map(|(k, v)| (k.clone(), encode_hex(v)))
-                    .collect(),
-            };
-            drop(inner);
-            if let Some(parent) = Path::new(&path).parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            if let Ok(bytes) = serde_json::to_vec_pretty(&disk) {
-                let tmp = path.with_extension("json.tmp");
-                if std::fs::write(&tmp, bytes).is_ok() {
-                    #[cfg(unix)]
-                    {
-                        use std::os::unix::fs::PermissionsExt;
-                        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-                    }
-                    let _ = std::fs::rename(&tmp, &path);
-                }
-            }
-        }
+        Self::persist_locked(&inner);
     }
 }
 
@@ -508,5 +521,10 @@ mod tests {
         assert_eq!(find_tlv(&pv4_items, TLV_STATE).unwrap(), &[4]);
         assert!(find_tlv(&pv4_items, TLV_ERROR).is_err());
         assert_eq!(verifier.take_completed_shared_secret(), Some(shared));
+
+        // Verify clear() removes both in-memory and persisted pairings cleanly
+        assert_eq!(store.clear(), 1);
+        assert!(store.is_empty());
+        assert_eq!(store.lookup(&ctrl_id.accessory_id), None);
     }
 }

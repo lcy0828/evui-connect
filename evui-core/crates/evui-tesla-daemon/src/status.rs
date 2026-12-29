@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use evui_media_bus::SemanticKey;
+use evui_media_bus::{RouteGuidanceSnapshot, SemanticKey};
 use qrcodegen::{QrCode, QrCodeEcc};
 use serde::{Deserialize, Serialize};
 
@@ -27,6 +27,11 @@ pub struct CarPlayInfo {
     pub bt_mac: Option<String>,
     pub mfi_source: String,
     pub mfi_ready: bool,
+    pub hotspot_ready: bool,
+    pub ready: bool,
+    pub connected_phone: Option<String>,
+    pub held_back: bool,
+    pub paired_count: usize,
     pub stage: String,
     pub detail: String,
 }
@@ -35,12 +40,18 @@ pub struct CarPlayInfo {
 pub struct AppStatus {
     pub state: AppState,
     pub message: String,
+    pub projection_mode: &'static str,
+    pub auto_hotspot: bool,
     pub audio_mode: &'static str,
+    pub default_layout: &'static str,
+    pub carplay_scale: &'static str,
     pub hotspot: HotspotInfo,
     pub phone: PhoneInfo,
     pub page: Page,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub carplay: Option<CarPlayInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guidance: Option<RouteGuidanceSnapshot>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -90,7 +101,15 @@ pub enum Request {
     Forget(String),
     EnableCarplayBt,
     RestoreStockBt,
+    ReconnectCarplay,
+    ClearCarplayPairings,
     SetAudioMode(String),
+    SetProjectionMode(String),
+    SetHotspotEnabled(String),
+    SetShareCellular(String),
+    SetAutoHotspot(String),
+    SetDefaultLayout(String),
+    SetCarplayScale(String),
     Key(SemanticKey),
 }
 
@@ -105,6 +124,7 @@ impl Request {
             UiAction::Disconnect => Self::Disconnect,
             UiAction::Minimize => Self::Hide,
             UiAction::Restore => Self::Open,
+            UiAction::EnableHotspot => Self::SetHotspotEnabled("on".into()),
             UiAction::OpenBar | UiAction::CloseBar | UiAction::Key(_) | UiAction::SetLayout(_) | UiAction::AskDisconnect | UiAction::KnowSilence => return None,
         })
     }
@@ -156,26 +176,53 @@ pub struct HotspotInfo {
     message: String,
     /// The Wi-Fi code for the page to draw: rows of 0 and 1, one line per row, without the quiet border.
     qr: String,
+    /// Whether this daemon can toggle the car 5 GHz hotspot (either via standalone `evui.hotspot` or built-in SoftAP).
+    can_toggle: bool,
+    /// True when reusing standalone EvuiOS `evui.hotspot`.
+    external: bool,
+    /// Active cellular-sharing state when reported by standalone `evui.hotspot` (`None` when unavailable).
+    share_cellular: Option<bool>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct PhoneInfo {
     pub name: String,
     pub connected: bool,
+    pub protocol: &'static str,
+}
+
+impl HotspotInfo {
+    pub fn from_status(s: &HotspotStatus, can_toggle: bool, external: bool, share_cellular: Option<bool>) -> Self {
+        let base = |state| Self {
+            state,
+            ip: SOFTAP_IPV4.to_string(),
+            can_toggle,
+            external,
+            share_cellular,
+            ..Self::default()
+        };
+        match s {
+            HotspotStatus::Off => base("off"),
+            HotspotStatus::Starting => base("starting"),
+            HotspotStatus::Ready { ssid, passphrase, .. } => Self {
+                ssid: ssid.clone(),
+                passphrase: passphrase.clone(),
+                qr: qr_rows(ssid, passphrase),
+                ..base("ready")
+            },
+            HotspotStatus::Waiting(m) => Self { message: m.clone(), ..base("waiting") },
+            HotspotStatus::Unsupported(m) => Self {
+                message: m.clone(),
+                can_toggle: false,
+                ..base("failed")
+            },
+        }
+    }
 }
 
 impl From<&HotspotStatus> for HotspotInfo {
     fn from(s: &HotspotStatus) -> Self {
-        let base = |state| Self { state, ip: SOFTAP_IPV4.to_string(), ..Self::default() };
-        match s {
-            HotspotStatus::Off => base("off"),
-            HotspotStatus::Starting => base("starting"),
-            HotspotStatus::Ready { ssid, passphrase, .. } => {
-                Self { ssid: ssid.clone(), passphrase: passphrase.clone(), qr: qr_rows(ssid, passphrase), ..base("ready") }
-            }
-            HotspotStatus::Waiting(m) => Self { message: m.clone(), ..base("waiting") },
-            HotspotStatus::Unsupported(m) => Self { message: m.clone(), ..base("failed") },
-        }
+        Self::from_status(s, false, false, None)
     }
 }
 
@@ -239,6 +286,22 @@ mod tests {
         assert_eq!(requests.take(), Some(Request::EnableCarplayBt));
         std::fs::write(&path, r#"{"do":"restore_stock_bt"}"#).unwrap();
         assert_eq!(requests.take(), Some(Request::RestoreStockBt));
+        std::fs::write(&path, r#"{"do":"set_projection_mode","phone":"carplay"}"#).unwrap();
+        assert_eq!(requests.take(), Some(Request::SetProjectionMode("carplay".into())));
+        std::fs::write(&path, r#"{"do":"set_hotspot_enabled","phone":"on"}"#).unwrap();
+        assert_eq!(requests.take(), Some(Request::SetHotspotEnabled("on".into())));
+        std::fs::write(&path, r#"{"do":"set_auto_hotspot","phone":"off"}"#).unwrap();
+        assert_eq!(requests.take(), Some(Request::SetAutoHotspot("off".into())));
+        std::fs::write(&path, r#"{"do":"set_share_cellular","phone":"on"}"#).unwrap();
+        assert_eq!(requests.take(), Some(Request::SetShareCellular("on".into())));
+        std::fs::write(&path, r#"{"do":"set_default_layout","phone":"right_split"}"#).unwrap();
+        assert_eq!(requests.take(), Some(Request::SetDefaultLayout("right_split".into())));
+        std::fs::write(&path, r#"{"do":"set_carplay_scale","phone":"large"}"#).unwrap();
+        assert_eq!(requests.take(), Some(Request::SetCarplayScale("large".into())));
+        std::fs::write(&path, r#"{"do":"clear_carplay_pairings"}"#).unwrap();
+        assert_eq!(requests.take(), Some(Request::ClearCarplayPairings));
+        std::fs::write(&path, r#"{"do":"reconnect_carplay"}"#).unwrap();
+        assert_eq!(requests.take(), Some(Request::ReconnectCarplay));
         std::fs::write(&path, r#"{"do":"format"}"#).unwrap();
         assert_eq!(requests.take(), None);
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);

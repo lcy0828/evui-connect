@@ -20,8 +20,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::{Buf, BufMut, Bytes, BytesMut};
 use evui_media_bus::{
     AudioChannelRole, AudioCodecKind, AudioFrame, AudioStreamConfig, HeadunitViewportLayout,
-    MicCaptureRequest, MicFrame, NormalizedTouch, ProjectionSink, ProtocolKind, SemanticKey,
-    SessionLifecycle, VehicleTelemetry,
+    MicCaptureRequest, MicFrame, NormalizedTouch, PhoneCallState, ProjectionSink, ProtocolKind,
+    SemanticKey, SessionLifecycle, VehicleTelemetry,
 };
 use sha2::{Digest, Sha256};
 use thiserror::Error;
@@ -200,8 +200,216 @@ fn plist_u64(v: Option<&PlistValue>) -> Option<u64> {
     }
 }
 
+fn plist_i64(v: Option<&PlistValue>) -> Option<i64> {
+    match v {
+        Some(PlistValue::Int(n)) => Some(*n),
+        Some(PlistValue::Uint(n)) if *n <= i64::MAX as u64 => Some(*n as i64),
+        _ => None,
+    }
+}
+
+fn plist_f64(v: Option<&PlistValue>) -> Option<f64> {
+    match v {
+        Some(PlistValue::Real(f)) if f.is_finite() => Some(*f),
+        Some(PlistValue::Uint(n)) => Some(*n as f64),
+        Some(PlistValue::Int(n)) => Some(*n as f64),
+        _ => None,
+    }
+}
+
 fn plist_bool(v: Option<&PlistValue>) -> bool {
     matches!(v, Some(PlistValue::Bool(true)))
+}
+
+/// Tracks CarPlay resource ownership & app states for `POST /command` `changeModes` negotiation.
+#[derive(Clone, Debug)]
+struct CarPlayModeState {
+    /// Owner entity for `resourceID = 1` (Screen): `1` = Controller (iPhone), `2` = Accessory (Car).
+    screen_entity: u64,
+    /// Owner entity for `resourceID = 2` (MainAudio): `1` = Controller (iPhone), `2` = Accessory (Car).
+    main_audio_entity: u64,
+    /// `appStateID = 1` (`speechMode`): `-1` = None, `1` = Speaking, `2` = Recognizing.
+    speech_mode: i64,
+    speech_entity: u64,
+    /// `appStateID = 2` (`phoneCall`).
+    phone_call: bool,
+    /// `appStateID = 3` (`turnByTurn`).
+    turn_by_turn: bool,
+}
+
+impl Default for CarPlayModeState {
+    fn default() -> Self {
+        Self {
+            screen_entity: 1,
+            main_audio_entity: 1,
+            speech_mode: -1,
+            speech_entity: 1,
+            phone_call: false,
+            turn_by_turn: false,
+        }
+    }
+}
+
+impl CarPlayModeState {
+    /// Apply a `changeModes` command `params` dictionary and return whether `phoneCall` changed.
+    fn apply_change_modes(&mut self, params: &[(String, PlistValue)]) -> Option<bool> {
+        let prev_phone = self.phone_call;
+        if let Some(PlistValue::Array(resources)) = dict_find(params, "resources") {
+            for r in resources {
+                let PlistValue::Dict(d) = r else { continue };
+                let Some(rid) = plist_u64(dict_find(d, "resourceID")) else { continue };
+                let transfer = plist_u64(dict_find(d, "transferType")).unwrap_or(1);
+                // transferType 1 = Take, 2 = Untake, 3 = Borrow, 4 = Unborrow.
+                let new_entity = match transfer {
+                    1 | 3 => 1, // Controller (iPhone) owns or borrows resource
+                    2 | 4 => 2, // Returned to Accessory (Car)
+                    _ => continue,
+                };
+                match rid {
+                    1 => self.screen_entity = new_entity,
+                    2 => self.main_audio_entity = new_entity,
+                    _ => {}
+                }
+            }
+        }
+        if let Some(PlistValue::Array(states)) = dict_find(params, "appStates") {
+            for st in states {
+                let PlistValue::Dict(d) = st else { continue };
+                let Some(sid) = plist_u64(dict_find(d, "appStateID")) else { continue };
+                match sid {
+                    1 => {
+                        if let Some(sm) = plist_i64(dict_find(d, "speechMode")) {
+                            self.speech_mode = sm;
+                            self.speech_entity = if sm > 0 { 1 } else { 2 };
+                        } else if let Some(PlistValue::Bool(b)) = dict_find(d, "state") {
+                            self.speech_mode = if *b { 1 } else { -1 };
+                            self.speech_entity = if *b { 1 } else { 2 };
+                        }
+                    }
+                    2 => {
+                        if let Some(PlistValue::Bool(b)) = dict_find(d, "state") {
+                            self.phone_call = *b;
+                        }
+                    }
+                    3 => {
+                        if let Some(PlistValue::Bool(b)) = dict_find(d, "state") {
+                            self.turn_by_turn = *b;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        (self.phone_call != prev_phone).then_some(self.phone_call)
+    }
+
+    fn to_modes_plist(&self) -> PlistValue {
+        PlistValue::Dict(vec![
+            (
+                "resources".into(),
+                PlistValue::Array(vec![
+                    PlistValue::Dict(vec![
+                        ("resourceID".into(), PlistValue::Uint(1)),
+                        ("entity".into(), PlistValue::Uint(self.screen_entity)),
+                    ]),
+                    PlistValue::Dict(vec![
+                        ("resourceID".into(), PlistValue::Uint(2)),
+                        ("entity".into(), PlistValue::Uint(self.main_audio_entity)),
+                    ]),
+                ]),
+            ),
+            (
+                "appStates".into(),
+                PlistValue::Array(vec![
+                    PlistValue::Dict(vec![
+                        ("appStateID".into(), PlistValue::Uint(1)),
+                        ("entity".into(), PlistValue::Uint(self.speech_entity)),
+                        ("speechMode".into(), PlistValue::Int(self.speech_mode)),
+                    ]),
+                    PlistValue::Dict(vec![
+                        ("appStateID".into(), PlistValue::Uint(2)),
+                        ("entity".into(), PlistValue::Uint(if self.phone_call { 1 } else { 2 })),
+                        ("state".into(), PlistValue::Bool(self.phone_call)),
+                    ]),
+                    PlistValue::Dict(vec![
+                        ("appStateID".into(), PlistValue::Uint(3)),
+                        ("entity".into(), PlistValue::Uint(if self.turn_by_turn { 1 } else { 2 })),
+                        ("state".into(), PlistValue::Bool(self.turn_by_turn)),
+                    ]),
+                ]),
+            ),
+        ])
+    }
+}
+
+/// Handle a `POST /command` payload (`changeModes`, `duckAudio`, `unduckAudio`, `requestUI`, `forceKeyFrame`).
+fn handle_post_command(
+    body: &[u8],
+    mode_state: &mut CarPlayModeState,
+    event_tx: &mpsc::Sender<PlistValue>,
+    sink: &Arc<dyn ProjectionSink>,
+) -> Option<Bytes> {
+    let Ok(PlistValue::Dict(ref d)) = decode_bplist(body) else {
+        return None;
+    };
+    let Some(PlistValue::String(t)) = dict_find(d, "type") else {
+        return None;
+    };
+    let params = match dict_find(d, "params") {
+        Some(PlistValue::Dict(p)) => Some(p.as_slice()),
+        _ => None,
+    };
+    match t.as_str() {
+        "forceKeyFrame" => {
+            let _ = event_tx.try_send(build_force_keyframe_command());
+            None
+        }
+        "requestUI" => {
+            sink.on_request_home(ProtocolKind::CarPlay);
+            None
+        }
+        "changeModes" => {
+            if let Some(p) = params
+                && let Some(in_call) = mode_state.apply_change_modes(p)
+            {
+                sink.on_phone_call_state(
+                    ProtocolKind::CarPlay,
+                    if in_call { PhoneCallState::Active } else { PhoneCallState::None },
+                );
+            }
+            Some(encode_bplist(&PlistValue::Dict(vec![
+                ("status".into(), PlistValue::Int(0)),
+                ("modes".into(), mode_state.to_modes_plist()),
+            ])))
+        }
+        "duckAudio" => {
+            let ramp_ms = params
+                .and_then(|p| plist_u64(dict_find(p, "durationMs")))
+                .unwrap_or(250)
+                .clamp(20, 3000) as u16;
+            let vol = params
+                .and_then(|p| plist_f64(dict_find(p, "volume")))
+                .unwrap_or(0.22);
+            let gain_pct = if vol <= 1.0 {
+                (vol * 100.0).round() as i64
+            } else {
+                vol.round() as i64
+            }
+            .clamp(5, 80) as u8;
+            sink.on_audio_duck(ProtocolKind::CarPlay, gain_pct, ramp_ms);
+            None
+        }
+        "unduckAudio" => {
+            let ramp_ms = params
+                .and_then(|p| plist_u64(dict_find(p, "durationMs")))
+                .unwrap_or(350)
+                .clamp(20, 3000) as u16;
+            sink.on_audio_duck(ProtocolKind::CarPlay, 100, ramp_ms);
+            None
+        }
+        "disableBluetooth" => None,
+        _ => None,
+    }
 }
 
 async fn bind_tcp_in_range(bind_ip: IpAddr, range: Option<&RangeInclusive<u16>>) -> std::io::Result<TcpListener> {
@@ -267,6 +475,29 @@ fn parse_audio_format(bits: u64) -> (AudioCodecKind, u32, u8) {
     (AudioCodecKind::PcmS16Le, 48_000, 2)
 }
 
+fn parse_stream_audio_format(st_entries: &[(String, PlistValue)], default_bits: u64) -> (AudioCodecKind, u32, u8) {
+    if let Some(bits) = plist_u64(dict_find(st_entries, "audioFormat")).filter(|&b| b != 0) {
+        return parse_audio_format(bits);
+    }
+    if let Some(ct) = plist_u64(dict_find(st_entries, "ct")) {
+        let sr = plist_u64(dict_find(st_entries, "sr"))
+            .or_else(|| plist_u64(dict_find(st_entries, "sampleRate")))
+            .filter(|&r| (8_000..=96_000).contains(&r))
+            .map_or(44_100, |r| r as u32);
+        let ch = plist_u64(dict_find(st_entries, "ch"))
+            .or_else(|| plist_u64(dict_find(st_entries, "channels")))
+            .filter(|&c| (1..=2).contains(&c))
+            .map_or(2, |c| c as u8);
+        let codec = match ct {
+            4 | 8 => AudioCodecKind::AacLc,
+            16 | 32 => AudioCodecKind::Opus,
+            _ => AudioCodecKind::PcmS16Le,
+        };
+        return (codec, sr, ch);
+    }
+    parse_audio_format(default_bits)
+}
+
 fn handle_auth_setup(body: &[u8], mfi: Option<&dyn MfiAuthenticator>) -> Result<Bytes, ()> {
     // Request: [version:1 == 1][phone_x25519_pub:32]
     if body.len() != 33 || body[0] != 1 {
@@ -308,6 +539,33 @@ fn handle_auth_setup(body: &[u8], mfi: Option<&dyn MfiAuthenticator>) -> Result<
     Ok(out.freeze())
 }
 
+/// RAII wrapper guaranteeing spawned child tasks are aborted even if the parent RTSP session is aborted.
+struct AbortOnDrop(AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// Ensures stop flag, cabin mic, ducking gain, and session lifecycle always reset on any exit or Tokio abort.
+struct SessionCleanupGuard {
+    stop_flag: Arc<AtomicBool>,
+    had_mic: Arc<AtomicBool>,
+    sink: Arc<dyn ProjectionSink>,
+}
+
+impl Drop for SessionCleanupGuard {
+    fn drop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if self.had_mic.swap(false, Ordering::AcqRel) {
+            self.sink.on_mic_control(ProtocolKind::CarPlay, None);
+        }
+        self.sink.on_audio_duck(ProtocolKind::CarPlay, 100, 100);
+        self.sink.on_lifecycle(ProtocolKind::CarPlay, SessionLifecycle::Stopped);
+    }
+}
+
 struct ActiveStream {
     stream_type: u64,
     scid: u64,
@@ -315,7 +573,7 @@ struct ActiveStream {
     has_mic: bool,
     last_sample: Arc<AtomicU64>,
     last_ntp: Arc<AtomicU64>,
-    task: AbortHandle,
+    _task: AbortOnDrop,
 }
 
 struct MicUplinkState {
@@ -446,12 +704,19 @@ pub async fn run_carplay_rtsp_session_with_options(
 
     let (event_tx, event_rx_initial) = mpsc::channel::<PlistValue>(128);
     let mut event_rx_slot = Some(event_rx_initial);
-    let mut event_task: Option<AbortHandle> = None;
-    let mut ntp_task: Option<AbortHandle> = None;
-    let mut keepalive_task: Option<AbortHandle> = None;
+    let mut _event_task: Option<AbortOnDrop> = None;
+    let mut _ntp_task: Option<AbortOnDrop> = None;
+    let mut _keepalive_task: Option<AbortOnDrop> = None;
     let mut active_streams: Vec<ActiveStream> = Vec::new();
     let mut mic_uplink: Option<MicUplinkState> = None;
+    let mut mode_state = CarPlayModeState::default();
     let stop_flag = Arc::new(AtomicBool::new(false));
+    let had_mic = Arc::new(AtomicBool::new(false));
+    let _cleanup_guard = SessionCleanupGuard {
+        stop_flag: stop_flag.clone(),
+        had_mic: had_mic.clone(),
+        sink: sink.clone(),
+    };
     let mut touch_tracker = CarPlayTouchTracker::new(display_spec.width as u16, display_spec.height as u16);
 
     let res = 'session: loop {
@@ -598,13 +863,78 @@ pub async fn run_carplay_rtsp_session_with_options(
                                             has_mic: false,
                                             last_sample: Arc::new(AtomicU64::new(0)),
                                             last_ntp: Arc::new(AtomicU64::new(0)),
-                                            task: handle.abort_handle(),
+                                            _task: AbortOnDrop(handle.abort_handle()),
                                         });
                                         reply_streams.push(PlistValue::Dict(vec![
                                             ("type".into(), PlistValue::Uint(st_type)),
                                             ("dataPort".into(), PlistValue::Uint(u64::from(v_addr.port()))),
                                         ]));
-                                    } else if matches!(st_type, 100 | 101 | 102) && !display_spec.bluetooth_audio_passthrough {
+                                    } else if matches!(st_type, 102 | 103) && !display_spec.bluetooth_audio_passthrough {
+                                        // MainHighAudio (102) / BufferedAudio (103): listen on TCP (primary AirPlay 2 buffered
+                                        // media framing: 2-byte BE total length + 12B RTP + ciphertext + 16B tag + 8B nonce)
+                                        // AND best-effort UDP on the same port number so both iOS transport variants work cleanly.
+                                        let Ok(tcp_listener) = bind_tcp_in_range(bind_ip, options.port_range.as_ref()).await else {
+                                            continue;
+                                        };
+                                        let Ok(tcp_addr) = tcp_listener.local_addr() else { continue };
+                                        let data_port = tcp_addr.port();
+                                        let udp_fallback = UdpSocket::bind(SocketAddr::new(bind_ip, data_port)).await.ok();
+                                        let Ok(ctrl_sock) = bind_udp_in_range(bind_ip, options.port_range.as_ref()).await else {
+                                            continue;
+                                        };
+                                        let ctrl_port = ctrl_sock.local_addr().map_or(0, |a| a.port());
+                                        let audio_type = match dict_find(st_entries, "audioType") {
+                                            Some(PlistValue::String(s)) => Some(s.as_str()),
+                                            _ => None,
+                                        };
+                                        let (codec, sample_rate, channels) = parse_stream_audio_format(st_entries, 0x0080_0000);
+                                        let role = audio_role_for_stream(st_type, audio_type);
+                                        let dec = shared_secret.map(|sec| AirPlayAudioDecryptor::new(&sec, conn_id));
+                                        let sink_a = sink.clone();
+                                        let last_sample = Arc::new(AtomicU64::new(0));
+                                        let last_ntp = Arc::new(AtomicU64::new(0));
+                                        let ls = last_sample.clone();
+                                        let ln = last_ntp.clone();
+                                        sink_a.on_audio_config(AudioStreamConfig {
+                                            protocol: ProtocolKind::CarPlay,
+                                            role,
+                                            codec,
+                                            sample_rate,
+                                            channels,
+                                        });
+                                        let handle = tokio::spawn(run_buffered_audio_stream(
+                                            tcp_listener,
+                                            udp_fallback,
+                                            ctrl_sock,
+                                            dec,
+                                            role,
+                                            codec,
+                                            sample_rate,
+                                            channels,
+                                            sink_a,
+                                            ls,
+                                            ln,
+                                        ));
+                                        active_streams.push(ActiveStream {
+                                            stream_type: st_type,
+                                            scid: conn_id,
+                                            sample_rate,
+                                            has_mic: false,
+                                            last_sample,
+                                            last_ntp,
+                                            _task: AbortOnDrop(handle.abort_handle()),
+                                        });
+                                        let mut r = vec![
+                                            ("type".into(), PlistValue::Uint(st_type)),
+                                            ("dataPort".into(), PlistValue::Uint(u64::from(data_port))),
+                                            ("controlPort".into(), PlistValue::Uint(u64::from(ctrl_port))),
+                                            ("audioBufferSize".into(), PlistValue::Uint(4_194_304)),
+                                        ];
+                                        if conn_id != 0 {
+                                            r.push(("streamConnectionID".into(), PlistValue::Uint(conn_id)));
+                                        }
+                                        reply_streams.push(PlistValue::Dict(r));
+                                    } else if matches!(st_type, 100 | 101) && !display_spec.bluetooth_audio_passthrough {
                                         let Ok(data_sock) = bind_udp_in_range(bind_ip, options.port_range.as_ref()).await else {
                                             continue;
                                         };
@@ -652,6 +982,7 @@ pub async fn run_carplay_rtsp_session_with_options(
                                                 peer: SocketAddr::new(peer_ip, peer_port as u16),
                                                 encryptor: AirPlayAudioEncryptor::new(&sec, conn_id),
                                             });
+                                            had_mic.store(true, Ordering::Release);
                                             sink.on_mic_control(ProtocolKind::CarPlay, Some(mic_req));
                                             has_mic = true;
                                             tracing::info!(scid = conn_id, rate = mic_req.sample_rate, spf = mic_req.samples_per_frame, opus = mic_req.opus, "CarPlay cabin mic uplink armed");
@@ -688,7 +1019,7 @@ pub async fn run_carplay_rtsp_session_with_options(
                                             has_mic,
                                             last_sample,
                                             last_ntp,
-                                            task: handle.abort_handle(),
+                                            _task: AbortOnDrop(handle.abort_handle()),
                                         });
                                         reply_streams.push(PlistValue::Dict(vec![
                                             ("type".into(), PlistValue::Uint(st_type)),
@@ -721,7 +1052,7 @@ pub async fn run_carplay_rtsp_session_with_options(
                                             has_mic: false,
                                             last_sample: Arc::new(AtomicU64::new(0)),
                                             last_ntp: Arc::new(AtomicU64::new(0)),
-                                            task: handle.abort_handle(),
+                                            _task: AbortOnDrop(handle.abort_handle()),
                                         });
                                         let mut r = vec![
                                             ("type".into(), PlistValue::Uint(130)),
@@ -739,6 +1070,22 @@ pub async fn run_carplay_rtsp_session_with_options(
                                 ]));
                                 build_rtsp_response("200 OK", &req.cseq, Some("application/x-apple-binary-plist"), &[], &body)
                             } else {
+                                // Phase 1 SETUP: extract real iPhone device name if provided
+                                if let Some(PlistValue::Dict(ref e)) = parsed
+                                    && let Some(PlistValue::String(raw_name)) = dict_find(e, "name")
+                                {
+                                    let clean: String = raw_name
+                                        .chars()
+                                        .filter(|c| !c.is_control())
+                                        .take(40)
+                                        .collect::<String>()
+                                        .trim()
+                                        .to_owned();
+                                    if !clean.is_empty() {
+                                        sink.on_peer_name(ProtocolKind::CarPlay, clean);
+                                    }
+                                }
+
                                 // Phase 1 SETUP: encrypted reverse `eventPort`, UDP NTP `timingPort`, optional `keepAlivePort`
                                 let ev_port = if let Some(ev_rx) = event_rx_slot.take() {
                                     match bind_tcp_in_range(bind_ip, options.port_range.as_ref()).await {
@@ -747,7 +1094,7 @@ pub async fn run_carplay_rtsp_session_with_options(
                                             let secret = shared_secret;
                                             let stop = stop_flag.clone();
                                             let handle = tokio::spawn(run_event_channel(ev_listener, secret, ev_rx, stop));
-                                            event_task = Some(handle.abort_handle());
+                                            _event_task = Some(AbortOnDrop(handle.abort_handle()));
                                             p
                                         }
                                         Err(_) => 0,
@@ -756,12 +1103,12 @@ pub async fn run_carplay_rtsp_session_with_options(
                                     0
                                 };
 
-                                let timing_port = if ntp_task.is_none() {
+                                let timing_port = if _ntp_task.is_none() {
                                     match bind_udp_in_range(bind_ip, options.port_range.as_ref()).await {
                                         Ok(sock) => {
                                             let p = sock.local_addr().map_or(0, |a| a.port());
                                             let handle = tokio::spawn(run_ntp_responder(sock));
-                                            ntp_task = Some(handle.abort_handle());
+                                            _ntp_task = Some(AbortOnDrop(handle.abort_handle()));
                                             p
                                         }
                                         Err(_) => 0,
@@ -774,7 +1121,7 @@ pub async fn run_carplay_rtsp_session_with_options(
                                     Some(PlistValue::Dict(ref e)) => plist_bool(dict_find(e, "keepAliveLowPower")),
                                     _ => false,
                                 };
-                                let keepalive_port = if want_keepalive && keepalive_task.is_none() {
+                                let keepalive_port = if want_keepalive && _keepalive_task.is_none() {
                                     match bind_udp_in_range(bind_ip, options.port_range.as_ref()).await {
                                         Ok(sock) => {
                                             let p = sock.local_addr().map_or(0, |a| a.port());
@@ -782,7 +1129,7 @@ pub async fn run_carplay_rtsp_session_with_options(
                                                 let mut buf = [0u8; 512];
                                                 while sock.recv(&mut buf).await.is_ok() {}
                                             });
-                                            keepalive_task = Some(handle.abort_handle());
+                                            _keepalive_task = Some(AbortOnDrop(handle.abort_handle()));
                                             p
                                         }
                                         Err(_) => 0,
@@ -815,7 +1162,7 @@ pub async fn run_carplay_rtsp_session_with_options(
                         ("POST", p) if p.ends_with("/feedback") => {
                             let audio_entries: Vec<PlistValue> = active_streams
                                 .iter()
-                                .filter(|s| matches!(s.stream_type, 100 | 101 | 102))
+                                .filter(|s| matches!(s.stream_type, 100 | 101 | 102 | 103))
                                 .map(|s| {
                                     let mut d = vec![
                                         ("type".into(), PlistValue::Uint(s.stream_type)),
@@ -840,19 +1187,14 @@ pub async fn run_carplay_rtsp_session_with_options(
                             }
                         }
                         ("POST", p) if p.ends_with("/command") => {
-                            if let Ok(PlistValue::Dict(ref d)) = decode_bplist(&req.body)
-                                && let Some(PlistValue::String(t)) = dict_find(d, "type")
-                            {
-                                match t.as_str() {
-                                    "forceKeyFrame" => {
-                                        let _ = event_tx.try_send(build_force_keyframe_command());
-                                    }
-                                    "requestUI" => {
-                                        sink.on_request_home(ProtocolKind::CarPlay);
-                                    }
-                                    _ => {}
-                                }
+                            if let Some(body) = handle_post_command(&req.body, &mut mode_state, &event_tx, &sink) {
+                                build_rtsp_response("200 OK", &req.cseq, Some("application/x-apple-binary-plist"), &[], &body)
+                            } else {
+                                build_rtsp_response("200 OK", &req.cseq, None, &[], &[])
                             }
+                        }
+                        ("FLUSH", _) => {
+                            sink.on_audio_flush(ProtocolKind::CarPlay);
                             build_rtsp_response("200 OK", &req.cseq, None, &[], &[])
                         }
                         ("TEARDOWN", _) => {
@@ -876,10 +1218,13 @@ pub async fn run_carplay_rtsp_session_with_options(
                                         active_streams.retain(|s| {
                                             let hit = s.stream_type == st_type && (scid.is_none() || scid == Some(s.scid));
                                             if hit {
-                                                s.task.abort();
                                                 if s.has_mic && mic_uplink.as_ref().is_some_and(|m| m.scid == s.scid) {
                                                     mic_uplink = None;
+                                                    had_mic.store(false, Ordering::Release);
                                                     sink.on_mic_control(ProtocolKind::CarPlay, None);
+                                                }
+                                                if s.stream_type == 101 {
+                                                    sink.on_audio_duck(ProtocolKind::CarPlay, 100, 200);
                                                 }
                                             }
                                             !hit
@@ -921,24 +1266,99 @@ pub async fn run_carplay_rtsp_session_with_options(
         }
     };
 
-    stop_flag.store(true, Ordering::Relaxed);
-    if mic_uplink.take().is_some() {
-        sink.on_mic_control(ProtocolKind::CarPlay, None);
-    }
-    if let Some(h) = event_task {
-        h.abort();
-    }
-    if let Some(h) = ntp_task {
-        h.abort();
-    }
-    if let Some(h) = keepalive_task {
-        h.abort();
-    }
-    for s in active_streams {
-        s.task.abort();
-    }
-    sink.on_lifecycle(ProtocolKind::CarPlay, SessionLifecycle::Stopped);
+    drop(active_streams);
+    drop(_event_task);
+    drop(_ntp_task);
+    drop(_keepalive_task);
+    drop(_cleanup_guard);
     res
+}
+
+/// Pump CarPlay `type=102` (`MainHighAudio`) / `type=103` (`BufferedAudio`) over TCP (primary) or UDP fallback.
+#[allow(clippy::too_many_arguments)]
+async fn run_buffered_audio_stream(
+    tcp_listener: TcpListener,
+    udp_fallback: Option<UdpSocket>,
+    _ctrl_sock: UdpSocket,
+    dec: Option<AirPlayAudioDecryptor>,
+    role: AudioChannelRole,
+    codec: AudioCodecKind,
+    sample_rate: u32,
+    channels: u8,
+    sink: Arc<dyn ProjectionSink>,
+    last_sample: Arc<AtomicU64>,
+    last_ntp: Arc<AtomicU64>,
+) {
+    let mut udp_buf = [0u8; 4096];
+    let mut jitter = RtpJitterReorderBuffer::default();
+    loop {
+        tokio::select! {
+            accepted = tcp_listener.accept() => {
+                let Ok((mut sock, _)) = accepted else { return };
+                let _ = sock.set_nodelay(true);
+                let mut len_hdr = [0u8; 2];
+                while sock.read_exact(&mut len_hdr).await.is_ok() {
+                    let pkt_len = usize::from(u16::from_be_bytes(len_hdr));
+                    if pkt_len < 2 {
+                        // Malformed framing length: close this TCP stream to resync cleanly.
+                        break;
+                    }
+                    if pkt_len < 2 + 12 + 16 + 8 {
+                        // Drain tiny keepalive/sync frame cleanly.
+                        if pkt_len > 2 {
+                            let mut skip = vec![0u8; pkt_len - 2];
+                            if sock.read_exact(&mut skip).await.is_err() {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                    let mut body = vec![0u8; pkt_len - 2];
+                    if sock.read_exact(&mut body).await.is_err() {
+                        break;
+                    }
+                    let Some(ref d) = dec else { continue };
+                    let Ok((seq, sample, plain)) = d.decrypt_buffered_packet(&body) else { continue };
+                    last_sample.store(u64::from(sample), Ordering::Relaxed);
+                    last_ntp.store(ntp_now_u64(), Ordering::Relaxed);
+                    sink.on_audio_frame(AudioFrame {
+                        protocol: ProtocolKind::CarPlay,
+                        role,
+                        codec,
+                        sample_rate,
+                        channels,
+                        sequence: u32::from(seq),
+                        timestamp_us: (u64::from(sample) * 1_000_000) / u64::from(sample_rate.max(1)),
+                        payload: Bytes::from(plain),
+                    });
+                }
+            }
+            res = async {
+                match udp_fallback.as_ref() {
+                    Some(u) => u.recv(&mut udp_buf).await,
+                    None => std::future::pending().await,
+                }
+            } => {
+                let Ok(n) = res else { continue };
+                let Some(ref d) = dec else { continue };
+                let Ok((seq, sample, plain)) = d.decrypt_rtp(&udp_buf[..n]) else { continue };
+                for (ord_seq, ord_sample, ord_plain) in jitter.push(seq, sample, plain) {
+                    last_sample.store(u64::from(ord_sample), Ordering::Relaxed);
+                    last_ntp.store(ntp_now_u64(), Ordering::Relaxed);
+                    sink.on_audio_frame(AudioFrame {
+                        protocol: ProtocolKind::CarPlay,
+                        role,
+                        codec,
+                        sample_rate,
+                        channels,
+                        sequence: u32::from(ord_seq),
+                        timestamp_us: (u64::from(ord_sample) * 1_000_000) / u64::from(sample_rate.max(1)),
+                        payload: Bytes::from(ord_plain),
+                    });
+                }
+            }
+        }
+    }
 }
 
 async fn run_event_channel(
@@ -1055,5 +1475,163 @@ mod tests {
         assert_eq!(out.len(), 2);
         assert_eq!((out[0].0, out[0].1, &out[0].2[..]), (65535, 200, &[2][..]));
         assert_eq!((out[1].0, out[1].1, &out[1].2[..]), (0, 300, &[3][..]));
+    }
+
+    #[tokio::test]
+    async fn buffered_audio_type102_streams_aac_over_tcp_and_commands_duck_and_change_modes() {
+        use std::sync::Mutex;
+
+        #[derive(Default)]
+        struct CaptureSink {
+            frames: Mutex<Vec<AudioFrame>>,
+            ducks: Mutex<Vec<(u8, u16)>>,
+            calls: Mutex<Vec<PhoneCallState>>,
+        }
+        impl ProjectionSink for CaptureSink {
+            fn on_lifecycle(&self, _: ProtocolKind, _: SessionLifecycle) {}
+            fn on_video_config(&self, _: evui_media_bus::VideoStreamConfig) {}
+            fn on_video_frame(&self, _: evui_media_bus::EncodedVideoFrame) {}
+            fn on_audio_config(&self, _: AudioStreamConfig) {}
+            fn on_audio_frame(&self, frame: AudioFrame) {
+                self.frames.lock().unwrap().push(frame);
+            }
+            fn on_audio_duck(&self, _: ProtocolKind, gain_pct: u8, ramp_ms: u16) {
+                self.ducks.lock().unwrap().push((gain_pct, ramp_ms));
+            }
+            fn on_phone_call_state(&self, _: ProtocolKind, state: PhoneCallState) {
+                self.calls.lock().unwrap().push(state);
+            }
+        }
+
+        // 1. Verify TCP type=102 buffered audio decryption pipeline.
+        let secret = [0x77u8; 32];
+        let dec = AirPlayAudioDecryptor::new(&secret, 12345);
+        let tcp_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp_listener.local_addr().unwrap().port();
+        let ctrl_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let sink = Arc::new(CaptureSink::default());
+        let sink_dyn: Arc<dyn ProjectionSink> = sink.clone();
+        let ls = Arc::new(AtomicU64::new(0));
+        let ln = Arc::new(AtomicU64::new(0));
+
+        let task = tokio::spawn(run_buffered_audio_stream(
+            tcp_listener,
+            None,
+            ctrl_sock,
+            Some(dec.clone()),
+            AudioChannelRole::Media,
+            AudioCodecKind::AacLc,
+            48_000,
+            2,
+            sink_dyn.clone(),
+            ls.clone(),
+            ln.clone(),
+        ));
+
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        let framed = dec.encrypt_buffered_frame(7, 96000, 0xCAFEBABE, [9; 8], b"AACFRAME01", false);
+        client.write_all(&framed).await.unwrap();
+        client.flush().await.unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+        task.abort();
+
+        let got = sink.frames.lock().unwrap().clone();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].codec, AudioCodecKind::AacLc);
+        assert_eq!(got[0].sequence, 7);
+        assert_eq!(&got[0].payload[..], b"AACFRAME01");
+        assert_eq!(ls.load(Ordering::Relaxed), 96000);
+
+        // 2. Verify POST /command changeModes + duckAudio + unduckAudio.
+        let (ev_tx, _ev_rx) = mpsc::channel(4);
+        let mut mode_state = CarPlayModeState::default();
+        let change_body = encode_bplist(&PlistValue::Dict(vec![
+            ("type".into(), PlistValue::String("changeModes".into())),
+            (
+                "params".into(),
+                PlistValue::Dict(vec![
+                    (
+                        "resources".into(),
+                        PlistValue::Array(vec![PlistValue::Dict(vec![
+                            ("resourceID".into(), PlistValue::Uint(2)),
+                            ("transferType".into(), PlistValue::Uint(1)),
+                        ])]),
+                    ),
+                    (
+                        "appStates".into(),
+                        PlistValue::Array(vec![PlistValue::Dict(vec![
+                            ("appStateID".into(), PlistValue::Uint(2)),
+                            ("state".into(), PlistValue::Bool(true)),
+                        ])]),
+                    ),
+                ]),
+            ),
+        ]));
+        let reply = handle_post_command(&change_body, &mut mode_state, &ev_tx, &sink_dyn)
+            .expect("changeModes must return bplist");
+        let PlistValue::Dict(entries) = decode_bplist(&reply).unwrap() else {
+            panic!("expected dict");
+        };
+        assert_eq!(plist_i64(dict_find(&entries, "status")), Some(0));
+        assert!(dict_find(&entries, "modes").is_some());
+        assert_eq!(*sink.calls.lock().unwrap(), vec![PhoneCallState::Active]);
+
+        let duck_body = encode_bplist(&PlistValue::Dict(vec![
+            ("type".into(), PlistValue::String("duckAudio".into())),
+            (
+                "params".into(),
+                PlistValue::Dict(vec![
+                    ("durationMs".into(), PlistValue::Uint(200)),
+                    ("volume".into(), PlistValue::Real(0.25)),
+                ]),
+            ),
+        ]));
+        assert!(handle_post_command(&duck_body, &mut mode_state, &ev_tx, &sink_dyn).is_none());
+        let unduck_body = encode_bplist(&PlistValue::Dict(vec![
+            ("type".into(), PlistValue::String("unduckAudio".into())),
+            ("params".into(), PlistValue::Dict(vec![("durationMs".into(), PlistValue::Uint(300))])),
+        ]));
+        assert!(handle_post_command(&unduck_body, &mut mode_state, &ev_tx, &sink_dyn).is_none());
+        assert_eq!(*sink.ducks.lock().unwrap(), vec![(25, 200), (100, 300)]);
+
+        // 3. Verify `sr` + `ct` parsing (44.1 kHz AAC-LC) when `audioFormat` is omitted.
+        let ct_entries = vec![
+            ("ct".into(), PlistValue::Uint(4)),
+            ("sr".into(), PlistValue::Uint(44_100)),
+            ("ch".into(), PlistValue::Uint(2)),
+        ];
+        assert_eq!(parse_stream_audio_format(&ct_entries, 0x0080_0000), (AudioCodecKind::AacLc, 44_100, 2));
+
+        // 4. Verify RAII AbortOnDrop & SessionCleanupGuard clean up child tasks even on Tokio task abort.
+        let child_aborted = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let had_mic = Arc::new(AtomicBool::new(true));
+        let child_done_flag = child_aborted.clone();
+        let outer = tokio::spawn({
+            let stop = stop_flag.clone();
+            let mic = had_mic.clone();
+            let sink_c = sink_dyn.clone();
+            async move {
+                let _guard = SessionCleanupGuard { stop_flag: stop, had_mic: mic, sink: sink_c };
+                let child = tokio::spawn(async move {
+                    struct FlagOnDrop(Arc<AtomicBool>);
+                    impl Drop for FlagOnDrop {
+                        fn drop(&mut self) {
+                            self.0.store(true, Ordering::Release);
+                        }
+                    }
+                    let _f = FlagOnDrop(child_done_flag);
+                    std::future::pending::<()>().await;
+                });
+                let _holder = AbortOnDrop(child.abort_handle());
+                std::future::pending::<()>().await;
+            }
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        outer.abort();
+        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        assert!(stop_flag.load(Ordering::Acquire));
+        assert!(child_aborted.load(Ordering::Acquire));
+        assert!(!had_mic.load(Ordering::Acquire));
     }
 }

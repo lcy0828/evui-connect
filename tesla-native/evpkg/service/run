@@ -28,7 +28,7 @@ if [ -d /opt/games/usr/evuios/apps/evui.hotspot ] \
     || grep -q '"evui\.hotspot"' /opt/games/usr/evuios/local-repos/preinstalled.json 2>/dev/null; then
     hotspot_args=(--external-hotspot /run/evuios/hotspot/state.json)
 fi
-"$bin/evui-tesla-daemon" "${hotspot_args[@]}" --data-dir "$EVUIOS_DATA_DIR" --ipc-socket "$socket" \
+"$bin/evui-tesla-daemon" "${hotspot_args[@]}" --audio-mode cabin-pipewire --data-dir "$EVUIOS_DATA_DIR" --ipc-socket "$socket" \
     --status-file "$EVUIOS_RUNTIME_DIR/status.json" --request-file "$EVUIOS_DATA_DIR/files/request.json" &
 daemon=$!
 # 车机界面重启会带走上屏程序，守护进程和手机连接不受影响，所以只重开它。

@@ -192,13 +192,51 @@ public:
         const int channels = std::clamp<int>(flags & 0x03, 1, 2);
         const int rate = sample_rate >= 8000 && sample_rate <= 96000 ? int(sample_rate) : kOutRate;
         const bool is_prompt = (role == kNavigationTts || role == kVoicePrompt);
-        if (is_prompt) prompt_->push(codec, rate, channels, payload, len);
-        else media_->push(codec, rate, channels, payload, len);
+        if (is_prompt) {
+            prompt_duck_until_ms_.store(steady_ms() + 450, std::memory_order_relaxed);
+            prompt_->push(codec, rate, channels, payload, len);
+        } else {
+            media_->push(codec, rate, channels, payload, len);
+        }
+    }
+
+    /// Smoothly attenuate (`gain_pct` < 100) or restore (`gain_pct` == 100) the media channel
+    /// in response to CarPlay `duckAudio` / `unduckAudio` commands.
+    void set_media_duck(uint8_t gain_pct, uint16_t ramp_ms) {
+        const uint8_t clamped = std::clamp<uint8_t>(gain_pct, 5, 100);
+        explicit_duck_pct_.store(clamped, std::memory_order_relaxed);
+        duck_ramp_ms_.store(std::clamp<uint16_t>(ramp_ms, 20, 3000), std::memory_order_relaxed);
+    }
+
+    /// Clear queued buffered media audio immediately (e.g. RTSP FLUSH on track skip/seek)
+    /// without cutting off an in-progress navigation prompt.
+    void flush_media() {
+        if (media_) media_->reset_stream();
     }
 
     void stop_all() {
+        explicit_duck_pct_.store(100, std::memory_order_relaxed);
+        prompt_duck_until_ms_.store(0, std::memory_order_relaxed);
         if (media_) media_->reset_stream();
         if (prompt_) prompt_->reset_stream();
+    }
+
+    static int64_t steady_ms() {
+        return std::chrono::duration_cast<std::chrono::milliseconds>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+
+    float target_media_gain() const {
+        float g = float(explicit_duck_pct_.load(std::memory_order_relaxed)) / 100.0f;
+        if (steady_ms() < prompt_duck_until_ms_.load(std::memory_order_relaxed)) {
+            g = std::min(g, 0.25f);
+        }
+        return std::clamp(g, 0.05f, 1.0f);
+    }
+
+    uint16_t duck_ramp_ms() const {
+        return duck_ramp_ms_.load(std::memory_order_relaxed);
     }
 
     static void ensure_pipewire_env() {
@@ -318,6 +356,9 @@ private:
         }
 
         void push(uint8_t codec, int rate, int channels, const uint8_t* data, size_t len) {
+            if (reset_decoder_.exchange(false, std::memory_order_acq_rel)) {
+                flush_decoders();
+            }
             std::vector<int16_t> stereo48;
             if (!decode_to_stereo48(codec, rate, channels, data, len, stereo48) || stereo48.empty()) return;
             std::lock_guard<std::mutex> lock(mu_);
@@ -332,6 +373,7 @@ private:
         }
 
         void reset_stream() {
+            reset_decoder_.store(true, std::memory_order_release);
             std::lock_guard<std::mutex> lock(mu_);
             reset_ = true;
             queue_.clear();
@@ -340,6 +382,11 @@ private:
         }
 
     private:
+        void flush_decoders() {
+            if (aac_ctx_) avcodec_flush_buffers(aac_ctx_);
+            if (opus_dec_) opus_decoder_ctl(opus_dec_, OPUS_RESET_STATE);
+            if (swr_) swr_free(&swr_);
+        }
         void cleanup_decoders() {
             if (opus_dec_) {
                 opus_decoder_destroy(opus_dec_);
@@ -457,14 +504,21 @@ private:
                 if (av_new_packet(aac_pkt_, int(len)) < 0) return false;
                 std::memcpy(aac_pkt_->data, data, len);
                 if (avcodec_send_packet(aac_ctx_, aac_pkt_) < 0) return false;
-                if (avcodec_receive_frame(aac_ctx_, aac_frame_) < 0) return false;
-                return resample_to_stereo48(
-                    static_cast<AVSampleFormat>(aac_frame_->format),
-                    aac_frame_->sample_rate > 0 ? aac_frame_->sample_rate : rate,
-                    aac_frame_->ch_layout.nb_channels > 0 ? aac_frame_->ch_layout.nb_channels : ch,
-                    const_cast<const uint8_t* const*>(aac_frame_->extended_data),
-                    aac_frame_->nb_samples,
-                    out);
+                out.clear();
+                std::vector<int16_t> chunk;
+                while (avcodec_receive_frame(aac_ctx_, aac_frame_) == 0) {
+                    chunk.clear();
+                    if (resample_to_stereo48(
+                            static_cast<AVSampleFormat>(aac_frame_->format),
+                            aac_frame_->sample_rate > 0 ? aac_frame_->sample_rate : rate,
+                            aac_frame_->ch_layout.nb_channels > 0 ? aac_frame_->ch_layout.nb_channels : ch,
+                            const_cast<const uint8_t* const*>(aac_frame_->extended_data),
+                            aac_frame_->nb_samples,
+                            chunk)) {
+                        out.insert(out.end(), chunk.begin(), chunk.end());
+                    }
+                }
+                return !out.empty();
             }
             return false;
         }
@@ -495,6 +549,7 @@ private:
                     if (reset_) {
                         reset_ = false;
                         prebuffer = true;
+                        current_gain_ = owner_->target_media_gain();
                         do_close = true;
                     } else if (!queue_.empty()) {
                         if (prebuffer) {
@@ -533,6 +588,9 @@ private:
                     }
                     block.resize(frames);
                 }
+                if (!is_prompt_) {
+                    apply_smooth_duck(block, pcm.channels);
+                }
                 if (pcm.write(block, stop_write) < 0) {
                     pcm.close();
                     prebuffer = true;
@@ -541,8 +599,33 @@ private:
             pcm.close();
         }
 
+        void apply_smooth_duck(std::vector<int16_t>& block, int ch) {
+            const float target = owner_->target_media_gain();
+            if (current_gain_ >= 0.999f && target >= 0.999f) {
+                current_gain_ = 1.0f;
+                return;
+            }
+            const float ramp_frames = std::max(1.0f, float(kOutRate) * float(owner_->duck_ramp_ms()) / 1000.0f);
+            const float step = 1.0f / ramp_frames;
+            const size_t frames = block.size() / size_t(std::max(ch, 1));
+            for (size_t f = 0; f < frames; ++f) {
+                if (current_gain_ < target) {
+                    current_gain_ = std::min(target, current_gain_ + step);
+                } else if (current_gain_ > target) {
+                    current_gain_ = std::max(target, current_gain_ - step);
+                }
+                for (int c = 0; c < ch; ++c) {
+                    const size_t idx = f * size_t(ch) + size_t(c);
+                    const int v = int(float(block[idx]) * current_gain_);
+                    block[idx] = int16_t(std::clamp(v, -32768, 32767));
+                }
+            }
+        }
+
         TeslaAudioEngine* owner_;
         bool is_prompt_;
+        float current_gain_ = 1.0f;
+        std::atomic<bool> reset_decoder_{false};
         std::mutex mu_;
         std::condition_variable cv_;
         std::deque<std::vector<int16_t>> queue_;
@@ -566,6 +649,9 @@ private:
     };
 
     AudiodRoute route_;
+    std::atomic<uint8_t> explicit_duck_pct_{100};
+    std::atomic<uint16_t> duck_ramp_ms_{250};
+    std::atomic<int64_t> prompt_duck_until_ms_{0};
     std::unique_ptr<Channel> media_;
     std::unique_ptr<Channel> prompt_;
 };
