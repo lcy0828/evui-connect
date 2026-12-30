@@ -30,7 +30,7 @@
 | `evui-core/crates/evui-media-bus` | 音视频帧总线、H.264/HEVC Annex-B 注入与会话状态机 |
 | `evui-core/crates/evui-tesla-daemon` | 车机端主守护进程（静态 `x86_64-unknown-linux-musl`） |
 | `tesla-native/presenter` | C++20 VA-API → X11 硬件解码展示器与 PipeWire/ALSA 音频/车内麦克风引擎（`evui-tesla-presenter`） |
-| `tesla-native/qtcar-plugin` | QtCar 原生视图插件与 ABI 校验工具 |
+| `tesla-native/include` | 车机视口几何定义与画面比例裁剪无依赖头文件 |
 | `tesla-native/evpkg` | EvuiOS `evui.connect` 应用包清单、前端页面与服务启动脚本 |
 | `tesla-native/scripts` | 交叉编译、`.evpkg` 目录构建与实车辅助脚本 |
 

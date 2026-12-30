@@ -6,7 +6,7 @@
 //! - `hub`: decides which phone projects, reconnects, and drives the on-screen guide.
 //! - `vehicle`: reads gear and cameras, and decides where the window may be.
 //! - `session`: input routing and media intake of the one running session.
-//! - `fanout`: Unix socket to `evui-tesla-presenter` (video, UI) and the optional `libEvuiQtCarView.so`.
+//! - `fanout`: Unix socket to `evui-tesla-presenter` (decoupled video, audio, audio control, and dirty-band UI).
 
 mod carplay_bt;
 mod evuios_feed;
@@ -250,7 +250,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut terminate = signal(SignalKind::terminate())?;
 
     std::fs::create_dir_all(&opts.data_dir)?;
-    let store = DeviceStore::open(&opts.data_dir);
+    let mut store = DeviceStore::open(&opts.data_dir);
+    store.enable_async_flush();
     let carplay_identity =
         AccessoryIdentity::load_or_create(&opts.data_dir.join("carplay_identity.key"), "58:55:CA:1A:EE:01")?;
     let carplay_pairings = PairingStore::open(opts.data_dir.join("carplay_pairings.json"));
@@ -370,7 +371,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         wheel_state_rx,
     ));
     let (car_tx, car) = watch::channel(None);
-    tokio::spawn(vehicle::watch_car(car_tx, feed_rx));
+    let (car_poll_tx, car_poll_rx) = watch::channel(false);
+    tokio::spawn(vehicle::watch_car(car_tx, feed_rx, car_poll_rx));
     let (switch_to_phone, switches) = mpsc::unbounded_channel();
     tokio::spawn(vehicle::switch_to_phone(switches));
     let (pause_native_tx, pause_native_rx) = mpsc::unbounded_channel();
@@ -383,6 +385,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         hotspot_control,
         external_hotspot: is_external_hotspot,
         car,
+        car_poll_active: Some(car_poll_tx),
         switch_to_phone,
         pause_native_media: Some(pause_native_tx),
         carplay_identity,
@@ -715,7 +718,7 @@ mod e2e_tests {
         let kgx = (&k_val * &gx) % &n_mod;
         let base = if b_pub >= kgx { (&b_pub - &kgx) % &n_mod } else { (&n_mod + &b_pub - &kgx) % &n_mod };
         let s_val = base.modpow(&(&a_priv + &u_val * &x_val), &n_mod);
-        let srp_key = sha512(&pad384(&s_val));
+        let srp_key = sha512(&s_val.to_bytes_be());
         let hn = Sha512::digest(srp_n_bytes());
         let hg = Sha512::digest([5u8]);
         let mut hng = [0u8; 64];

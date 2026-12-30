@@ -1,0 +1,880 @@
+//! Decides which phone projects, reconnects when the link drops, and what the driver sees meanwhile.
+//!
+//! All decisions happen on one task, so there is never more than one session drawing on the screen.
+//! Disk I/O (`status.json`, `request.json`, `page.json`, `receiver.json`) runs on non-blocking background workers.
+
+mod input_actions;
+mod typing_audio;
+mod views;
+
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::ops::RangeInclusive;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::time::Duration;
+
+use evui_carlife::{CarLifeError, CarLifeFormat, run_wireless_carlife_session};
+use evui_carplay::airplay_info::EnhancedCarPlayDisplaySpec;
+use evui_carplay::crypto::AccessoryIdentity;
+use evui_carplay::mfi::MfiAuthenticator;
+use evui_carplay::pairing::PairingStore;
+use evui_carplay::rtsp::{CarPlayRtspOptions, CarPlaySessionCommand, run_carplay_rtsp_session_with_options};
+use evui_media_bus::{
+    HeadunitViewportLayout, LinkHealth, PhoneCallState, ProtocolKind, RouteGuidanceSnapshot,
+    SessionLifecycle, VehicleGear, VehicleStateSnapshot, VehicleTelemetry,
+};
+use evui_proto::{
+    EvuiClientCommand, EvuiProtoError, EvuiSessionConfig, EvuiSessionEnd, now_epoch_ms,
+    run_evui_session,
+};
+use tokio::net::TcpStream;
+use tokio::sync::{mpsc, watch};
+use tokio::task::AbortHandle;
+use tokio::time::Instant;
+
+use crate::AudioRoutingPolicy;
+use crate::carplay_bt::{CarPlayBtControl, CarPlayBtStatus};
+use crate::evuios_feed::WheelControlState;
+use crate::fanout::{ClientEvent, Fanout};
+use crate::keyboard::{Key, Keyboard, KeyboardView, Stage};
+use crate::link_scan::{FoundPhone, Scan};
+use crate::session::{Router, SessionCommands, SessionEnd, SessionEvent, SessionId, SessionSink};
+use crate::softap::{HotspotControl, HotspotStatus};
+use crate::status::{Request, RequestFile, StatusFile};
+use crate::store::{DeviceStore, RememberedPhone};
+use crate::trouble::Trouble;
+use crate::ui::{EdgeView, FullView, OverlayView, Silence, Switch, UiAction};
+use crate::vehicle::{CarReading, Source, decide};
+
+/// A phone out of sight this long has left the car; the next time it appears it may connect by itself again.
+const PHONE_LEFT_AFTER: Duration = Duration::from_secs(20);
+/// A phone takes a while to join the car's Bluetooth after getting in.
+const SILENCE_SETTLES: Duration = Duration::from_millis(if cfg!(test) { 700 } else { 10_000 });
+/// The driver has just started something and hears nothing. Shorter pauses are the car changing its source by itself.
+const OTHER_SOURCE_SETTLES: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 3000 });
+/// The car's media view opens first, and the answer is read every 0.8 seconds.
+const SWITCH_TAKES: Duration = Duration::from_millis(if cfg!(test) { 600 } else { 5000 });
+const SWITCH_DONE_SHOWN: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 2500 });
+const SILENCE_SHOWN: Duration = Duration::from_millis(if cfg!(test) { 1000 } else { 12_000 });
+const BAR_TIMEOUT: Duration = Duration::from_secs(6);
+/// What the grip is for. It covers little, so it stays while the driver gets going with the phone.
+const HINT_SHOWN: Duration = Duration::from_millis(if cfg!(test) { 1000 } else { 12_000 });
+/// Trouble is spelled out this long while the projection is put away, then the tab is small again.
+const TROUBLE_NOTICE: Duration = Duration::from_secs(8);
+/// The tab's label has been read by then, and what the tab covers belongs to the car.
+const TAB_SETTLES: Duration = Duration::from_millis(if cfg!(test) { 1500 } else { 6000 });
+/// A connected phone normally sends its picture within two seconds.
+const PICTURE_OVERDUE: Duration = Duration::from_millis(if cfg!(test) { 700 } else { 8000 });
+/// From this try on, about four seconds after the link broke, the driver is told what to check.
+const STRUGGLING_FROM: usize = 3;
+/// After the car made the window smaller, full width comes back only once things have settled. Parking goes back and
+/// forth between gears, and each change makes the phone lay out its apps again.
+const FULL_WIDTH_AFTER: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 5000 });
+const RETRY_DELAYS: [Duration; 6] = [
+    Duration::from_millis(500),
+    Duration::from_secs(1),
+    Duration::from_secs(2),
+    Duration::from_secs(4),
+    Duration::from_secs(8),
+    Duration::from_secs(15),
+];
+
+/// Apps drop the focus for a moment while they swap one field for another.
+const EDITOR_GONE_AFTER: Duration = Duration::from_millis(200);
+/// Results are under the keyboard; apps that leave it open after a search would hide them.
+const SEARCH_DONE_AFTER: Duration = Duration::from_millis(800);
+/// Clearing a field that takes no typing yet falls back to key presses, which would eat what follows at once.
+const CLEARED_AFTER: Duration = Duration::from_millis(120);
+const DELETE_REPEATS_AFTER: Duration = Duration::from_millis(400);
+const DELETE_REPEATS_EVERY: Duration = Duration::from_millis(70);
+/// Keep steering-wheel volume targeted to navigation audio briefly after the last prompt frame.
+const PROMPT_VOLUME_HOLD: Duration = Duration::from_millis(1200);
+
+const TAB_IDLE: &str = "EVUI";
+const TAB_PROJECTING: &str = "投屏中";
+const TAB_NO_PICTURE: &str = "无画面";
+const TAB_STOPPED: &str = "已停止";
+const TAB_FAILED: &str = "未连上";
+
+pub struct HubConfig {
+    pub hotspot: watch::Receiver<HotspotStatus>,
+    pub hotspot_share_cellular: watch::Receiver<Option<bool>>,
+    pub hotspot_control: Option<mpsc::UnboundedSender<HotspotControl>>,
+    pub external_hotspot: bool,
+    pub car: watch::Receiver<Option<CarReading>>,
+    /// Adaptive D-Bus polling tier control (`true` = 150ms active poll, `false` = 1500ms idle standby).
+    pub car_poll_active: Option<watch::Sender<bool>>,
+    /// Makes the car play the phone.
+    pub switch_to_phone: mpsc::UnboundedSender<()>,
+    /// Optional non-toggling native Tesla media pause channel (used when cabin media plays over native audio).
+    pub pause_native_media: Option<mpsc::UnboundedSender<()>>,
+    pub carplay_identity: AccessoryIdentity,
+    pub carplay_pairings: PairingStore,
+    pub carplay_mfi: Option<Arc<dyn MfiAuthenticator>>,
+    pub carplay_bt_mac: watch::Receiver<Option<String>>,
+    pub carplay_bt_status: watch::Receiver<CarPlayBtStatus>,
+    pub carplay_bt_control: mpsc::UnboundedSender<CarPlayBtControl>,
+    pub carplay_enabled: watch::Sender<bool>,
+    pub carplay_airplay_active: Arc<AtomicBool>,
+    pub carplay_port_range: Option<RangeInclusive<u16>>,
+    pub audio_policy: AudioRoutingPolicy,
+    pub status_file: Option<StatusFile>,
+    /// Taps on the EvuiOS page; without it there is no page.
+    pub requests: Option<RequestFile>,
+    /// Optional steering-wheel state sync to EvuiOS (voice capture, call state, nav prompt volume).
+    pub wheel_state: Option<watch::Sender<WheelControlState>>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Phase {
+    Connecting,
+    Approval,
+    WaitingPicture,
+    Playing,
+}
+
+struct Active {
+    id: SessionId,
+    phone: FoundPhone,
+    phase: Phase,
+    /// Since when it has been in this phase, or in this trouble.
+    since: Instant,
+    trouble: Option<Trouble>,
+    picture_since_ms: Option<u64>,
+    task: AbortHandle,
+    was_playing: bool,
+    /// It leaves its sound to a browser.
+    muted: bool,
+    link: LinkHealth,
+}
+
+impl Active {
+    fn enter(&mut self, phase: Phase) {
+        if self.phase != phase {
+            self.phase = phase;
+            self.since = Instant::now();
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Closing {
+    ByPhone,
+    Searched,
+}
+
+struct Retry {
+    attempts: usize,
+    had_picture: bool,
+    at: Instant,
+}
+
+struct Failure {
+    device_id: String,
+    name: String,
+    trouble: Trouble,
+    at: Instant,
+}
+
+pub struct Hub {
+    cfg: HubConfig,
+    store: DeviceStore,
+    fanout: Arc<Fanout>,
+    router: Arc<Router>,
+    busy: watch::Sender<bool>,
+    session_tx: mpsc::UnboundedSender<(SessionId, SessionEvent)>,
+    session_rx: Option<mpsc::UnboundedReceiver<(SessionId, SessionEvent)>>,
+    next_id: SessionId,
+    has_page: bool,
+
+    phones: Vec<FoundPhone>,
+    joined: bool,
+    last_seen: HashMap<String, Instant>,
+    /// Phones that must not be connected without a tap: declined, disconnected, or given up on.
+    held_back: HashSet<String>,
+    retries: HashMap<String, Retry>,
+    active: Option<Active>,
+    failure: Option<Failure>,
+
+    vehicle: VehicleStateSnapshot,
+    telemetry_tx: watch::Sender<VehicleTelemetry>,
+    phone_state: PhoneCallState,
+    guidance: Option<RouteGuidanceSnapshot>,
+    prompt_until: Option<Instant>,
+    cabin_audio_live: Arc<AtomicBool>,
+    last_native_pause_at: Option<Instant>,
+    full_width_at: Option<Instant>,
+    /// The presenter sees the screen of a phone held upright.
+    upright: bool,
+    was_slim: bool,
+    /// EvuiOS shows our page right now.
+    page_open: bool,
+    window: (u16, u16),
+    minimized: bool,
+    /// What the wide tab said last, and since when.
+    tab_label: Option<(&'static str, Instant)>,
+    shown_window: Option<bytes::Bytes>,
+    bar_until: Option<Instant>,
+    hint_until: Option<Instant>,
+    asked_disconnect: bool,
+    silence_since: Option<(Silence, Instant)>,
+    silence_until: Option<Instant>,
+    /// How far the car has got with playing the phone, and until when that is shown.
+    switch: Option<(Switch, Instant)>,
+    /// Said once per ride, however often the link drops.
+    silence_told: Option<(String, Silence)>,
+
+    keyboard: Option<Keyboard>,
+    /// When the keyboard goes away unless the phone wants it again.
+    keyboard_closes: Option<(Instant, Closing)>,
+    delete_again: Option<Instant>,
+    /// The stage of listening, whether words came already, and when it has lasted too long.
+    listening: Option<(Stage, bool, Instant)>,
+
+    // Each with whether it was drawn for the night.
+    shown_full: Option<(FullView, (u16, u16), bool)>,
+    shown_overlay: Option<(OverlayView, bool)>,
+    shown_edge: Option<(EdgeView, bool)>,
+    full_hits: Vec<(tiny_skia::Rect, UiAction)>,
+    shown_keyboard: Option<(KeyboardView, bool)>,
+    overlay_hits: Vec<(tiny_skia::Rect, UiAction)>,
+    edge_hits: Vec<(tiny_skia::Rect, UiAction)>,
+    keyboard_hits: Vec<(tiny_skia::Rect, UiAction)>,
+}
+
+impl Hub {
+    pub fn new(
+        cfg: HubConfig,
+        store: DeviceStore,
+        fanout: Arc<Fanout>,
+        router: Arc<Router>,
+        busy: watch::Sender<bool>,
+    ) -> Self {
+        let (session_tx, session_rx) = mpsc::unbounded_channel();
+        let (telemetry_tx, _) = watch::channel(VehicleTelemetry::default());
+        let has_page = cfg.requests.is_some();
+        cfg.carplay_enabled.send_replace(store.projection_mode().allows_carplay());
+        if store.auto_hotspot()
+            && let Some(tx) = &cfg.hotspot_control
+        {
+            let _ = tx.send(HotspotControl::SetEnabled(true));
+        }
+        let initial_cabin = match store.cabin_audio() {
+            Some(v) => v,
+            None => cfg.audio_policy == AudioRoutingPolicy::CabinPipeWire,
+        };
+        Self {
+            cfg,
+            store,
+            fanout,
+            router,
+            busy,
+            session_tx,
+            session_rx: Some(session_rx),
+            next_id: 1,
+            has_page,
+            phones: Vec::new(),
+            joined: false,
+            last_seen: HashMap::new(),
+            held_back: HashSet::new(),
+            retries: HashMap::new(),
+            active: None,
+            failure: None,
+            vehicle: decide(None, HeadunitViewportLayout::FullWidth),
+            telemetry_tx,
+            phone_state: PhoneCallState::None,
+            guidance: None,
+            prompt_until: None,
+            cabin_audio_live: Arc::new(AtomicBool::new(initial_cabin)),
+            last_native_pause_at: None,
+            full_width_at: None,
+            upright: false,
+            was_slim: false,
+            page_open: false,
+            window: (1920, 1040),
+            // The app may start with the car; it must not cover the screen before there is something to see.
+            minimized: true,
+            tab_label: None,
+            shown_window: None,
+            bar_until: None,
+            hint_until: None,
+            asked_disconnect: false,
+            silence_since: None,
+            silence_until: None,
+            switch: None,
+            silence_told: None,
+            keyboard: None,
+            keyboard_closes: None,
+            delete_again: None,
+            listening: None,
+            shown_full: None,
+            shown_overlay: None,
+            shown_edge: None,
+            full_hits: Vec::new(),
+            shown_keyboard: None,
+            overlay_hits: Vec::new(),
+            edge_hits: Vec::new(),
+            keyboard_hits: Vec::new(),
+        }
+    }
+
+    pub async fn run(
+        mut self,
+        mut phones: mpsc::Receiver<Scan>,
+        mut clients: mpsc::UnboundedReceiver<ClientEvent>,
+        mut carplay: mpsc::Receiver<(TcpStream, SocketAddr)>,
+    ) {
+        let mut sessions = self.session_rx.take().expect("run is called once");
+        let mut hotspot = self.cfg.hotspot.clone();
+        let mut hotspot_share = self.cfg.hotspot_share_cellular.clone();
+        let mut bt_status = self.cfg.carplay_bt_status.clone();
+        let mut car = self.cfg.car.clone();
+        let (mut req_rx, mut page_open_rx) = match self.cfg.requests.take() {
+            Some(rf) => {
+                let (rx, open) = rf.spawn_poller();
+                self.page_open = *open.borrow();
+                (Some(rx), Some(open))
+            }
+            None => (None, None),
+        };
+        self.apply_car();
+        self.sync_car_poll_tier();
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            let typing_due = [
+                self.keyboard_closes.map(|(at, _)| at),
+                self.delete_again,
+                self.listening.as_ref().map(|l| l.2),
+            ]
+            .into_iter()
+            .flatten()
+            .min();
+            tokio::select! {
+                Some(ev) = clients.recv() => self.on_client(ev),
+                Some((id, ev)) = sessions.recv() => self.on_session(id, ev),
+                Some(found) = phones.recv() => self.on_phones(found),
+                Some((sock, peer)) = carplay.recv() => self.on_carplay(sock, peer),
+                Some(req) = async {
+                    match &mut req_rx {
+                        Some(rx) => rx.recv().await,
+                        None => std::future::pending::<Option<Request>>().await,
+                    }
+                } => self.on_request(req),
+                Ok(()) = async {
+                    match &mut page_open_rx {
+                        Some(rx) => rx.changed().await,
+                        None => std::future::pending::<Result<(), watch::error::RecvError>>().await,
+                    }
+                } => {
+                    if let Some(rx) = &mut page_open_rx {
+                        self.page_open = *rx.borrow_and_update();
+                    }
+                }
+                Ok(()) = hotspot.changed() => {}
+                Ok(()) = hotspot_share.changed() => {}
+                Ok(()) = bt_status.changed() => {}
+                Ok(()) = car.changed() => self.apply_car(),
+                _ = tick.tick() => self.on_tick(),
+                () = tokio::time::sleep_until(typing_due.unwrap_or_else(Instant::now)), if typing_due.is_some() => self.on_typing_due(),
+            }
+            self.refresh_screen();
+            self.sync_car_poll_tier();
+        }
+    }
+
+    fn sync_car_poll_tier(&self) {
+        if let Some(tx) = &self.cfg.car_poll_active {
+            let want_fast = self.active.is_some() || !self.minimized || self.page_open;
+            tx.send_if_modified(|cur| {
+                let changed = *cur != want_fast;
+                *cur = want_fast;
+                changed
+            });
+        }
+    }
+
+    // ---- phones and sessions -------------------------------------------------------------------------------------
+
+    fn on_phones(&mut self, found: Scan) {
+        if self.active.is_some() {
+            return; // A scan that started before the session did.
+        }
+        let now = Instant::now();
+        for p in &found.phones {
+            self.last_seen.insert(p.device_id.clone(), now);
+        }
+        self.phones = found.phones;
+        self.joined = found.joined;
+        self.connect_automatically();
+    }
+
+    fn on_tick(&mut self) {
+        // Repeated on purpose: the presenter hides the window when this stops coming.
+        if let Some(place) = &self.shown_window {
+            self.fanout.presenter_layout.send_replace(Some(place.clone()));
+        }
+        self.apply_car();
+        self.watch_switch();
+        self.watch_silence();
+        let now = Instant::now();
+        if self.bar_until.take_if(|t| now >= *t).is_some() {
+            self.asked_disconnect = false;
+        }
+        self.hint_until.take_if(|t| now >= *t);
+        if self.prompt_until.take_if(|t| now >= *t).is_some() {
+            self.sync_wheel_state();
+        }
+        if self.active.is_none() {
+            let last_seen = &self.last_seen;
+            let gone = |id: &String| last_seen.get(id).is_none_or(|t| now - *t > PHONE_LEFT_AFTER);
+            self.held_back.retain(|id| !gone(id));
+            self.retries.retain(|id, _| !gone(id));
+            self.silence_told.take_if(|(id, _)| gone(id));
+            // A phone that ended casting is always gone soon after; that must not take the explanation with it.
+            if self.failure.as_ref().is_some_and(|f| !f.trouble.ended_casting() && gone(&f.device_id)) {
+                self.failure = None;
+            }
+            self.connect_automatically();
+        }
+    }
+
+    fn connect_automatically(&mut self) {
+        // Without the gear the window is hidden, and nobody would see what the phone was asked to confirm.
+        if self.active.is_some() || self.vehicle.gear == VehicleGear::Unknown {
+            return;
+        }
+        let now = Instant::now();
+        let mode = self.store.projection_mode();
+        let ready = |p: &&FoundPhone| {
+            p.casting_enabled
+                && mode.allows_phone(p.protocol)
+                && !self.held_back.contains(&p.device_id)
+                && self.retries.get(&p.device_id).is_none_or(|r| now >= r.at)
+        };
+        let known = self
+            .store
+            .phones()
+            .iter()
+            .find_map(|k| self.phones.iter().filter(ready).find(|p| p.device_id == k.device_id));
+        // With several strangers around, picking one would pop a request on the wrong phone.
+        let pick = known.or_else(|| {
+            let mut strangers = self.phones.iter().filter(ready);
+            // A failure on screen also stays until it is dismissed; only a paired phone may replace it.
+            strangers.next().filter(|_| {
+                strangers.next().is_none() && self.failure.as_ref().is_none_or(|f| f.trouble.ended_casting())
+            })
+        });
+        if let Some(phone) = pick.cloned() {
+            self.start(phone);
+        }
+    }
+
+    fn start(&mut self, phone: FoundPhone) {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.failure = None;
+        self.held_back.remove(&phone.device_id);
+        let sink = Arc::new(SessionSink {
+            id,
+            router: self.router.clone(),
+            fanout: self.fanout.clone(),
+            events: self.session_tx.clone(),
+            cabin_audio_live: self.cabin_audio_live.clone(),
+            showed_picture: AtomicBool::new(false),
+            last_prompt_notify_ms: AtomicU64::new(0),
+            last_media_notify_ms: AtomicU64::new(0),
+        });
+        tokio::task::spawn_blocking(crate::pinyin::warm_up);
+        let events = self.session_tx.clone();
+        let viewport = self
+            .vehicle
+            .layout
+            .dimensions()
+            .or(HeadunitViewportLayout::FullWidth.dimensions())
+            .expect("full width has a size");
+        let ip = phone.ip;
+        tracing::info!(id, %ip, protocol = ?phone.protocol, "starting session");
+        let task = match phone.protocol {
+            ProtocolKind::CarLife => {
+                let (tx, rx) = mpsc::channel(256);
+                self.router.activate(id, SessionCommands::CarLife(tx));
+                tokio::spawn(async move {
+                    let fmt = CarLifeFormat { width: viewport.0, height: viewport.1, fps: 60 };
+                    let end = match run_wireless_carlife_session(IpAddr::V4(ip), fmt, sink, rx).await {
+                        Ok(()) => SessionEnd::LocalRequest,
+                        Err(CarLifeError::Incompatible(why)) => SessionEnd::Unsupported(why.to_owned()),
+                        Err(e) => SessionEnd::LinkLost(e.to_string()),
+                    };
+                    let _ = events.send((id, SessionEvent::Ended(end)));
+                })
+            }
+            _ => {
+                let (tx, rx) = mpsc::channel(256);
+                let _ = tx.try_send(EvuiClientCommand::SetDarkMode(self.vehicle.dark_mode));
+                self.router.activate(id, SessionCommands::Evui(tx));
+                let cfg = EvuiSessionConfig {
+                    ws_url: format!("ws://{ip}:{}/ws/signal", phone.signal_port),
+                    client_id: self.store.client_id().to_owned(),
+                    client_name: "Tesla 车机".to_owned(),
+                    remembered_token: self.store.token_for(&phone.device_id).map(str::to_owned),
+                    initial_viewport: viewport,
+                    clock_offset_ms: phone.clock_offset_ms,
+                };
+                tokio::spawn(async move {
+                    let tokens = events.clone();
+                    let on_token = move |t| drop(tokens.send((id, SessionEvent::Token(t))));
+                    let end = match run_evui_session(cfg, sink, rx, on_token).await {
+                        Ok(EvuiSessionEnd::LocalRequest) => SessionEnd::LocalRequest,
+                        Ok(EvuiSessionEnd::EndedByPhone) => SessionEnd::EndedByPhone,
+                        Ok(EvuiSessionEnd::LinkLost) => SessionEnd::LinkLost("closed by the phone".to_owned()),
+                        Err(EvuiProtoError::PairingRejected { reason, trust_revoked }) => {
+                            SessionEnd::Rejected { reason, trust_revoked }
+                        }
+                        Err(e) => SessionEnd::LinkLost(e.to_string()),
+                    };
+                    let _ = events.send((id, SessionEvent::Ended(end)));
+                })
+            }
+        };
+        self.active = Some(Active {
+            id,
+            phone,
+            phase: Phase::Connecting,
+            since: Instant::now(),
+            trouble: None,
+            picture_since_ms: None,
+            task: task.abort_handle(),
+            was_playing: false,
+            muted: false,
+            link: LinkHealth::Good,
+        });
+        let _ = self.busy.send(true);
+        self.sync_wheel_state();
+    }
+
+    fn on_carplay(&mut self, sock: TcpStream, peer: SocketAddr) {
+        if !self.store.projection_mode().allows_carplay() {
+            tracing::info!(%peer, mode = self.store.projection_mode().as_str(), "CarPlay paused by selected projection mode");
+            return;
+        }
+        if self.active.is_some() {
+            tracing::warn!(%peer, "another session is running; CarPlay connection refused");
+            return;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.failure = None;
+        self.cfg.carplay_airplay_active.store(true, Ordering::Release);
+        let (tx, rx) = mpsc::channel(256);
+        let _ = tx.try_send(CarPlaySessionCommand::SetDarkMode(self.vehicle.dark_mode));
+        self.router.activate(id, SessionCommands::CarPlay(tx));
+        let audio_policy = self.effective_audio_policy();
+        let cabin_audio = audio_policy == AudioRoutingPolicy::CabinPipeWire;
+        self.cabin_audio_live.store(cabin_audio, Ordering::Release);
+        let sink = Arc::new(SessionSink {
+            id,
+            router: self.router.clone(),
+            fanout: self.fanout.clone(),
+            events: self.session_tx.clone(),
+            cabin_audio_live: self.cabin_audio_live.clone(),
+            showed_picture: AtomicBool::new(false),
+            last_prompt_notify_ms: AtomicU64::new(0),
+            last_media_notify_ms: AtomicU64::new(0),
+        });
+        let right_hand_drive = self.cfg.car.borrow().as_ref().is_some_and(|r| r.right_hand_drive);
+        let (width_mm, height_mm) = self.store.carplay_scale().physical_mm();
+        let spec = EnhancedCarPlayDisplaySpec {
+            device_id: self.cfg.carplay_identity.device_id.clone(),
+            pi: self.cfg.carplay_identity.accessory_id.clone(),
+            pk_hex: Some(self.cfg.carplay_identity.public_key_hex()),
+            bt_mac: self.cfg.carplay_bt_mac.borrow().clone(),
+            width_mm,
+            height_mm,
+            bluetooth_audio_passthrough: !cabin_audio,
+            supports_microphone: cabin_audio,
+            right_hand_drive,
+            initial_layout: self.vehicle.layout,
+            parked_video_enabled: self.vehicle.parked_video_allowed(),
+            ..EnhancedCarPlayDisplaySpec::default()
+        };
+        let options = CarPlayRtspOptions {
+            pairings: self.cfg.carplay_pairings.clone(),
+            mfi: self.cfg.carplay_mfi.clone(),
+            port_range: self.cfg.carplay_port_range.clone(),
+            require_paired_controller: true,
+            telemetry: Some(self.telemetry_tx.subscribe()),
+        };
+        let identity = self.cfg.carplay_identity.clone();
+        let local = sock.local_addr().map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |a| a.ip());
+        let events = self.session_tx.clone();
+        let airplay_flag = self.cfg.carplay_airplay_active.clone();
+        let task = tokio::spawn(async move {
+            let end = match run_carplay_rtsp_session_with_options(sock, local, identity, spec, options, sink, rx).await {
+                Ok(()) => SessionEnd::EndedByPhone,
+                Err(e) => SessionEnd::LinkLost(e.to_string()),
+            };
+            airplay_flag.store(false, Ordering::Release);
+            let _ = events.send((id, SessionEvent::Ended(end)));
+        });
+        let initial_name = self
+            .cfg
+            .carplay_bt_status
+            .borrow()
+            .connected_phone
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "iPhone (CarPlay)".to_owned());
+        let phone = FoundPhone {
+            ip: match peer.ip() {
+                IpAddr::V4(ip) => ip,
+                IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+            },
+            protocol: ProtocolKind::CarPlay,
+            device_id: format!("carplay-{}", peer.ip()),
+            name: initial_name,
+            signal_port: 0,
+            casting_enabled: true,
+            clock_offset_ms: 0,
+        };
+        self.active = Some(Active {
+            id,
+            phone,
+            phase: Phase::Connecting,
+            since: Instant::now(),
+            trouble: None,
+            picture_since_ms: None,
+            task: task.abort_handle(),
+            was_playing: false,
+            muted: false,
+            link: LinkHealth::Good,
+        });
+        let _ = self.busy.send(true);
+        self.sync_wheel_state();
+    }
+
+    fn on_session(&mut self, id: SessionId, event: SessionEvent) {
+        let Some(active) = self.active.as_mut().filter(|a| a.id == id) else { return };
+        match event {
+            SessionEvent::Lifecycle(SessionLifecycle::Pairing) => active.enter(Phase::Approval),
+            SessionEvent::Lifecycle(SessionLifecycle::Streaming) => {
+                if active.phase != Phase::Playing {
+                    active.enter(Phase::WaitingPicture);
+                }
+            }
+            SessionEvent::Lifecycle(_) => {}
+            SessionEvent::Notice(notice) => {
+                // The phone says the picture stopped (screen closed, membership lapsed): show why instead of a frozen
+                // frame. The next keyframe brings the picture back.
+                let trouble = notice.as_deref().map(Trouble::from_phone);
+                if trouble.is_some() && active.phase == Phase::Playing {
+                    active.enter(Phase::WaitingPicture);
+                }
+                if trouble != active.trouble {
+                    active.trouble = trouble;
+                    active.since = Instant::now();
+                }
+            }
+            SessionEvent::PhoneMuted(muted) => active.muted = muted,
+            SessionEvent::Link(link) => active.link = link,
+            SessionEvent::Editor(editor) => self.on_editor(editor),
+            SessionEvent::Speech(speech) => {
+                if let Some(k) = &mut self.keyboard {
+                    let commands = k.on_speech(speech);
+                    self.typed(Key::Speak, commands);
+                }
+            }
+            SessionEvent::FirstPicture => {
+                // A frame still in the pipe when the phone said it was stopping is not the picture coming back.
+                if active.trouble.as_ref().is_some_and(Trouble::ended_casting) {
+                    return;
+                }
+                active.enter(Phase::Playing);
+                active.picture_since_ms.get_or_insert_with(now_epoch_ms);
+                active.trouble = None;
+                // A link that was only interrupted leaves the window as the driver put it.
+                let interrupted = self.retries.remove(&active.phone.device_id).is_some();
+                if !std::mem::replace(&mut active.was_playing, true) && !interrupted {
+                    self.minimized = false;
+                    if !self.store.knows_controls() {
+                        self.hint_until = Some(Instant::now() + HINT_SHOWN);
+                    }
+                }
+            }
+            SessionEvent::Token(token) => {
+                let phone = RememberedPhone {
+                    device_id: active.phone.device_id.clone(),
+                    name: active.phone.name.clone(),
+                    token,
+                    last_connected_ms: now_epoch_ms(),
+                };
+                self.store.remember(phone);
+            }
+            SessionEvent::RequestHome => self.on_action(UiAction::Minimize),
+            SessionEvent::MicControl(req) => {
+                self.fanout.set_mic_capture(req);
+            }
+            SessionEvent::PhoneCallState(state) => {
+                if self.phone_state != state {
+                    self.phone_state = state;
+                    self.sync_wheel_state();
+                }
+            }
+            SessionEvent::PromptAudio => {
+                let was_playing = self.prompt_until.is_some();
+                self.prompt_until = Some(Instant::now() + PROMPT_VOLUME_HOLD);
+                if !was_playing {
+                    self.sync_wheel_state();
+                }
+            }
+            SessionEvent::MediaAudio => {
+                let sound = self.sound();
+                if self.effective_audio_policy() == AudioRoutingPolicy::CabinPipeWire
+                    && sound.source == Source::Other
+                    && sound.native_playing
+                    && self
+                        .last_native_pause_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(6))
+                {
+                    self.last_native_pause_at = Some(Instant::now());
+                    if let Some(tx) = &self.cfg.pause_native_media {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            SessionEvent::AudioDuck { gain_pct, ramp_ms } => {
+                self.fanout.set_audio_duck(gain_pct, ramp_ms);
+            }
+            SessionEvent::AudioFlush => {
+                self.fanout.flush_audio();
+            }
+            SessionEvent::PeerName(name) => {
+                if !name.is_empty() {
+                    active.phone.name = name;
+                }
+            }
+            SessionEvent::RouteGuidance(guidance) => {
+                self.guidance = guidance;
+            }
+            SessionEvent::Ended(end) => self.on_ended(end),
+        }
+    }
+
+    fn on_ended(&mut self, end: SessionEnd) {
+        let Some(active) = self.active.take() else { return };
+        tracing::info!(id = active.id, ?end, "session ended");
+        self.release_session();
+        let FoundPhone { device_id, name, .. } = active.phone;
+        self.last_seen.insert(device_id.clone(), Instant::now());
+        let give_up = |hub: &mut Self, trouble: Trouble| {
+            hub.held_back.insert(device_id.clone());
+            hub.retries.remove(&device_id);
+            hub.failure = Some(Failure {
+                device_id: device_id.clone(),
+                name: name.clone(),
+                trouble,
+                at: Instant::now(),
+            });
+        };
+        match end {
+            SessionEnd::LocalRequest | SessionEnd::EndedByPhone => {
+                self.held_back.insert(device_id);
+            }
+            SessionEnd::Rejected { reason, trust_revoked } => {
+                if trust_revoked {
+                    self.store.forget(&device_id);
+                }
+                give_up(self, if trust_revoked { Trouble::Forgotten } else { Trouble::from_phone(&reason) });
+            }
+            SessionEnd::Unsupported(_) => give_up(self, Trouble::CarLifeUnsupported),
+            SessionEnd::LinkLost(_) => {
+                if let Some(trouble) = active.trouble.filter(Trouble::ended_casting) {
+                    // Started again on the phone, it connects by itself: that is what the driver wants then. The last
+                    // scan is older than this and still lists it as ready.
+                    self.phones.retain(|p| p.device_id != device_id);
+                    self.retries.remove(&device_id);
+                    if trouble != Trouble::Stopped {
+                        self.failure = Some(Failure { device_id, name, trouble, at: Instant::now() });
+                    }
+                    return;
+                }
+                // An unanswered request is a decision for the driver, not a glitch to retry on the phone's screen.
+                if active.phase == Phase::Approval {
+                    return give_up(self, Trouble::Unanswered);
+                }
+                let (attempts, had_picture) = self
+                    .retries
+                    .get(&device_id)
+                    .map_or((0, false), |r| (r.attempts, r.had_picture));
+                let had_picture = had_picture || active.was_playing;
+                match RETRY_DELAYS.get(attempts) {
+                    Some(delay) => {
+                        let at = Instant::now() + *delay;
+                        self.retries.insert(device_id, Retry { attempts: attempts + 1, had_picture, at });
+                    }
+                    None if had_picture => give_up(self, Trouble::Lost),
+                    None => give_up(
+                        self,
+                        Trouble::Silent(match active.phone.protocol {
+                            ProtocolKind::Evui => Some("EVUI"),
+                            ProtocolKind::CarLife => Some("CarLife"),
+                            ProtocolKind::CarPlay => None,
+                        }),
+                    ),
+                }
+            }
+        }
+    }
+
+    fn sync_wheel_state(&self) {
+        if let Some(tx) = &self.cfg.wheel_state {
+            let next = WheelControlState {
+                voice_capture: self.active.is_some(),
+                phone_state: if self.active.is_some() { self.phone_state } else { PhoneCallState::None },
+                prompt_playing: self.active.is_some() && self.prompt_until.is_some(),
+            };
+            tx.send_if_modified(|cur| {
+                let diff = *cur != next;
+                *cur = next;
+                diff
+            });
+        }
+    }
+
+    fn release_session(&mut self) {
+        self.cfg.carplay_airplay_active.store(false, Ordering::Release);
+        self.router.deactivate();
+        self.fanout.stop_audio();
+        self.fanout.clear_video();
+        self.bar_until = None;
+        self.asked_disconnect = false;
+        self.hint_until = None;
+        self.phone_state = PhoneCallState::None;
+        self.guidance = None;
+        self.prompt_until = None;
+        self.close_keyboard();
+        let _ = self.busy.send(false);
+        self.sync_wheel_state();
+    }
+
+    /// Ends the session now, even if the phone no longer answers.
+    fn disconnect(&mut self) {
+        let was_carplay = self
+            .active
+            .as_ref()
+            .is_some_and(|a| a.phone.protocol == ProtocolKind::CarPlay);
+        self.router.disconnect();
+        if let Some(active) = &self.active {
+            let task = active.task.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(400)).await;
+                task.abort();
+            });
+            self.on_ended(SessionEnd::LocalRequest);
+        }
+        if was_carplay {
+            let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::HoldBack);
+        }
+    }
+}

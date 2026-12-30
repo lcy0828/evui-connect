@@ -145,12 +145,60 @@ struct PageSeen {
 }
 
 /// EvuiOS lets the page write files into the app's data directory, and moves them into place whole.
+#[derive(Clone)]
 pub struct RequestFile(PathBuf);
 
 impl RequestFile {
     pub fn new(path: PathBuf) -> Self {
         let _ = std::fs::remove_file(&path); // Tapped before a restart; nobody waits for it any more.
         Self(path)
+    }
+
+    /// Spawns a non-blocking background watcher on `spawn_blocking` so `Hub`'s main event loop never performs
+    /// synchronous filesystem syscalls when polling `request.json` and `page.json`.
+    pub fn spawn_poller(
+        self,
+    ) -> (
+        tokio::sync::mpsc::UnboundedReceiver<Request>,
+        tokio::sync::watch::Receiver<bool>,
+    ) {
+        let (req_tx, req_rx) = tokio::sync::mpsc::unbounded_channel();
+        let initial_open = self.page_is_open();
+        let (open_tx, open_rx) = tokio::sync::watch::channel(initial_open);
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(Duration::from_millis(120));
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tick.tick().await;
+                if req_tx.is_closed() {
+                    return;
+                }
+                let rf = self.clone();
+                let Ok((is_open, taken)) = tokio::task::spawn_blocking(move || {
+                    let is_open = rf.page_is_open();
+                    let mut items = Vec::new();
+                    while let Some(r) = rf.take() {
+                        items.push(r);
+                    }
+                    (is_open, items)
+                })
+                .await
+                else {
+                    return;
+                };
+                open_tx.send_if_modified(|cur| {
+                    let changed = *cur != is_open;
+                    *cur = is_open;
+                    changed
+                });
+                for req in taken {
+                    if req_tx.send(req).is_err() {
+                        return;
+                    }
+                }
+            }
+        });
+        (req_rx, open_rx)
     }
 
     /// Whether the driver has the page in front of them. It says so once a minute, as it may go without a goodbye.
@@ -240,21 +288,46 @@ fn qr_rows(ssid: &str, passphrase: &str) -> String {
 }
 
 /// Writes only what changed. The file holds the hotspot password, so nobody but root may read it.
+///
+/// Inside a Tokio runtime, updates are coalesced over a non-blocking `watch` channel and flushed on a background
+/// `spawn_blocking` worker so storage latency never stalls the `Hub` event loop.
 pub struct StatusFile {
     path: PathBuf,
     written: Option<AppStatus>,
+    async_tx: Option<tokio::sync::watch::Sender<Option<AppStatus>>>,
 }
 
 impl StatusFile {
     pub fn new(path: PathBuf) -> Self {
-        Self { path, written: None }
+        let async_tx = tokio::runtime::Handle::try_current().ok().map(|handle| {
+            let (tx, mut rx) = tokio::sync::watch::channel::<Option<AppStatus>>(None);
+            let worker_path = path.clone();
+            handle.spawn(async move {
+                while rx.changed().await.is_ok() {
+                    let next = rx.borrow_and_update().clone();
+                    if let Some(status) = next {
+                        let p = worker_path.clone();
+                        let _ = tokio::task::spawn_blocking(move || {
+                            if let Err(e) = write(&p, &status) {
+                                tracing::warn!("status file {}: {e}", p.display());
+                            }
+                        })
+                        .await;
+                    }
+                }
+            });
+            tx
+        });
+        Self { path, written: None, async_tx }
     }
 
     pub fn update(&mut self, status: AppStatus) {
         if self.written.as_ref() == Some(&status) {
             return;
         }
-        if let Err(e) = write(&self.path, &status) {
+        if let Some(tx) = &self.async_tx {
+            tx.send_replace(Some(status.clone()));
+        } else if let Err(e) = write(&self.path, &status) {
             tracing::warn!("status file {}: {e}", self.path.display());
         }
         self.written = Some(status);

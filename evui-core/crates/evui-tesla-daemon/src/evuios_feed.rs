@@ -22,7 +22,7 @@ use tokio::net::UnixStream;
 use tokio::sync::{mpsc, watch};
 
 use crate::fanout::ClientEvent;
-use crate::ipc::{IpcRole, PresenterInboundEvent};
+use crate::ipc::PresenterInboundEvent;
 
 pub const DEFAULT_EVUIOS_VEHICLE_FEED: &str = "/run/evuios/vehicle-feed.sock";
 const RECONNECT_DELAY: Duration = Duration::from_secs(2);
@@ -216,7 +216,6 @@ async fn serve_connection(
                         FeedEvent::SteeringKey { key } => {
                             if let Some(sem) = map_steering_key(&key) {
                                 let _ = clients_tx.send(ClientEvent::Input(
-                                    IpcRole::VehiclePlugin,
                                     PresenterInboundEvent::Key(sem),
                                 ));
                             }
@@ -276,7 +275,7 @@ mod tests {
         .unwrap();
         for expected in [SemanticKey::VoiceLongAssistant, SemanticKey::CallAccept, SemanticKey::CallReject] {
             let ev = tokio::time::timeout(Duration::from_secs(2), clients_rx.recv()).await.unwrap().unwrap();
-            assert!(matches!(ev, ClientEvent::Input(IpcRole::VehiclePlugin, PresenterInboundEvent::Key(k)) if k == expected));
+            assert!(matches!(ev, ClientEvent::Input(PresenterInboundEvent::Key(k)) if k == expected));
         }
 
         // WheelControlState update -> wheel_state command sent to EvuiOS

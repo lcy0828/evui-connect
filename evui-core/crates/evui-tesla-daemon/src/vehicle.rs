@@ -8,17 +8,21 @@ use std::time::Duration;
 
 use evui_media_bus::{HeadunitViewportLayout, VehicleGear, VehicleStateSnapshot, VehicleTelemetry};
 use tokio::sync::{mpsc, watch};
-use tokio::time::{Instant, MissedTickBehavior, interval, timeout};
+use tokio::time::{Instant, timeout};
 use zbus::Connection;
 
 use crate::evuios_feed::EvuiOsFeedState;
 
 const SERVICE: &str = "com.tesla.Debug";
 const PATH: &str = "/Debug";
-const POLL: Duration = Duration::from_millis(150);
+/// Active safety & speed-heartbeat poll rate while projecting, visible on screen, or viewing the app page.
+const FAST_POLL: Duration = Duration::from_millis(150);
+/// Low-overhead standby poll rate when no session is active and the projection window is minimized/hidden.
+const IDLE_POLL: Duration = Duration::from_millis(1500);
 const ANSWER_TIMEOUT: Duration = Duration::from_millis(500);
 /// Bridges single lost answers without flicker.
 const TRUST_FOR: Duration = Duration::from_millis(1000);
+const IDLE_TRUST_FOR: Duration = Duration::from_millis(3500);
 /// Speed heartbeat fail-safe: if speed telemetry is missing/stale for > 1 s while driving,
 /// full-width / side-cluster modes MUST yield back to `RightSplit` so the native Tesla cluster is exposed.
 const SPEED_STALE_AFTER: Duration = Duration::from_secs(1);
@@ -163,9 +167,15 @@ pub fn decide(reading: Option<&CarReading>, preferred: HeadunitViewportLayout) -
 }
 
 /// Runs for the life of the daemon. `None` means the gear is not known right now.
-pub async fn watch_car(out: watch::Sender<Option<CarReading>>, mut feed: watch::Receiver<EvuiOsFeedState>) {
-    let mut tick = interval(POLL);
-    tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+///
+/// Automatically scales between [`FAST_POLL`] (`150 ms` full safety + speed heartbeat while `active_poll` is `true`)
+/// and [`IDLE_POLL`] (`1500 ms` minimal gear/theme check while idle in the background, cutting D-Bus RPC load by >95%).
+/// Wakes in `0 ms` for an immediate full poll whenever `active_poll` transitions from `false` to `true`.
+pub async fn watch_car(
+    out: watch::Sender<Option<CarReading>>,
+    mut feed: watch::Receiver<EvuiOsFeedState>,
+    mut active_poll: watch::Receiver<bool>,
+) {
     let mut bus = None;
     let mut slow = Slow {
         hands_on_warning: false,
@@ -179,16 +189,29 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>, mut feed: watch::
         sound: Sound::default(),
         telemetry: VehicleTelemetry::default(),
     };
-    let mut round = 0;
+    let mut round = 0u32;
     let mut answered = Instant::now();
     let mut last_dbus_speed_at: Option<Instant> = None;
     let mut last_feed_speed_at: Option<Instant> = None;
     let mut reported = false;
     let mut last_dbus_reading: Option<CarReading> = None;
+    let mut next_due = Instant::now();
     let fresh_within = |ts: Option<Instant>| ts.is_some_and(|t| t.elapsed() < SPEED_STALE_AFTER);
     loop {
+        let mut fast = *active_poll.borrow_and_update();
         let feed_woke = tokio::select! {
-            _ = tick.tick() => false,
+            () = tokio::time::sleep_until(next_due) => false,
+            Ok(()) = active_poll.changed() => {
+                fast = *active_poll.borrow_and_update();
+                if fast {
+                    // Wake immediately into a full slow + fast D-Bus poll when entering active projection/UI.
+                    round = 0;
+                    false
+                } else {
+                    next_due = Instant::now() + IDLE_POLL;
+                    continue;
+                }
+            }
             Ok(()) = feed.changed() => true,
         };
         let feed_state = *feed.borrow_and_update();
@@ -215,16 +238,21 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>, mut feed: watch::
             }
             continue;
         }
+        next_due = Instant::now() + if fast { FAST_POLL } else { IDLE_POLL };
         let asked = Instant::now();
         let reading = timeout(ANSWER_TIMEOUT, async {
             if bus.is_none() {
                 bus = Some(zbus::Connection::system().await?);
             }
             let bus = bus.as_ref().expect("connected above");
-            if round % SLOW_EVERY == 0 {
-                slow = slow_values(bus).await?;
+            if fast {
+                if round % SLOW_EVERY == 0 {
+                    slow = slow_values(bus).await?;
+                }
+                fast_values(bus, &slow).await
+            } else {
+                idle_values(bus, &mut slow).await
             }
-            fast_values(bus, &slow).await
         })
         .await;
         match reading {
@@ -236,6 +264,8 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>, mut feed: watch::
                 }
                 if dbus_r.telemetry.speed_mps.is_some() {
                     last_dbus_speed_at = Some(Instant::now());
+                } else if !fast {
+                    last_dbus_speed_at = None;
                 }
                 last_dbus_reading = Some(dbus_r.clone());
                 let mut r = dbus_r;
@@ -261,7 +291,8 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>, mut feed: watch::
                 // Ask for everything again, on a new connection in case the bus itself was the problem.
                 round = 0;
                 bus = None;
-                if answered.elapsed() >= TRUST_FOR {
+                let trust_for = if fast { TRUST_FOR } else { IDLE_TRUST_FOR };
+                if answered.elapsed() >= trust_for {
                     last_dbus_reading = None;
                     last_dbus_speed_at = None;
                     if !std::mem::replace(&mut reported, true) {
@@ -545,6 +576,42 @@ pub async fn switch_to_phone(mut requests: mpsc::UnboundedReceiver<()>) {
             Err(_) => tracing::warn!("the car would not play the phone: timed out"),
         }
     }
+}
+
+/// Minimal standby poll (~4 D-Bus calls/sec at `1500 ms` intervals) used while no phone is connected and the
+/// projection window is minimized/hidden.
+async fn idle_values(bus: &Connection, slow: &mut Slow) -> zbus::Result<CarReading> {
+    let [a, b] = CAMERAS.map(|name| flag(bus, name));
+    let power = async { Ok(read(bus, DRIVE_POWER).await.unwrap_or_default()) };
+    let dark_fut = async {
+        let dark = if let Some(day) = optional_bool(bus, "GUI_dayMode").await {
+            !day
+        } else {
+            slow.dark_mode
+        };
+        Ok::<bool, zbus::Error>(dark)
+    };
+    let (gear, power, a, b, blind_spot, dark_mode) =
+        tokio::try_join!(read(bus, "VAPI_shiftState"), power, a, b, flag(bus, BLIND_SPOT), dark_fut)?;
+    slow.dark_mode = dark_mode;
+    let resolved_gear = gear_with(&gear, &power);
+    let mut telemetry = slow.telemetry;
+    telemetry.gear = resolved_gear;
+    telemetry.speed_mps = None;
+    Ok(CarReading {
+        gear: resolved_gear,
+        camera_showing: a || b || (blind_spot && !slow.blind_spot_on_the_left),
+        camera_on_the_left: blind_spot && slow.blind_spot_on_the_left,
+        gear_strip: false,
+        warning: false,
+        ui_popup: false,
+        dark_mode,
+        right_hand_drive: slow.right_hand_drive,
+        bluetooth: slow.bluetooth.clone(),
+        sound: slow.sound,
+        telemetry,
+        speed_fresh: resolved_gear == VehicleGear::Park,
+    })
 }
 
 async fn fast_values(bus: &Connection, slow: &Slow) -> zbus::Result<CarReading> {

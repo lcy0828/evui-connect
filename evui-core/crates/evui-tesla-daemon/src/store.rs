@@ -182,6 +182,7 @@ struct StoredState {
 pub struct DeviceStore {
     path: PathBuf,
     state: StoredState,
+    async_tx: Option<tokio::sync::watch::Sender<StoredState>>,
 }
 
 impl DeviceStore {
@@ -210,11 +211,37 @@ impl DeviceStore {
             state.hotspot_passphrase = random_chars(10, b"0123456789");
             changed = true;
         }
-        let store = Self { path, state };
+        let store = Self { path, state, async_tx: None };
         if changed {
             store.save();
         }
         store
+    }
+
+    /// Offloads subsequent `receiver.json` writes (`fsync` + atomic rename) to a coalescing background
+    /// `spawn_blocking` task so `Hub` never blocks on flash/USB storage jitter.
+    pub fn enable_async_flush(&mut self) {
+        if self.async_tx.is_some() {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let (tx, mut rx) = tokio::sync::watch::channel(self.state.clone());
+        let worker_path = self.path.clone();
+        handle.spawn(async move {
+            while rx.changed().await.is_ok() {
+                let snapshot = rx.borrow_and_update().clone();
+                let p = worker_path.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    if let Err(e) = write_state_atomic(&p, &snapshot) {
+                        tracing::error!("cannot save {}: {e}", p.display());
+                    }
+                })
+                .await;
+            }
+        });
+        self.async_tx = Some(tx);
     }
 
     pub fn client_id(&self) -> &str {
@@ -375,23 +402,27 @@ impl DeviceStore {
     }
 
     fn save(&self) {
-        if let Err(e) = self.try_save() {
+        if let Some(tx) = &self.async_tx {
+            tx.send_replace(self.state.clone());
+            return;
+        }
+        if let Err(e) = write_state_atomic(&self.path, &self.state) {
             tracing::error!("cannot save {}: {e}", self.path.display());
         }
     }
+}
 
-    fn try_save(&self) -> std::io::Result<()> {
-        let tmp = self.path.with_extension("json.tmp");
-        let _ = std::fs::remove_file(&tmp);
-        let mut opts = std::fs::OpenOptions::new();
-        opts.write(true).create_new(true);
-        #[cfg(unix)]
-        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-        let mut file = opts.open(&tmp)?;
-        file.write_all(&serde_json::to_vec_pretty(&self.state)?)?;
-        file.sync_all()?;
-        std::fs::rename(&tmp, &self.path)
-    }
+fn write_state_atomic(path: &Path, state: &StoredState) -> std::io::Result<()> {
+    let tmp = path.with_extension("json.tmp");
+    let _ = std::fs::remove_file(&tmp);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    let mut file = opts.open(&tmp)?;
+    file.write_all(&serde_json::to_vec_pretty(state)?)?;
+    file.sync_all()?;
+    std::fs::rename(&tmp, path)
 }
 
 fn random_chars(len: usize, alphabet: &[u8]) -> String {
@@ -497,5 +528,25 @@ mod tests {
         assert_eq!(CarPlayScale::Standard.physical_mm(), (344, 186));
         assert_eq!(CarPlayScale::Compact.physical_mm(), (440, 238));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn async_flush_coalesces_burst_writes_without_blocking_caller() {
+        let dir = scratch_dir("async-store");
+        let mut a = DeviceStore::open(&dir);
+        a.enable_async_flush();
+        for y in 400..=720 {
+            a.set_tab_y(y);
+        }
+        a.set_driving_layout(DrivingLayoutMode::SideCluster);
+        for _ in 0..80 {
+            let b = DeviceStore::open(&dir);
+            if b.tab_y() == 720 && b.driving_layout() == DrivingLayoutMode::SideCluster {
+                std::fs::remove_dir_all(dir).unwrap();
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+        }
+        panic!("async DeviceStore flush did not converge on disk");
     }
 }

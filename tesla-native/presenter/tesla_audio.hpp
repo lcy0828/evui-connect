@@ -337,8 +337,20 @@ private:
     }
 
     /// Stateful per-channel decoder (LPCM / Opus / AAC-LC -> stereo 48 kHz S16_LE) + ALSA writer thread.
+    ///
+    /// Architectural invariant: `push()` is called on the X11/VA-API main loop and ONLY enqueues the raw
+    /// compressed packet (< 1 us). All FFmpeg/Opus decoding and `swr_convert` resampling execute exclusively
+    /// inside `worker_` so audio never blocks 60 fps video presentation or touch events, and decoder contexts
+    /// have single-threaded ownership from creation to teardown.
     class Channel {
     public:
+        struct RawPacket {
+            uint8_t codec;
+            int rate;
+            int channels;
+            std::vector<uint8_t> payload;
+        };
+
         Channel(TeslaAudioEngine* owner, bool is_prompt)
             : owner_(owner), is_prompt_(is_prompt), worker_([this] { run(); }) {}
 
@@ -347,37 +359,28 @@ private:
                 std::lock_guard<std::mutex> lock(mu_);
                 quit_ = true;
                 reset_ = true;
-                queue_.clear();
-                queued_samples_ = 0;
+                raw_queue_.clear();
             }
             cv_.notify_one();
             if (worker_.joinable()) worker_.join();
-            cleanup_decoders();
         }
 
         void push(uint8_t codec, int rate, int channels, const uint8_t* data, size_t len) {
-            if (reset_decoder_.exchange(false, std::memory_order_acq_rel)) {
-                flush_decoders();
-            }
-            std::vector<int16_t> stereo48;
-            if (!decode_to_stereo48(codec, rate, channels, data, len, stereo48) || stereo48.empty()) return;
+            if (!data || len == 0) return;
+            RawPacket pkt{codec, rate, channels, std::vector<uint8_t>(data, data + len)};
             std::lock_guard<std::mutex> lock(mu_);
-            constexpr size_t kMaxQueuedSamples = kOutRate * 2 / 2; // 500 ms cap
-            while (!queue_.empty() && queued_samples_ + stereo48.size() > kMaxQueuedSamples) {
-                queued_samples_ -= queue_.front().size();
-                queue_.pop_front();
+            constexpr size_t kMaxRawPackets = 48; // ~500-960 ms cap before decode
+            while (raw_queue_.size() >= kMaxRawPackets) {
+                raw_queue_.pop_front();
             }
-            queued_samples_ += stereo48.size();
-            queue_.push_back(std::move(stereo48));
+            raw_queue_.push_back(std::move(pkt));
             cv_.notify_one();
         }
 
         void reset_stream() {
-            reset_decoder_.store(true, std::memory_order_release);
             std::lock_guard<std::mutex> lock(mu_);
             reset_ = true;
-            queue_.clear();
-            queued_samples_ = 0;
+            raw_queue_.clear();
             cv_.notify_one();
         }
 
@@ -526,51 +529,114 @@ private:
         void run() {
             PcmSink pcm;
             std::atomic<bool> stop_write{false};
+            std::deque<std::vector<int16_t>> pcm_queue;
+            size_t queued_samples = 0;
             bool prebuffer = true;
+
+            auto drain_raw_locked = [&](std::deque<RawPacket>& out) {
+                out.swap(raw_queue_);
+            };
+            auto decode_batch = [&](std::deque<RawPacket>& batch) {
+                constexpr size_t kMaxQueuedSamples = kOutRate * 2 / 2; // 500 ms stereo cap
+                while (!batch.empty()) {
+                    RawPacket pkt = std::move(batch.front());
+                    batch.pop_front();
+                    std::vector<int16_t> stereo48;
+                    if (!decode_to_stereo48(pkt.codec, pkt.rate, pkt.channels, pkt.payload.data(), pkt.payload.size(), stereo48)
+                        || stereo48.empty()) {
+                        continue;
+                    }
+                    while (!pcm_queue.empty() && queued_samples + stereo48.size() > kMaxQueuedSamples) {
+                        queued_samples -= pcm_queue.front().size();
+                        pcm_queue.pop_front();
+                    }
+                    queued_samples += stereo48.size();
+                    pcm_queue.push_back(std::move(stereo48));
+                }
+            };
+
             while (true) {
-                std::vector<int16_t> block;
+                std::deque<RawPacket> pending_raw;
+                bool do_reset = false;
                 bool do_close = false;
                 {
                     std::unique_lock<std::mutex> lock(mu_);
-                    if (queue_.empty() && !quit_ && !reset_) {
+                    if (raw_queue_.empty() && pcm_queue.empty() && !quit_ && !reset_) {
                         if (pcm.handle) {
                             // Close idle PCM after 2 seconds so audiod cabin route is promptly released.
-                            if (cv_.wait_for(lock, std::chrono::seconds(2), [&] {
-                                    return quit_ || reset_ || !queue_.empty();
-                                }) == false) {
+                            if (!cv_.wait_for(lock, std::chrono::seconds(2), [&] {
+                                    return quit_ || reset_ || !raw_queue_.empty();
+                                })) {
                                 do_close = true;
                                 prebuffer = true;
                             }
                         } else {
-                            cv_.wait(lock, [&] { return quit_ || reset_ || !queue_.empty(); });
+                            cv_.wait(lock, [&] { return quit_ || reset_ || !raw_queue_.empty(); });
                         }
                     }
                     if (quit_) break;
                     if (reset_) {
                         reset_ = false;
-                        prebuffer = true;
-                        current_gain_ = owner_->target_media_gain();
-                        do_close = true;
-                    } else if (!queue_.empty()) {
-                        if (prebuffer) {
-                            cv_.wait_for(lock, std::chrono::milliseconds(70), [&] {
-                                return quit_ || reset_ || queued_samples_ >= 3840 * 2;
-                            });
-                            prebuffer = false;
-                            if (quit_ || reset_) continue;
-                        }
-                        if (!queue_.empty()) {
-                            block = std::move(queue_.front());
-                            queue_.pop_front();
-                            queued_samples_ -= block.size();
-                        }
+                        raw_queue_.clear();
+                        do_reset = true;
+                    } else if (!raw_queue_.empty()) {
+                        drain_raw_locked(pending_raw);
                     }
+                }
+
+                if (do_reset) {
+                    flush_decoders();
+                    pcm_queue.clear();
+                    queued_samples = 0;
+                    prebuffer = true;
+                    current_gain_ = owner_->target_media_gain();
+                    pcm.close();
+                    continue;
                 }
                 if (do_close) {
                     pcm.close();
                     continue;
                 }
-                if (block.empty()) continue;
+
+                if (!pending_raw.empty()) {
+                    decode_batch(pending_raw);
+                }
+
+                if (prebuffer && queued_samples < 3840 * 2) {
+                    const auto pre_deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(65);
+                    while (queued_samples < 3840 * 2) {
+                        std::deque<RawPacket> more_raw;
+                        bool interrupted = false;
+                        {
+                            std::unique_lock<std::mutex> lock(mu_);
+                            if (!cv_.wait_until(lock, pre_deadline, [&] {
+                                    return quit_ || reset_ || !raw_queue_.empty();
+                                })) {
+                                break;
+                            }
+                            if (quit_ || reset_) {
+                                interrupted = true;
+                            } else {
+                                drain_raw_locked(more_raw);
+                            }
+                        }
+                        if (interrupted) break;
+                        decode_batch(more_raw);
+                    }
+                    prebuffer = false;
+                } else {
+                    prebuffer = false;
+                }
+
+                {
+                    std::lock_guard<std::mutex> lock(mu_);
+                    if (quit_ || reset_) continue;
+                }
+                if (pcm_queue.empty()) continue;
+
+                std::vector<int16_t> block = std::move(pcm_queue.front());
+                pcm_queue.pop_front();
+                queued_samples -= block.size();
 
                 bool opened = false;
                 if (is_prompt_) {
@@ -597,6 +663,7 @@ private:
                 }
             }
             pcm.close();
+            cleanup_decoders();
         }
 
         void apply_smooth_duck(std::vector<int16_t>& block, int ch) {
@@ -625,11 +692,9 @@ private:
         TeslaAudioEngine* owner_;
         bool is_prompt_;
         float current_gain_ = 1.0f;
-        std::atomic<bool> reset_decoder_{false};
         std::mutex mu_;
         std::condition_variable cv_;
-        std::deque<std::vector<int16_t>> queue_;
-        size_t queued_samples_ = 0;
+        std::deque<RawPacket> raw_queue_;
         bool quit_ = false;
         bool reset_ = false;
         std::thread worker_;

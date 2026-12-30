@@ -346,7 +346,7 @@ impl ProjectionSink for SessionSink {
                     let _ = self.events.send((self.id, SessionEvent::MediaAudio));
                 }
             }
-            self.fanout.publish(PacketKind::Audio, encode_audio_frame_ipc(&frame));
+            self.fanout.publish_audio(encode_audio_frame_ipc(&frame));
         }
     }
 }

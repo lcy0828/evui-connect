@@ -41,9 +41,7 @@ jobs:
           done
           python3 -m py_compile \
             evui-core/tools/build_pinyin_dict.py \
-            tesla-native/preview/build.py \
-            tesla-native/scripts/verify_300_12_offsets.py \
-            tesla-native/scripts/verify_qtcar_plugin_abi.py
+            tesla-native/preview/build.py
 
       - name: Install Rust & CMake Dependencies
         run: |

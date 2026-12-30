@@ -62,6 +62,7 @@ constexpr uint8_t kMsgMicFrame = 0x1C;
 constexpr uint8_t kMsgUiSurface = 0x20;
 constexpr uint8_t kMsgLayout = 0x21;
 constexpr uint8_t kMsgAudioControl = 0x22;
+constexpr uint8_t kMsgUiSurfacePatch = 0x23;
 
 constexpr uint8_t kRolePresenter = 1;
 constexpr uint8_t kSurfaceFull = 0;
@@ -242,14 +243,28 @@ public:
         pixels_.assign(bgra, bgra + bytes);
     }
 
+    bool patch(int total_w, int total_h, int y0, int band_h, const uint8_t* bgra, size_t bytes) {
+        if (pixels_.empty() || total_w != width_ || total_h != height_ || y0 < 0 || band_h <= 0 || y0 + band_h > height_) {
+            return false;
+        }
+        const size_t stride = size_t(width_) * 4;
+        if (bytes != stride * size_t(band_h)) return false;
+        std::memcpy(pixels_.data() + size_t(y0) * stride, bgra, bytes);
+        return true;
+    }
+
     void draw(int dst_x = 0, int dst_y = 0) {
-        if (pixels_.empty()) return;
+        draw_band(dst_x, dst_y, 0, height_);
+    }
+
+    void draw_band(int dst_x, int dst_y, int y0, int band_h) {
+        if (pixels_.empty() || y0 < 0 || band_h <= 0 || y0 + band_h > height_) return;
         const int screen = DefaultScreen(dpy_);
         XImage* img = XCreateImage(dpy_, DefaultVisual(dpy_, screen), unsigned(DefaultDepth(dpy_, screen)), ZPixmap, 0,
                                    reinterpret_cast<char*>(pixels_.data()), unsigned(width_), unsigned(height_), 32, width_ * 4);
         if (!img) return;
         img->byte_order = LSBFirst;
-        XPutImage(dpy_, win_, gc_, img, 0, 0, dst_x, dst_y, unsigned(width_), unsigned(height_));
+        XPutImage(dpy_, win_, gc_, img, 0, y0, dst_x, dst_y + y0, unsigned(width_), unsigned(band_h));
         img->data = nullptr; // `pixels_` owns the memory.
         XDestroyImage(img);
     }
@@ -332,6 +347,8 @@ public:
         follows_window_ = !may_pad; // The phone's own screen has the shape it has.
         upright_ = upright_ && may_pad; // Until the first look.
         upright_looks_ = 0;
+        steady_looks_ = 0;
+        looked_size_ = {0, 0};
         column_ = 0;
         next_look_ = 0;
         look_again_ = false;
@@ -479,8 +496,15 @@ private:
         using namespace evui::tesla;
         look_again_ = may_pad_;
         const int64_t now = monotonic_ms();
+        const std::pair<int, int> cur_size{last_->width, last_->height};
+        if (cur_size != looked_size_) {
+            looked_size_ = cur_size;
+            steady_looks_ = 0;
+            next_look_ = 0;
+        }
         if (!may_pad_ || now < next_look_) return;
-        next_look_ = now + 250;
+        const int64_t backoff_ms = steady_looks_ >= 8 ? 2000 : (steady_looks_ >= 4 ? 750 : 250);
+        next_look_ = now + backoff_ms;
         look_again_ = false;
         const AVFrame* seen = last_;
         if (last_->format == AV_PIX_FMT_VAAPI) {
@@ -496,12 +520,25 @@ private:
         const Look look = look_at_picture(seen->data[0], seen->linesize[0], seen->width, seen->height);
         if (look.held == Held::Unknown) return;
         if (look.held == Held::Sideways) {
+            if (upright_) {
+                steady_looks_ = 0;
+                next_look_ = now + 250;
+            } else if (steady_looks_ < 32) {
+                ++steady_looks_;
+            }
             upright_ = false;
             upright_looks_ = 1;
             return;
         }
         // The first picture is right at once; later a dark moment must not turn the window over.
+        const bool was_upright = upright_;
         upright_ = upright_ || ++upright_looks_ == 1 || upright_looks_ > 3;
+        if (!was_upright && upright_) {
+            steady_looks_ = 0;
+            next_look_ = now + 250;
+        } else if (upright_ && steady_looks_ < 32) {
+            ++steady_looks_;
+        }
         column_ = std::max(column_, look.column); // Dark pages do not reach the phone's edges.
         look_again_ = !upright_;
     }
@@ -573,6 +610,8 @@ private:
     bool may_pad_ = false;
     bool upright_ = false;
     int upright_looks_ = 0;
+    int steady_looks_ = 0;
+    std::pair<int, int> looked_size_{0, 0};
     int column_ = 0;
     int64_t next_look_ = 0;
     bool look_again_ = false;
@@ -802,6 +841,12 @@ private:
                 case kMsgUiSurface:
                     if (len >= 4) on_ui_surface(flags, read_be16(body), read_be16(body + 2), body + 4, len - 4);
                     break;
+                case kMsgUiSurfacePatch:
+                    if (len >= 8) {
+                        on_ui_surface_patch(flags, read_be16(body), read_be16(body + 2),
+                                            read_be16(body + 4), read_be16(body + 6), body + 8, len - 8);
+                    }
+                    break;
                 case kMsgLayout:
                     if (len == 6) {
                         const bool colour = decoder_.set_backdrop(unsigned(body[1]) << 16 | unsigned(body[2]) << 8 | body[3]);
@@ -887,6 +932,30 @@ private:
             }
             XMapWindow(dpy_, keyboard_win_);
             keyboard_.draw();
+        }
+    }
+
+    void on_ui_surface_patch(uint8_t surface, int total_w, int total_h, int y0, int band_h, const uint8_t* px, size_t bytes) {
+        if (surface == kSurfaceFull) {
+            if (!full_.patch(total_w, total_h, y0, band_h, px, bytes)) {
+                request_keyframe();
+                return;
+            }
+            if (tab_) full_.apply_shape();
+            full_.draw_band(tab_ ? 0 : video_rect_.x, tab_ ? 0 : video_rect_.y, y0, band_h);
+        } else if (surface == kSurfaceOverlay || surface == kSurfaceEdge) {
+            const Window win = surface == kSurfaceEdge ? edge_win_ : overlay_win_;
+            UiSurface& shown = surface_of(win);
+            if (!shown.patch(total_w, total_h, y0, band_h, px, bytes)) return;
+            const bool full_height_edge = (surface == kSurfaceEdge && total_h >= rect_.height - 4);
+            if (!full_height_edge) {
+                shown.apply_shape();
+                if (slim_) shape_window();
+            }
+            shown.draw_band(0, 0, y0, band_h);
+        } else if (surface == kSurfaceKeyboard) {
+            if (!keyboard_.patch(total_w, total_h, y0, band_h, px, bytes)) return;
+            keyboard_.draw_band(0, 0, y0, band_h);
         }
     }
 
@@ -1297,7 +1366,7 @@ int main(int argc, char** argv) {
     bool check_mic = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--version") || !std::strcmp(argv[i], "-V")) {
-            std::printf("0.3.0 (qtcar_gui_build_id=%s)\n", EVUI_QTCAR_GUI_BUILD_ID);
+            std::puts("0.9.9 (x11-vaapi-pipewire)");
             return 0;
         } else if (!std::strcmp(argv[i], "--check-vaapi")) {
             check_only = true;

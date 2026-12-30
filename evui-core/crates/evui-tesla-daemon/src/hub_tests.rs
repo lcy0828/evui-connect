@@ -10,7 +10,7 @@ use std::time::Duration;
 use bytes::Bytes;
 use evui_carplay::crypto::AccessoryIdentity;
 use evui_carplay::pairing::PairingStore;
-use evui_media_bus::{HeadunitViewportLayout, NormalizedTouch, ProtocolKind, TextEditor, TouchPhase, VehicleGear, VehicleStateSnapshot};
+use evui_media_bus::{HeadunitViewportLayout, NormalizedTouch, ProtocolKind, TextEditor, TouchPhase, VehicleGear};
 use serde_json::Value;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
@@ -20,7 +20,7 @@ use crate::carplay_bt::{CarPlayBtControl, CarPlayBtStatus};
 use crate::fake_phone::{Clip, Decision, FakePhone, PhoneCommand};
 use crate::fanout::{ClientEvent, Fanout};
 use crate::hub::{Hub, HubConfig};
-use crate::ipc::{IpcRole, PresenterInboundEvent, SURFACE_EDGE, SURFACE_FULL, SURFACE_KEYBOARD, SURFACE_OVERLAY, encode_layout_ipc, encode_ui_surface_ipc, encode_window_ipc};
+use crate::ipc::{PresenterInboundEvent, SURFACE_EDGE, SURFACE_FULL, SURFACE_KEYBOARD, SURFACE_OVERLAY, encode_layout_ipc, encode_ui_surface_ipc, encode_window_ipc};
 use crate::keyboard::{Key, Keyboard, KeyboardView, Pad};
 use crate::link_scan::{FoundPhone, Scan};
 use crate::session::Router;
@@ -45,6 +45,7 @@ struct Bench {
     fanout: Arc<Fanout>,
     dir: PathBuf,
     car: watch::Sender<Option<CarReading>>,
+    car_poll_rx: watch::Receiver<bool>,
     hotspot_tx: watch::Sender<HotspotStatus>,
     hotspot_share_tx: watch::Sender<Option<bool>>,
     hotspot_ctrl_rx: mpsc::UnboundedReceiver<HotspotControl>,
@@ -94,6 +95,7 @@ impl Bench {
         let (clients, clients_rx) = mpsc::unbounded_channel();
         let (carplay, carplay_rx) = mpsc::channel(1);
         let (car_tx, car) = watch::channel(Some(PARKED));
+        let (car_poll_tx, car_poll_rx) = watch::channel(false);
         let (hotspot_tx, hotspot) = watch::channel(HotspotStatus::Off);
         let (hotspot_share_tx, hotspot_share_cellular) = watch::channel(Some(false));
         let (hotspot_ctrl_tx, hotspot_ctrl_rx) = mpsc::unbounded_channel();
@@ -110,6 +112,7 @@ impl Bench {
             hotspot_control: Some(hotspot_ctrl_tx),
             external_hotspot: true,
             car,
+            car_poll_active: Some(car_poll_tx),
             status_file: with_page.then(|| StatusFile::new(dir.join("status.json"))),
             requests: with_page.then(|| RequestFile::new(dir.join("request.json"))),
             carplay_identity: AccessoryIdentity::generate("58:55:CA:1A:EE:01").unwrap(),
@@ -131,7 +134,7 @@ impl Bench {
         }
         let hub = Hub::new(cfg, store, fanout.clone(), Arc::new(Router::default()), busy_tx);
         tokio::spawn(hub.run(phones_rx, clients_rx, carplay_rx));
-        clients.send(ClientEvent::Connected(IpcRole::Presenter)).unwrap();
+        clients.send(ClientEvent::Connected).unwrap();
         let seen = FoundPhone {
             ip: Ipv4Addr::LOCALHOST,
             protocol: ProtocolKind::Evui,
@@ -150,6 +153,7 @@ impl Bench {
             fanout,
             dir,
             car: car_tx,
+            car_poll_rx,
             hotspot_tx,
             hotspot_share_tx,
             hotspot_ctrl_rx,
@@ -174,7 +178,7 @@ impl Bench {
     }
 
     fn presenter(&self, ev: PresenterInboundEvent) {
-        self.clients.send(ClientEvent::Input(IpcRole::Presenter, ev)).unwrap();
+        self.clients.send(ClientEvent::Input(ev)).unwrap();
     }
 
     async fn phone_appears(&self) {
@@ -427,10 +431,9 @@ async fn reversing_lifts_fingers_the_phone_thinks_are_down() {
     let mut b = Bench::start().await;
     b.phone_appears().await;
     b.plays().await;
-    b.clients.send(ClientEvent::Connected(IpcRole::VehiclePlugin)).unwrap();
     b.presenter(PresenterInboundEvent::Touch(NormalizedTouch { phase: TouchPhase::Down, pointer_id: 1, x: 0.5, y: 0.5, timestamp_ms: 1 }));
-    let reverse = VehicleStateSnapshot { gear: VehicleGear::Reverse, layout: HeadunitViewportLayout::Hidden, ..VehicleStateSnapshot::default() };
-    b.clients.send(ClientEvent::Input(IpcRole::VehiclePlugin, PresenterInboundEvent::VehicleState(reverse))).unwrap();
+    b.phone_gets("down", |v| v["type"] == "touch" && v["action"] == "down").await;
+    b.car.send_replace(Some(CarReading { gear: VehicleGear::Reverse, ..PARKED }));
     let t = b.phone_gets("cancel", |v| v["type"] == "touch" && v["action"] == "cancel").await;
     assert_eq!(t["pointerId"], 1);
 }
@@ -581,15 +584,24 @@ async fn the_guide_moves_on_when_a_phone_joins_the_hotspot() {
 }
 
 #[tokio::test]
-async fn losing_the_plugin_hands_the_window_back_to_the_gear_reading() {
-    let b = Bench::start().await;
-    b.car.send_replace(None);
-    b.window_becomes(HeadunitViewportLayout::Hidden).await;
-    b.clients.send(ClientEvent::Connected(IpcRole::VehiclePlugin)).unwrap();
-    b.clients.send(ClientEvent::Input(IpcRole::VehiclePlugin, PresenterInboundEvent::VehicleState(VehicleStateSnapshot::default()))).unwrap();
-    b.window_becomes(FULL).await;
-    b.clients.send(ClientEvent::Gone(IpcRole::VehiclePlugin)).unwrap();
-    b.window_becomes(HeadunitViewportLayout::Hidden).await;
+async fn adaptive_car_polling_drops_to_idle_when_minimized_and_wakes_immediately_on_activity() {
+    let mut b = Bench::start().await;
+    assert!(*b.car_poll_rx.borrow(), "visible guide window runs fast 150ms safety poll");
+
+    // Minimizing with no connected phone and no open page switches D-Bus polling to idle standby (false).
+    b.tap_full(&guide(vec![]), &UiAction::Minimize);
+    b.shows(FullView::Tab("EVUI")).await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), b.car_poll_rx.wait_for(|&fast| !fast))
+        .await
+        .expect("idle standby tier entered");
+
+    // As soon as a phone connects (even before first picture), fast safety polling wakes immediately.
+    b.phone_appears().await;
+    let _ = tokio::time::timeout(Duration::from_secs(1), b.car_poll_rx.wait_for(|&fast| fast))
+        .await
+        .expect("fast safety poll woken on phone session");
+    b.plays().await;
+    assert!(*b.car_poll_rx.borrow());
 }
 
 #[tokio::test]
@@ -1242,7 +1254,6 @@ async fn native_tesla_popup_yields_window_and_voice_long_reaches_phone() {
     // Steering wheel long-press voice routes VoiceLongAssistant (Android KEYCODE_ASSIST = 231) to the phone.
     b.clients
         .send(ClientEvent::Input(
-            IpcRole::VehiclePlugin,
             PresenterInboundEvent::Key(evui_media_bus::SemanticKey::VoiceLongAssistant),
         ))
         .unwrap();
@@ -1251,14 +1262,12 @@ async fn native_tesla_popup_yields_window_and_voice_long_reaches_phone() {
     // Steering wheel call accept/reject keys route KEYCODE_CALL (5) / KEYCODE_ENDCALL (6) to the phone.
     b.clients
         .send(ClientEvent::Input(
-            IpcRole::VehiclePlugin,
             PresenterInboundEvent::Key(evui_media_bus::SemanticKey::CallAccept),
         ))
         .unwrap();
     b.phone_gets("call accept key", |v| v["type"] == "key" && v["keyCode"] == 5).await;
     b.clients
         .send(ClientEvent::Input(
-            IpcRole::VehiclePlugin,
             PresenterInboundEvent::Key(evui_media_bus::SemanticKey::CallReject),
         ))
         .unwrap();
@@ -1372,7 +1381,10 @@ async fn projection_mode_hotspot_control_and_truthful_carplay_status() {
     assert_eq!(st["carplay"]["ready"], false);
     assert!(!*b.carplay_enabled_rx.borrow());
     b.plays().await;
-    let st = wait_status(Box::new(|v| v["phone"]["connected"] == true && v["phone"]["protocol"] == "evui")).await;
+    let st = wait_status(Box::new(|v| {
+        v["state"] == "projecting" && v["phone"]["connected"] == true && v["phone"]["protocol"] == "evui"
+    }))
+    .await;
     assert_eq!(st["state"], "projecting");
 }
 

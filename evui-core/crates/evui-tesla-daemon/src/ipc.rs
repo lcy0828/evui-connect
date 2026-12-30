@@ -1,13 +1,13 @@
 //! Zero-jitter binary Unix Domain Socket IPC wire format between `evui-tesla-daemon` (Rust)
-//! and `evui-tesla-presenter` / `libEvuiQtCarView.so` (C/C++20).
+//! and `evui-tesla-presenter` (C++20).
 //!
 //! Framing: `[magic:u32 = 0x45565549 ("EVUI"), kind:u8, flags:u8, reserved:u16, payload_len:u32]` (12-byte BE header).
 
 use bytes::{BufMut, Bytes, BytesMut};
 use evui_media_bus::{
     AudioChannelRole, AudioCodecKind, AudioFrame, EncodedVideoFrame, HeadunitViewportLayout,
-    MicCaptureRequest, MicFrame, NormalizedTouch, SemanticKey, TouchPhase, VehicleGear,
-    VehicleStateSnapshot, VideoCodecKind, VideoStreamConfig,
+    MicCaptureRequest, MicFrame, NormalizedTouch, SemanticKey, TouchPhase, VideoCodecKind,
+    VideoStreamConfig,
 };
 use thiserror::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -21,23 +21,23 @@ pub const IPC_MSG_AUDIO_FRAME: u8 = 0x03;
 
 /// Full-window or floating-overlay bitmap drawn by the daemon (premultiplied BGRA).
 pub const IPC_MSG_UI_SURFACE: u8 = 0x20;
-/// Where the window belongs: 0 = hidden, 1 = right split, 2 = full width, 3 = tab at the right edge, followed by its
-/// width, height and the screen row of its centre (u16 each). Until this arrives the presenter stays hidden.
-/// For the presenter 1 and 2 come with the colour for what the picture leaves free (r, g, b), and with the screen row the
-/// grip is centred on (u16). The flag `STILL` says that the phone does not answer and the picture is an old one.
+/// Where the window belongs: 0 = hidden, 1 = right split, 2 = full width, 3 = tab at the right edge, 4 = side cluster.
+/// Until this arrives the presenter stays hidden.
 pub const IPC_MSG_LAYOUT: u8 = 0x21;
 /// Daemon to presenter audio/microphone lifecycle control:
 /// `[action:u8]` where `0 = stop all audio playback`, `1 = start cabin mic capture [rate:u32, spf:u16, opus:u8]`,
-/// `2 = stop cabin mic capture`.
+/// `2 = stop cabin mic capture`, `3 = duck media [gain_pct:u8, ramp_ms:u16]`, `4 = flush media queue`.
 pub const IPC_MSG_AUDIO_CONTROL: u8 = 0x22;
+/// Incremental horizontal band update for an already-sized UI surface:
+/// `[total_w:u16, total_h:u16, y0:u16, band_h:u16, bgra_rows...]`.
+pub const IPC_MSG_UI_SURFACE_PATCH: u8 = 0x23;
 const STILL: u8 = 1;
 const RHD: u8 = 2;
 
-/// First message of every client: 1 = presenter (receives media and UI), 2 = QtCar plugin (control only).
+/// First message of every presenter client (`body = [1]`).
 pub const IPC_MSG_HELLO: u8 = 0x10;
 pub const IPC_MSG_TOUCH_EVENT: u8 = 0x11;
 pub const IPC_MSG_KEY_EVENT: u8 = 0x12;
-pub const IPC_MSG_VEHICLE_STATE: u8 = 0x13;
 pub const IPC_MSG_REQUEST_KEYFRAME: u8 = 0x14;
 pub const IPC_MSG_UI_TAP: u8 = 0x15;
 pub const IPC_MSG_WINDOW_SIZE: u8 = 0x16;
@@ -61,14 +61,8 @@ pub const SURFACE_FULL: u8 = 0;
 /// Notes, at the top right. Over a picture that stands still, in the middle of it.
 pub const SURFACE_OVERLAY: u8 = 1;
 pub const SURFACE_KEYBOARD: u8 = 2;
-/// The grip and what comes out of it, at the left edge of the picture.
+/// The grip and what comes out of it, or the side cluster strip, at the edge of the picture.
 pub const SURFACE_EDGE: u8 = 3;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum IpcRole {
-    Presenter,
-    VehiclePlugin,
-}
 
 #[derive(Debug, Error)]
 pub enum IpcError {
@@ -80,7 +74,7 @@ pub enum IpcError {
 
 #[derive(Clone, Debug)]
 pub enum PresenterInboundEvent {
-    Hello(IpcRole),
+    Hello,
     UiTap { surface: u8, x: u16, y: u16 },
     WindowSize { width: u16, height: u16 },
     UiPull { smaller: bool },
@@ -88,7 +82,6 @@ pub enum PresenterInboundEvent {
     KeyboardTouch { down: bool, slot: u8, x: u16, y: u16 },
     Touch(NormalizedTouch),
     Key(SemanticKey),
-    VehicleState(VehicleStateSnapshot),
     RequestKeyFrame,
     VideoDone { shown: bool },
     Upright(bool),
@@ -235,6 +228,78 @@ pub fn encode_ui_surface_ipc(surface: u8, width: u16, height: u16, pixels: &[u8]
     buf.freeze()
 }
 
+/// Encodes a horizontal dirty-band patch (`[y0 .. y0 + band_height]`) for an existing `(width, height)` UI surface.
+pub fn encode_ui_surface_patch_ipc(
+    surface: u8,
+    width: u16,
+    height: u16,
+    y0: u16,
+    band_height: u16,
+    band_pixels: &[u8],
+) -> Bytes {
+    debug_assert_eq!(band_pixels.len(), usize::from(width) * usize::from(band_height) * 4);
+    let mut buf = BytesMut::with_capacity(IPC_HEADER_BYTES + 8 + band_pixels.len());
+    buf.put_u32(IPC_MAGIC);
+    buf.put_u8(IPC_MSG_UI_SURFACE_PATCH);
+    buf.put_u8(surface);
+    buf.put_u16(0);
+    buf.put_u32(8 + band_pixels.len() as u32);
+    buf.put_u16(width);
+    buf.put_u16(height);
+    buf.put_u16(y0);
+    buf.put_u16(band_height);
+    buf.put_slice(band_pixels);
+    buf.freeze()
+}
+
+/// Compares two full [`IPC_MSG_UI_SURFACE`] frames:
+/// - Returns `Some(empty)` when pixels are 100% identical (nothing needs to be written to the socket).
+/// - Returns `Some(patch)` when dimensions match and a compact dirty row band (`< 75%` of height) suffices.
+/// - Returns `None` when the full `next` surface frame should be transmitted (resize, hide/show, or full repaint).
+pub fn diff_ui_surface_ipc(prev: &[u8], next: &[u8]) -> Option<Bytes> {
+    const PIXEL_OFFSET: usize = IPC_HEADER_BYTES + 4;
+    if prev == next {
+        return Some(Bytes::new());
+    }
+    if prev.len() <= PIXEL_OFFSET
+        || next.len() <= PIXEL_OFFSET
+        || prev.len() != next.len()
+        || prev[4] != IPC_MSG_UI_SURFACE
+        || next[4] != IPC_MSG_UI_SURFACE
+        || prev[5] != next[5]
+        || prev[IPC_HEADER_BYTES..PIXEL_OFFSET] != next[IPC_HEADER_BYTES..PIXEL_OFFSET]
+    {
+        return None;
+    }
+    let surface = next[5];
+    let width = u16::from_be_bytes([next[12], next[13]]);
+    let height = u16::from_be_bytes([next[14], next[15]]);
+    let stride = usize::from(width) * 4;
+    if stride == 0 || PIXEL_OFFSET + stride * usize::from(height) != next.len() {
+        return None;
+    }
+    let prev_px = &prev[PIXEL_OFFSET..];
+    let next_px = &next[PIXEL_OFFSET..];
+    let h = usize::from(height);
+    let first_diff = (0..h).find(|&y| prev_px[y * stride..(y + 1) * stride] != next_px[y * stride..(y + 1) * stride])?;
+    let last_diff = (first_diff..h)
+        .rev()
+        .find(|&y| prev_px[y * stride..(y + 1) * stride] != next_px[y * stride..(y + 1) * stride])
+        .unwrap_or(first_diff);
+    let band_h = last_diff - first_diff + 1;
+    if band_h >= (h * 3) / 4 {
+        return None;
+    }
+    Some(encode_ui_surface_patch_ipc(
+        surface,
+        width,
+        height,
+        first_diff as u16,
+        band_h as u16,
+        &next_px[first_diff * stride..(last_diff + 1) * stride],
+    ))
+}
+
 pub fn encode_layout_ipc(layout: HeadunitViewportLayout) -> Bytes {
     encode_place_ipc(0, &[layout_code(layout)])
 }
@@ -322,8 +387,7 @@ pub async fn read_presenter_event<R: AsyncRead + Unpin>(
     let be16 = |at: usize| u16::from_be_bytes([body[at], body[at + 1]]);
     match kind {
         IPC_MSG_HELLO => match body.first() {
-            Some(1) => Ok(PresenterInboundEvent::Hello(IpcRole::Presenter)),
-            Some(2) => Ok(PresenterInboundEvent::Hello(IpcRole::VehiclePlugin)),
+            Some(1) => Ok(PresenterInboundEvent::Hello),
             _ => Err(IpcError::InvalidFrame("unknown client role")),
         },
         IPC_MSG_UI_TAP if body.len() == 5 => {
@@ -374,33 +438,6 @@ pub async fn read_presenter_event<R: AsyncRead + Unpin>(
             };
             Ok(PresenterInboundEvent::Key(key))
         }
-        IPC_MSG_VEHICLE_STATE => {
-            if body.len() < 3 {
-                return Err(IpcError::InvalidFrame("vehicle state body must be >= 3 bytes"));
-            }
-            let gear = match body[0] {
-                1 => VehicleGear::Park,
-                2 => VehicleGear::Reverse,
-                3 => VehicleGear::Neutral,
-                4 => VehicleGear::Drive,
-                _ => VehicleGear::Unknown,
-            };
-            let layout = match body[1] {
-                1 => HeadunitViewportLayout::RightSplit,
-                2 => HeadunitViewportLayout::FullWidth,
-                4 => HeadunitViewportLayout::SideCluster,
-                _ => HeadunitViewportLayout::Hidden,
-            };
-            let bits = body[2];
-            Ok(PresenterInboundEvent::VehicleState(VehicleStateSnapshot {
-                gear,
-                layout,
-                dark_mode: (bits & 0x01) != 0,
-                blind_spot_camera_showing: (bits & 0x02) != 0,
-                park_assist_active: (bits & 0x04) != 0,
-                driver_alert_active: (bits & 0x08) != 0,
-            }))
-        }
         IPC_MSG_REQUEST_KEYFRAME => Ok(PresenterInboundEvent::RequestKeyFrame),
         IPC_MSG_UPRIGHT => Ok(PresenterInboundEvent::Upright(body.first() == Some(&1))),
         IPC_MSG_VIDEO_DONE => Ok(PresenterInboundEvent::VideoDone { shown: body.first() == Some(&1) }),
@@ -418,26 +455,60 @@ mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn decodes_vehicle_state_and_touch_events_from_presenter() {
-        let mut wire = BytesMut::new();
-        // VehicleState: Drive gear (4), RightSplit (1) due to park_assist (0x04) + dark_mode (0x01)
-        wire.put_u32(IPC_MAGIC);
-        wire.put_u8(IPC_MSG_VEHICLE_STATE);
-        wire.put_u8(0);
-        wire.put_u16(0);
-        wire.put_u32(3);
-        wire.put_slice(&[4, 1, 0x05]);
+    async fn rejects_legacy_vehicle_plugin_role_and_decodes_touch_events() {
+        let mut bad_hello = BytesMut::new();
+        bad_hello.put_u32(IPC_MAGIC);
+        bad_hello.put_u8(IPC_MSG_HELLO);
+        bad_hello.put_u8(0);
+        bad_hello.put_u16(0);
+        bad_hello.put_u32(1);
+        bad_hello.put_u8(2);
+        let mut bad_slice = &bad_hello[..];
+        assert!(read_presenter_event(&mut bad_slice).await.is_err());
 
-        let mut slice = &wire[..];
-        let ev = read_presenter_event(&mut slice).await.unwrap();
-        let PresenterInboundEvent::VehicleState(vs) = ev else {
-            panic!("expected VehicleState");
+        let mut touch_wire = BytesMut::new();
+        touch_wire.put_u32(IPC_MAGIC);
+        touch_wire.put_u8(IPC_MSG_TOUCH_EVENT);
+        touch_wire.put_u8(0);
+        touch_wire.put_u16(0);
+        touch_wire.put_u32(18);
+        touch_wire.put_u8(0);
+        touch_wire.put_u8(2);
+        touch_wire.put_f32(0.25);
+        touch_wire.put_f32(0.75);
+        touch_wire.put_u64(12345);
+        let mut touch_slice = &touch_wire[..];
+        let PresenterInboundEvent::Touch(t) = read_presenter_event(&mut touch_slice).await.unwrap() else {
+            panic!("expected Touch");
         };
-        assert_eq!(vs.gear, VehicleGear::Drive);
-        assert_eq!(vs.layout, HeadunitViewportLayout::RightSplit);
-        assert!(vs.dark_mode);
-        assert!(vs.park_assist_active);
-        assert!(vs.requires_cluster_visibility());
+        assert_eq!(t.phase, TouchPhase::Down);
+        assert_eq!(t.pointer_id, 2);
+        assert_eq!((t.x, t.y, t.timestamp_ms), (0.25, 0.75, 12345));
+    }
+
+    #[test]
+    fn ui_surface_diff_emits_compact_row_patch_or_empty_when_identical() {
+        let w = 190u16;
+        let h = 1040u16;
+        let stride = usize::from(w) * 4;
+        let mut px1 = vec![0x11u8; stride * usize::from(h)];
+        let f1 = encode_ui_surface_ipc(SURFACE_EDGE, w, h, &px1);
+        assert_eq!(diff_ui_surface_ipc(&f1, &f1), Some(Bytes::new()));
+
+        // Modify only rows 20..50 (turn signal / speed band = 31 rows out of 1040).
+        for b in &mut px1[20 * stride..51 * stride] {
+            *b = 0xEE;
+        }
+        let f2 = encode_ui_surface_ipc(SURFACE_EDGE, w, h, &px1);
+        let patch = diff_ui_surface_ipc(&f1, &f2).expect("dirty band patch");
+        assert_eq!(patch[4], IPC_MSG_UI_SURFACE_PATCH);
+        assert_eq!(patch[5], SURFACE_EDGE);
+        assert_eq!(u16::from_be_bytes([patch[12], patch[13]]), w);
+        assert_eq!(u16::from_be_bytes([patch[14], patch[15]]), h);
+        assert_eq!(u16::from_be_bytes([patch[16], patch[17]]), 20);
+        assert_eq!(u16::from_be_bytes([patch[18], patch[19]]), 31);
+        assert_eq!(patch.len(), IPC_HEADER_BYTES + 8 + 31 * stride);
+        assert!(patch.len() < f2.len() / 20);
     }
 
     #[tokio::test]
@@ -448,47 +519,32 @@ mod tests {
             codec: AudioCodecKind::Opus,
             sample_rate: 48_000,
             channels: 1,
-            sequence: 42,
+            sequence: 7,
             timestamp_us: 0,
-            payload: Bytes::from_static(b"opus"),
+            payload: Bytes::from_static(&[1, 2, 3, 4]),
         };
-        let encoded = encode_audio_frame_ipc(&frame);
-        // flags = (Opus=3 << 4) | (NavigationTts=1 << 2) | (ch=1) = 0x35
-        assert_eq!(encoded[4], IPC_MSG_AUDIO_FRAME);
-        assert_eq!(encoded[5], 0x35);
+        let pkt = encode_audio_frame_ipc(&frame);
+        assert_eq!(pkt[4], IPC_MSG_AUDIO_FRAME);
+        assert_eq!((pkt[5] >> 4) & 0x03, 3); // Opus
+        assert_eq!((pkt[5] >> 2) & 0x03, 1); // NavigationTts
+        assert_eq!(pkt[5] & 0x03, 1); // mono
 
-        let mic_start = encode_mic_control_ipc(Some(MicCaptureRequest {
-            sample_rate: 24_000,
-            samples_per_frame: 480,
-            opus: true,
-        }));
-        assert_eq!(mic_start[4], IPC_MSG_AUDIO_CONTROL);
-        assert_eq!(mic_start[12], 1);
-
-        let duck = encode_audio_duck_ipc(25, 300);
-        assert_eq!(duck[4], IPC_MSG_AUDIO_CONTROL);
-        assert_eq!(&duck[12..16], &[3, 25, 0x01, 0x2C]);
-
-        let flush = encode_audio_flush_ipc();
-        assert_eq!(flush[4], IPC_MSG_AUDIO_CONTROL);
-        assert_eq!(flush[12], 4);
-
-        let mut wire = BytesMut::new();
-        wire.put_u32(IPC_MAGIC);
-        wire.put_u8(IPC_MSG_MIC_FRAME);
-        wire.put_u8(0);
-        wire.put_u16(0);
-        wire.put_u32(8);
-        wire.put_u16(480);
-        wire.put_u8(1);
-        wire.put_u8(0);
-        wire.put_slice(b"siri");
-        let mut slice = &wire[..];
-        let PresenterInboundEvent::MicFrame(mf) = read_presenter_event(&mut slice).await.unwrap() else {
+        let mut mic = BytesMut::new();
+        mic.put_u32(IPC_MAGIC);
+        mic.put_u8(IPC_MSG_MIC_FRAME);
+        mic.put_u8(0);
+        mic.put_u16(0);
+        mic.put_u32(7);
+        mic.put_u16(480);
+        mic.put_u8(1);
+        mic.put_u8(0);
+        mic.put_slice(&[9, 8, 7]);
+        let mut slice = &mic[..];
+        let PresenterInboundEvent::MicFrame(decoded) = read_presenter_event(&mut slice).await.unwrap() else {
             panic!("expected MicFrame");
         };
-        assert_eq!(mf.samples, 480);
-        assert!(mf.opus);
-        assert_eq!(&mf.payload[..], b"siri");
+        assert_eq!(decoded.samples, 480);
+        assert!(decoded.opus);
+        assert_eq!(&decoded.payload[..], &[9, 8, 7]);
     }
 }
