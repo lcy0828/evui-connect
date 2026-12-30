@@ -1,10 +1,11 @@
-//! Tesla INFOZ projection daemon for EVUI (Android), Wireless CarPlay and CarLife+ / CarWith.
+//! `evui.connect` projection daemon for `EvuiOS` (EVUI Android, Wireless CarPlay, CarLife+ / CarWith).
 //!
-//! - `softap`: the car's own 5 GHz hotspot with a DHCP server that leaves the phone's mobile data alone.
-//! - `carplay_bt`: BlueZ iAP2 RFCOMM profile registration & Wireless CarPlay trigger.
-//! - `link_scan`: finds phones on that hotspot, or the phone whose hotspot the car joined.
+//! - `evuios_feed`: live client to `EvuiOS`'s `/run/evuios/vehicle-feed.sock` (telemetry, GNSS, audio/BT commands).
+//! - `softap`: follows `EvuiOS`'s standalone `evui.hotspot` service (`/run/evuios/hotspot/state.json`).
+//! - `carplay_bt`: pure BlueZ `Profile1` iAP2 RFCOMM registration & Wireless CarPlay trigger.
+//! - `link_scan`: finds phones on the `EvuiOS` car hotspot, or the phone whose hotspot the car joined.
 //! - `hub`: decides which phone projects, reconnects, and drives the on-screen guide.
-//! - `vehicle`: reads gear and cameras, and decides where the window may be.
+//! - `vehicle`: safety & driving viewport layout policy.
 //! - `session`: input routing and media intake of the one running session.
 //! - `fanout`: Unix socket to `evui-tesla-presenter` (decoupled video, audio, audio control, and dirty-band UI).
 
@@ -50,19 +51,22 @@ use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 
 use crate::carplay_bt::{CarPlayBtConfig, CarPlayBtControl, CarPlayBtStatus};
+use crate::evuios_feed::{EvuiOsBtStackState, EvuiOsCommand};
 use crate::fanout::{Fanout, serve_client};
 use crate::hub::{Hub, HubConfig};
 use crate::link_scan::run_link_scan;
 use crate::session::Router;
-use crate::softap::{CARPLAY_PORT_SPAN, HotspotConfig, HotspotControl, HotspotStatus, SOFTAP_IFACE, SOFTAP_IPV4};
+use crate::softap::{
+    CARPLAY_PORT_SPAN, DEFAULT_EXTERNAL_HOTSPOT, HotspotControl, HotspotStatus, SOFTAP_IFACE,
+    SOFTAP_IPV4,
+};
 use crate::status::{RequestFile, StatusFile};
 use crate::store::DeviceStore;
 
 const DEFAULT_IPC_SOCKET: &str = "/run/evui-tesla-presenter.sock";
-/// The service manager waits 10 s before it kills.
-const HOTSPOT_STOP_TIMEOUT: Duration = Duration::from_secs(8);
+const HOTSPOT_STOP_TIMEOUT: Duration = Duration::from_secs(2);
 const CARPLAY_STOP_TIMEOUT: Duration = Duration::from_secs(2);
-const DEFAULT_DATA_DIR: &str = "/opt/games/usr/evui-tesla/state";
+const DEFAULT_DATA_DIR: &str = "/opt/games/usr/evuios/data/evui.connect";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AudioRoutingPolicy {
@@ -80,20 +84,14 @@ struct CliOptions {
     mfi_dir: Option<PathBuf>,
     status_file: Option<PathBuf>,
     request_file: Option<PathBuf>,
-    enable_softap: bool,
     external_hotspot: Option<PathBuf>,
-    ap_ssid: Option<String>,
-    ap_passphrase: Option<String>,
     carplay_port: u16,
-    enable_carplay_bt_switch: bool,
     disable_mdns: bool,
     /// Phones to probe in addition to hotspot clients, e.g. for bench tests without Wi-Fi hardware.
     phone_ips: Vec<Ipv4Addr>,
     audio_policy: AudioRoutingPolicy,
     check_mfi_only: bool,
-    check_softap_only: bool,
     check_carplay_only: bool,
-    switch_carplay_bt_only: Option<bool>,
     print_version: bool,
 }
 
@@ -106,19 +104,13 @@ impl CliOptions {
             mfi_dir: None,
             status_file: None,
             request_file: None,
-            enable_softap: false,
-            external_hotspot: None,
-            ap_ssid: None,
-            ap_passphrase: None,
+            external_hotspot: Some(PathBuf::from(DEFAULT_EXTERNAL_HOTSPOT)),
             carplay_port: DEFAULT_AIRPLAY_RTSP_PORT,
-            enable_carplay_bt_switch: false,
             disable_mdns: false,
             phone_ips: Vec::new(),
             audio_policy: AudioRoutingPolicy::BluetoothSafe,
             check_mfi_only: false,
-            check_softap_only: false,
             check_carplay_only: false,
-            switch_carplay_bt_only: None,
             print_version: false,
         };
         let mut args = args.into_iter();
@@ -127,19 +119,10 @@ impl CliOptions {
             match arg.as_str() {
                 "--version" | "-V" => opts.print_version = true,
                 "--check-mfi" => opts.check_mfi_only = true,
-                "--check-softap" => opts.check_softap_only = true,
                 "--check-carplay" => opts.check_carplay_only = true,
-                "--switch-carplay-bt" => match value()?.as_str() {
-                    "on" | "true" | "1" => opts.switch_carplay_bt_only = Some(true),
-                    "off" | "false" | "0" => opts.switch_carplay_bt_only = Some(false),
-                    other => return Err(format!("--switch-carplay-bt: expected on|off, got {other}")),
-                },
-                "--enable-softap" => opts.enable_softap = true,
                 "--external-hotspot" => opts.external_hotspot = Some(PathBuf::from(value()?)),
-                "--enable-carplay-bt-switch" => opts.enable_carplay_bt_switch = true,
+                "--no-hotspot" => opts.external_hotspot = None,
                 "--no-mdns" => opts.disable_mdns = true,
-                "--ap-ssid" => opts.ap_ssid = Some(value()?),
-                "--ap-pass" => opts.ap_passphrase = Some(value()?),
                 "--carplay-port" => opts.carplay_port = value()?.parse().map_err(|_| "--carplay-port: not a port")?,
                 "--data-dir" => opts.data_dir = PathBuf::from(value()?),
                 "--mfi-dir" => opts.mfi_dir = Some(PathBuf::from(value()?)),
@@ -214,39 +197,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    if let Some(enable) = opts.switch_carplay_bt_only {
-        match carplay_bt::switch_native_bluez(enable) {
-            Ok(msg) => {
-                println!("{msg}");
-                return Ok(());
-            }
-            Err(why) => {
-                eprintln!("switch-carplay-bt failed: {why}");
-                std::process::exit(1);
-            }
-        }
-    }
-
     if opts.check_carplay_only {
         let mfi = select_mfi_identity(&mfi_dirs);
         println!("{}", carplay_bt::describe_carplay_readiness(mfi.as_deref()).await);
         return Ok(());
     }
 
-    if opts.check_softap_only {
-        match softap::describe_hardware().await {
-            Ok(text) => {
-                println!("{text}");
-                return Ok(());
-            }
-            Err(why) => {
-                println!("SoftAP supported=false: {why}");
-                std::process::exit(1);
-            }
-        }
-    }
-
-    // Registered first: from here on a stop request must still take the hotspot down.
     let mut terminate = signal(SignalKind::terminate())?;
 
     std::fs::create_dir_all(&opts.data_dir)?;
@@ -271,9 +227,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (hotspot_share_tx, hotspot_share_cellular) = watch::channel(None);
     let (stop_hotspot, hotspot_stopped) = watch::channel(false);
     let is_external_hotspot = opts.external_hotspot.is_some();
-    let using_car_hotspot = opts.enable_softap || is_external_hotspot;
+    let using_car_hotspot = is_external_hotspot && cfg!(target_os = "linux");
     let (hotspot_control, hotspot_task) = if let Some(ext_path) = opts.external_hotspot.clone() {
-        tracing::info!(path = %ext_path.display(), "reusing standalone EvuiOS car hotspot service");
+        tracing::info!(path = %ext_path.display(), "following EvuiOS car hotspot service (evui.hotspot)");
         let (tx, rx) = mpsc::unbounded_channel::<HotspotControl>();
         let task = tokio::spawn(softap::follow_external(
             ext_path,
@@ -285,20 +241,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             hotspot_stopped,
         ));
         (Some(tx), Some(task))
-    } else if opts.enable_softap {
-        let (ssid, passphrase) = store.hotspot();
-        let cfg = HotspotConfig {
-            ssid: opts.ap_ssid.clone().unwrap_or_else(|| ssid.to_owned()),
-            passphrase: opts.ap_passphrase.clone().unwrap_or_else(|| passphrase.to_owned()),
-            carplay_port: opts.carplay_port,
-        };
-        cfg.check()?;
-        let (tx, rx) = mpsc::unbounded_channel::<HotspotControl>();
-        let task = tokio::spawn(softap::run(cfg, leases_tx, hotspot_tx, rx, hotspot_stopped));
-        (Some(tx), Some(task))
     } else {
         (None, None)
     };
+
+    let (car_tx, car) = watch::channel(None);
+    let (os_bt_tx, os_bt_rx) = watch::channel(EvuiOsBtStackState::default());
+    let (os_cmd_tx, os_cmd_rx) = mpsc::unbounded_channel::<EvuiOsCommand>();
+    let (car_poll_tx, car_poll_rx) = watch::channel(false);
+    let (wheel_state_tx, wheel_state_rx) = watch::channel(evuios_feed::WheelControlState::default());
 
     let (stop_carplay, carplay_stopped) = watch::channel(false);
     let carplay_airplay_active = Arc::new(AtomicBool::new(false));
@@ -315,7 +266,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             hotspot: hotspot.clone(),
             carplay_enabled: carplay_enabled_rx,
             airplay_connected: carplay_airplay_active.clone(),
-            allow_bt_switch: opts.enable_carplay_bt_switch,
+            os_bt: os_bt_rx,
+            os_cmd_tx: os_cmd_tx.clone(),
         },
         carplay_bt_mac_tx,
         carplay_bt_status_tx,
@@ -362,21 +314,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     tokio::spawn(run_link_scan(leases_rx, busy_rx, phones_tx));
-    let (feed_tx, feed_rx) = watch::channel(evuios_feed::EvuiOsFeedState::default());
-    let (wheel_state_tx, wheel_state_rx) = watch::channel(evuios_feed::WheelControlState::default());
     tokio::spawn(evuios_feed::run(
         opts.evuios_vehicle_socket.clone(),
-        feed_tx,
+        car_tx,
+        os_bt_tx,
         clients_tx.clone(),
         wheel_state_rx,
+        car_poll_rx,
+        os_cmd_rx,
     ));
-    let (car_tx, car) = watch::channel(None);
-    let (car_poll_tx, car_poll_rx) = watch::channel(false);
-    tokio::spawn(vehicle::watch_car(car_tx, feed_rx, car_poll_rx));
-    let (switch_to_phone, switches) = mpsc::unbounded_channel();
-    tokio::spawn(vehicle::switch_to_phone(switches));
-    let (pause_native_tx, pause_native_rx) = mpsc::unbounded_channel();
-    tokio::spawn(vehicle::pause_native_media(pause_native_rx));
+
+    let (switch_to_phone, mut switches) = mpsc::unbounded_channel();
+    let switch_cmd_tx = os_cmd_tx.clone();
+    tokio::spawn(async move {
+        while switches.recv().await.is_some() {
+            let _ = switch_cmd_tx.send(EvuiOsCommand::SwitchBluetoothAudio);
+        }
+    });
+    let (pause_native_tx, mut pause_native_rx) = mpsc::unbounded_channel();
+    let pause_cmd_tx = os_cmd_tx.clone();
+    tokio::spawn(async move {
+        while pause_native_rx.recv().await.is_some() {
+            let _ = pause_cmd_tx.send(EvuiOsCommand::PauseNativeMedia);
+        }
+    });
+
     let carplay_port_range = using_car_hotspot
         .then(|| opts.carplay_port.saturating_add(1)..=opts.carplay_port.saturating_add(CARPLAY_PORT_SPAN));
     let hub_cfg = HubConfig {

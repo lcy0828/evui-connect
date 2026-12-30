@@ -1,4 +1,0 @@
-# 虚拟车机：与车上同版本的 wpa_supplicant 2.10，内核带虚拟无线网卡 mac80211_hwsim。
-FROM --platform=linux/amd64 debian:12-slim
-RUN apt-get update && apt-get install -y --no-install-recommends linux-image-amd64 initramfs-tools wpasupplicant wireless-regdb \
-    dbus iw iptables iproute2 udhcpc busybox procps kmod && rm -rf /var/lib/apt/lists/*

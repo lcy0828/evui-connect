@@ -27,6 +27,8 @@ impl Hub {
                 self.lift_keys();
             }
             ClientEvent::NeedKeyFrame => self.router.request_keyframe(),
+            ClientEvent::OsMinimize => self.on_action(UiAction::Minimize),
+            ClientEvent::OsRestore => self.minimized = false,
             ClientEvent::Input(ev) => match ev {
                 PresenterInboundEvent::Touch(t) => {
                     if t.phase == TouchPhase::Down {

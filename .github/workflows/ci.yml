@@ -35,7 +35,7 @@ jobs:
 
       - name: Lint Shell & Python Scripts
         run: |
-          for sh in tesla-native/scripts/*.sh tesla-native/scripts/car/*.sh tesla-native/evpkg/service/run; do
+          for sh in tesla-native/scripts/*.sh tesla-native/evpkg/service/run; do
             [ -f "$sh" ] || continue
             bash -n "$sh"
           done

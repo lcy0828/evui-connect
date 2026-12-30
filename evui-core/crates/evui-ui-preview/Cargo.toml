@@ -13,6 +13,9 @@ test = false
 bench = false
 doctest = false
 
+[features]
+runtime = []
+
 [dependencies]
 evui-media-bus = { path = "../evui-media-bus" }
 fontdue.workspace = true

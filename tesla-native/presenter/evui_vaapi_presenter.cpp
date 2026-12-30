@@ -70,8 +70,9 @@ constexpr uint8_t kSurfaceOverlay = 1;
 constexpr uint8_t kSurfaceKeyboard = 2;
 constexpr uint8_t kSurfaceEdge = 3;
 
-constexpr uint8_t kStill = 1; // A flag of `kMsgLayout`.
-constexpr uint8_t kRhd = 2;   // Right-hand-drive mirror flag for `SideCluster`.
+constexpr uint8_t kStill = 1;   // A flag of `kMsgLayout`.
+constexpr uint8_t kRhd = 2;     // Right-hand-drive mirror flag for `SideCluster`.
+constexpr uint8_t kNoRaise = 4; // Yield X11 Z-order raising while an EvuiOS panel/window overlay is open.
 
 enum TouchPhase : uint8_t { kDown = 0, kMove = 1, kUp = 2, kCancel = 3 };
 
@@ -721,10 +722,11 @@ public:
             }
             // Without the daemon nobody watches the gear: give the screen back. It repeats the layout four times a second.
             if (!link_.connected() || monotonic_ms() - last_layout_ > 2000) show(false);
-            // The car's UI raises itself now and then. At most once a second, in case someone else insists too.
-            if (shown_ && covered_ && monotonic_ms() >= next_raise_) {
+            // The car's UI raises itself now and then. At most once a second, stack above QtCar while remaining
+            // strictly below any mapped `EvuiOS` overlays, and pause raising completely when `no_raise_` is active.
+            if (shown_ && covered_ && !no_raise_ && monotonic_ms() >= next_raise_) {
                 next_raise_ = monotonic_ms() + 1000;
-                XRaiseWindow(dpy_, win_);
+                raise_below_evuios_overlays();
             }
             handle_x_events();
             if (!full_.visible() && (decoder_.wants_another_look() || decoder_.stayed_too_long())) redraw();
@@ -1057,12 +1059,80 @@ private:
         shaped_ = tab;
     }
 
+    /// Ensures `win_` sits strictly above `QtCar` (and any other non-EvuiOS windows) while remaining strictly
+    /// below all mapped `EvuiOS` overlays (`WM_NAME` starting with `"EvuiOs"`).
+    ///
+    /// Performs zero X11 stack changes when the invariant already holds (preventing 1 Hz re-raise traffic
+    /// while an `EvuiOsHudWidget` or `EvuiOsQuickPanel` partially overlaps `EVUIView`), and never stacks `win_`
+    /// relative to an `EvuiOs*` window that `QtCar` temporarily jumped above.
+    void raise_below_evuios_overlays() {
+        XSync(dpy_, False);
+        auto prev_handler = XSetErrorHandler([](Display*, XErrorEvent*) -> int { return 0; });
+
+        const Window root = DefaultRootWindow(dpy_);
+        Window root_ret = None, parent_ret = None;
+        Window* children = nullptr;
+        unsigned int nchildren = 0;
+        std::vector<Window> mapped_evuios;
+        int my_idx = -1;
+        bool foreign_above_us = false;
+        bool evuios_below_us = false;
+
+        if (XQueryTree(dpy_, root, &root_ret, &parent_ret, &children, &nchildren) && children) {
+            for (unsigned int i = 0; i < nchildren; ++i) {
+                if (children[i] == win_) {
+                    my_idx = int(i);
+                    break;
+                }
+            }
+            for (unsigned int i = 0; i < nchildren; ++i) {
+                const Window cand = children[i];
+                if (cand == win_) continue;
+                XWindowAttributes attr{};
+                if (!XGetWindowAttributes(dpy_, cand, &attr) || attr.map_state != IsViewable) {
+                    continue;
+                }
+                char* wm_name = nullptr;
+                const bool is_evuios =
+                    (XFetchName(dpy_, cand, &wm_name) && wm_name && std::strncmp(wm_name, "EvuiOs", 6) == 0);
+                if (wm_name) XFree(wm_name);
+                if (is_evuios) {
+                    mapped_evuios.push_back(cand);
+                    if (my_idx >= 0 && int(i) < my_idx) {
+                        evuios_below_us = true;
+                    }
+                } else if (my_idx < 0 || int(i) > my_idx) {
+                    foreign_above_us = true;
+                }
+            }
+            XFree(children);
+        } else {
+            foreign_above_us = true;
+        }
+
+        if (foreign_above_us || evuios_below_us) {
+            if (foreign_above_us) {
+                XRaiseWindow(dpy_, win_);
+            }
+            for (Window ew : mapped_evuios) {
+                XRaiseWindow(dpy_, ew);
+            }
+        }
+
+        XSync(dpy_, False);
+        XSetErrorHandler(prev_handler);
+    }
+
     /// The daemon decides from gear and cameras; hidden is the default.
     void show(bool wanted) {
         if (wanted == shown_) return;
         shown_ = wanted;
-        if (wanted) XMapRaised(dpy_, win_);
-        else XUnmapWindow(dpy_, win_);
+        if (wanted) {
+            XMapWindow(dpy_, win_);
+            raise_below_evuios_overlays();
+        } else {
+            XUnmapWindow(dpy_, win_);
+        }
     }
 
     /// The tab grows to the left when it has something to say, so it comes with its size.
@@ -1070,6 +1140,7 @@ private:
         using namespace evui::tesla;
         constexpr uint8_t kTab = 3;
         last_layout_ = monotonic_ms();
+        no_raise_ = (flags & kNoRaise) != 0;
         // Under the finger, and until the daemon has heard about it, the tab and the grip stay where they were dragged.
         const bool dragged = (press_.active && press_.sliding) || last_layout_ < tab_moved_until_;
         const bool moved = mode != 0 && !dragged && std::exchange(tab_y_, tab_y) != tab_y;
@@ -1320,6 +1391,7 @@ private:
     bool video_pressed_ = false;
     bool shown_ = false;
     bool covered_ = false;
+    bool no_raise_ = false;
     int64_t next_raise_ = 0;
     int64_t last_layout_ = 0;
     bool tab_ = false;
@@ -1366,7 +1438,7 @@ int main(int argc, char** argv) {
     bool check_mic = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--version") || !std::strcmp(argv[i], "-V")) {
-            std::puts("0.9.9 (x11-vaapi-pipewire)");
+            std::puts("0.10.0 (x11-vaapi-pipewire)");
             return 0;
         } else if (!std::strcmp(argv[i], "--check-vaapi")) {
             check_only = true;

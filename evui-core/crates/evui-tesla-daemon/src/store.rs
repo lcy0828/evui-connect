@@ -248,6 +248,7 @@ impl DeviceStore {
         &self.state.client_id
     }
 
+    #[cfg(test)]
     pub fn hotspot(&self) -> (&str, &str) {
         (&self.state.hotspot_ssid, &self.state.hotspot_passphrase)
     }

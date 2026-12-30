@@ -68,11 +68,9 @@ docker run --rm --platform linux/amd64 \
         /work/dist/evui-tesla/bin/evui-tesla-presenter --version
     '
 
-mkdir -p "$DIST_DIR/scripts" "$DIST_DIR/licenses"
+mkdir -p "$DIST_DIR/licenses"
 # 字体和拼音词库编进了守护进程，许可要求随附声明。
 cp -f "$REPO_ROOT/evui-core/crates/evui-tesla-daemon/assets/"{NotoSansSC-OFL,pinyin-LICENSE}.txt "$DIST_DIR/licenses/"
-cp -f "$SCRIPT_DIR/car/"*.sh "$DIST_DIR/scripts/"
-chmod 755 "$DIST_DIR/scripts/"*.sh "$SCRIPT_DIR/deploy_to_car.sh"
 
 TARBALL="$TESLA_NATIVE_DIR/dist/evui-tesla-linux-amd64.tar.gz"
 if [ "$(uname -s)" = "Darwin" ]; then

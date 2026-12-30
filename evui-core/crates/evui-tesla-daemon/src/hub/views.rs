@@ -331,7 +331,12 @@ impl Hub {
         } else {
             self.vehicle.layout
         };
-        let rhd = self.cfg.car.borrow().as_ref().is_some_and(|r| r.right_hand_drive);
+        let (rhd, no_raise) = self
+            .cfg
+            .car
+            .borrow()
+            .as_ref()
+            .map_or((false, false), |r| (r.right_hand_drive, r.os_overlay));
         let place = encode_window_ipc_rhd(
             layout,
             ui::tab_size(&view),
@@ -339,6 +344,7 @@ impl Hub {
             ui::backdrop(dark),
             self.link() == LinkHealth::Silent,
             rhd,
+            no_raise,
         );
         if self.shown_window.as_ref() != Some(&place) {
             // Until the presenter reports the new size, draw for the size it was asked for.

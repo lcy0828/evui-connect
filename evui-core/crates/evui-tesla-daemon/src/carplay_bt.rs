@@ -1,24 +1,16 @@
-//! Tesla INFOZ BlueZ & Wireless CarPlay iAP2 Manager (`carplay_bt.rs`).
+//! Pure BlueZ `Profile1` & Wireless CarPlay iAP2 RFCOMM client (`carplay_bt.rs`).
 //!
-//! Responsibilities:
-//! 1. Probes Tesla Bluetooth topology (`/usr/bin/bt-type`, `/var/run/btd/bt-front`, `/sys/class/bluetooth/hci*`, `org.bluez`).
-//! 2. Optional opt-in RAM-only BlueZ switch (`switch_native_bluez`, never invoked automatically unless requested) for
-//!    `qca` / `qca-tcu` Synergy vehicles, preserving OEM pairing files and safely detaching powered UART `hci*`.
-//! 3. Registers `org.bluez.Profile1` endpoints (`WIRELESS_IAP_UUID`, `CARPLAY_UUID`, `PHONE_IAP_UUID`) on system D-Bus
-//!    so iPhones can dial inbound RFCOMM AND the daemon can initiate outbound RFCOMM to connected paired iPhones
-//!    (via BlueZ `ConnectProfile` or pure-Rust L2CAP SDP + `AF_BLUETOOTH` `BTPROTO_RFCOMM`).
-//! 4. Drives `evui_carplay::iap2::run_wireless_carplay_trigger` using the active car SoftAP credentials/channel + MFi
-//!    authenticator, keeping the iAP2 heartbeat alive while CarPlay AirPlay `:7000` runs.
+//! Platform boundary:
+//! - Hardware Bluetooth stack management & reversible RAM-only BlueZ switching (`qca`/`qca-tcu` <-> `bluez-*`)
+//!   belong exclusively to `EvuiOS` (`BluetoothManager::switch_native_bluez` via `/run/evuios/vehicle-feed.sock`).
+//! - This module contains ZERO `mount`, `sv`, `gpio`, or `HCIDEVDOWN` calls: it simply registers `org.bluez.Profile1`
+//!   endpoints (`WIRELESS_IAP_UUID`, `CARPLAY_UUID`, `PHONE_IAP_UUID`) when BlueZ is available, delegates user-requested
+//!   stack switches to `EvuiOS`, and drives `evui_carplay::iap2::run_wireless_carplay_trigger`.
 
 #[cfg(target_os = "linux")]
 use std::collections::{HashMap, HashSet};
 #[cfg(target_os = "linux")]
 use std::io;
-#[cfg(target_os = "linux")]
-use std::path::Path;
-use std::process::Command;
-#[cfg(target_os = "linux")]
-use std::process::Stdio;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 #[cfg(target_os = "linux")]
@@ -37,6 +29,7 @@ use evui_carplay::mfi::MfiAuthenticator;
 use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 
+use crate::evuios_feed::{EvuiOsBtStackState, EvuiOsCommand};
 use crate::softap::HotspotStatus;
 #[cfg(target_os = "linux")]
 use crate::softap::SOFTAP_IPV4;
@@ -75,12 +68,12 @@ pub struct CarPlayBtConfig {
     pub hotspot: watch::Receiver<HotspotStatus>,
     pub carplay_enabled: watch::Receiver<bool>,
     pub airplay_connected: Arc<AtomicBool>,
-    pub allow_bt_switch: bool,
+    pub os_bt: watch::Receiver<EvuiOsBtStackState>,
+    pub os_cmd_tx: mpsc::UnboundedSender<EvuiOsCommand>,
 }
 
-/// Read-only hardware & BlueZ readiness description for `--check-carplay`.
+/// Read-only BlueZ & MFi readiness summary for `--check-carplay`.
 pub async fn describe_carplay_readiness(mfi: Option<&dyn MfiAuthenticator>) -> String {
-    let bt_type = read_bt_type();
     let hcis = list_hci_adapters();
     let bluez = probe_bluez_adapter().await;
     let mfi_desc = match mfi {
@@ -92,26 +85,15 @@ pub async fn describe_carplay_readiness(mfi: Option<&dyn MfiAuthenticator>) -> S
         None => "source=none (no onboard MFi chip or identity.pk8+certificate.p7b)".to_owned(),
     };
     match bluez {
-        Ok((path, mac)) => format!(
-            "CarPlay bt_type={bt_type} hci={hcis:?} bluez=ready adapter={path} mac={mac} mfi=({mfi_desc})"
-        ),
-        Err(why) => format!(
-            "CarPlay bt_type={bt_type} hci={hcis:?} bluez=unavailable ({why}) mfi=({mfi_desc})"
-        ),
-    }
-}
-
-/// Public runtime switcher for CLI (`--switch-carplay-bt on|off`) and EvuiOS control page.
-pub fn switch_native_bluez(enable: bool) -> Result<String, String> {
-    if enable {
-        enable_native_bluez_ram_bind()
-    } else {
-        restore_stock_bt_ram_unbind()
+        Ok((path, mac)) => {
+            format!("CarPlay hci={hcis:?} bluez=ready adapter={path} mac={mac} mfi=({mfi_desc})")
+        }
+        Err(why) => format!("CarPlay hci={hcis:?} bluez=unavailable ({why}) mfi=({mfi_desc})"),
     }
 }
 
 /// Long-running background task keeping BlueZ iAP2 profiles registered and triggering Wireless CarPlay
-/// whenever a paired iPhone connects over Bluetooth while the car hotspot and MFi identity are ready.
+/// whenever a paired iPhone connects over Bluetooth while the `EvuiOS` car hotspot and MFi identity are ready.
 pub async fn run(
     cfg: CarPlayBtConfig,
     bt_mac_tx: watch::Sender<Option<String>>,
@@ -124,26 +106,47 @@ pub async fn run(
         .as_ref()
         .map_or_else(|| "none".to_owned(), |m| m.source_kind().as_str().to_owned());
     let mfi_ready = cfg.mfi.is_some();
-
-    if cfg.allow_bt_switch {
-        let bt_type = read_bt_type();
-        if matches!(bt_type.as_str(), "qca" | "qca-tcu") && probe_bluez_adapter().await.is_err() {
-            tracing::info!(%bt_type, "attempting opt-in RAM-only BlueZ switch for Wireless CarPlay");
-            match tokio::task::spawn_blocking(enable_native_bluez_ram_bind).await {
-                Ok(Ok(msg)) => tracing::info!("BlueZ switch succeeded: {msg}"),
-                Ok(Err(e)) => tracing::warn!("BlueZ switch skipped/failed: {e}"),
-                Err(e) => tracing::warn!("BlueZ switch join error: {e}"),
-            }
-        }
-    }
+    let mut os_bt_rx = cfg.os_bt.clone();
 
     loop {
         if *stop.borrow() {
             return;
         }
-        let bt_type = read_bt_type();
-        let can_switch_bluez = can_switch_native_bluez(&bt_type);
-        let bt_overridden = is_bt_type_bind_mounted();
+        let os_bt = os_bt_rx.borrow_and_update().clone();
+        let bt_type = if os_bt.bt_type.is_empty() {
+            "unknown".to_owned()
+        } else {
+            os_bt.bt_type.clone()
+        };
+        let can_switch_bluez = os_bt.can_switch_bluez;
+        let bt_overridden = os_bt.bt_overridden;
+
+        if let Some(enabling) = os_bt.switching {
+            status_tx.send_replace(CarPlayBtStatus {
+                bt_type,
+                bluez_ready: false,
+                can_switch_bluez,
+                bt_overridden,
+                bt_mac: None,
+                mfi_source: mfi_source.clone(),
+                mfi_ready,
+                connected_phone: None,
+                held_back: false,
+                active_stage: "switching".to_owned(),
+                detail: if enabling {
+                    "正在由 EvuiOS 无损内存切换至特斯拉内置 BlueZ 蓝牙栈（约 6 秒）…".to_owned()
+                } else {
+                    "正在由 EvuiOS 恢复特斯拉原厂蓝牙栈（约 4 秒）…".to_owned()
+                },
+            });
+            tokio::select! {
+                _ = stop.changed() => { if *stop.borrow() { return; } }
+                _ = os_bt_rx.changed() => {}
+                () = tokio::time::sleep(Duration::from_secs(2)) => {}
+            }
+            continue;
+        }
+
         let mut pending_ctrl: Option<CarPlayBtControl> = None;
 
         match probe_bluez_adapter().await {
@@ -153,11 +156,14 @@ pub async fn run(
                     *v = Some(mac.clone());
                     changed
                 });
-                let detail = if mfi_ready {
+                let detail = if let Some(err) = &os_bt.last_error {
+                    err.clone()
+                } else if mfi_ready {
                     format!("蓝牙 {mac} 与 MFi ({mfi_source}) 就绪，在原车蓝牙连上 iPhone 后自动拉起无线 CarPlay")
                 } else {
                     format!("蓝牙 {mac} 就绪，但缺少 MFi 认证（未检测到车载芯片或 mfi/ 证书文件）")
                 };
+                let stage = if os_bt.last_error.is_some() { "switch_error" } else { "ready" };
                 status_tx.send_replace(CarPlayBtStatus {
                     bt_type: bt_type.clone(),
                     bluez_ready: true,
@@ -168,7 +174,7 @@ pub async fn run(
                     mfi_ready,
                     connected_phone: None,
                     held_back: false,
-                    active_stage: "ready".to_owned(),
+                    active_stage: stage.to_owned(),
                     detail,
                 });
 
@@ -176,11 +182,9 @@ pub async fn run(
                     &cfg,
                     &adapter_path,
                     &mac,
-                    &bt_type,
-                    can_switch_bluez,
-                    bt_overridden,
                     &mfi_source,
                     &status_tx,
+                    &mut os_bt_rx,
                     &mut control_rx,
                     &mut stop,
                 )
@@ -196,13 +200,18 @@ pub async fn run(
                     *v = None;
                     had
                 });
-                let detail = if can_switch_bluez {
-                    format!(
-                        "原车蓝牙为 {bt_type}（非 BlueZ）；车载 MFi 认证{}，可一键内存切换至特斯拉内置 BlueZ 开启无线 CarPlay",
-                        if mfi_ready { "已就绪" } else { "未就绪" }
+                let (active_stage, detail) = if let Some(err) = &os_bt.last_error {
+                    ("switch_error".to_owned(), err.clone())
+                } else if can_switch_bluez {
+                    (
+                        "unavailable".to_owned(),
+                        format!(
+                            "原车蓝牙为 {bt_type}（非 BlueZ）；车载 MFi 认证{}，可调用 EvuiOS 一键切换至内置 BlueZ 开启无线 CarPlay",
+                            if mfi_ready { "已就绪" } else { "未就绪" }
+                        ),
                     )
                 } else {
-                    format!("BlueZ 蓝牙暂不可用：{why}")
+                    ("unavailable".to_owned(), format!("BlueZ 蓝牙暂不可用：{why}"))
                 };
                 status_tx.send_replace(CarPlayBtStatus {
                     bt_type,
@@ -214,7 +223,7 @@ pub async fn run(
                     mfi_ready,
                     connected_phone: None,
                     held_back: false,
-                    active_stage: "unavailable".to_owned(),
+                    active_stage,
                     detail,
                 });
 
@@ -224,6 +233,7 @@ pub async fn run(
                             return;
                         }
                     }
+                    _ = os_bt_rx.changed() => {}
                     ctrl = control_rx.recv() => {
                         pending_ctrl = ctrl;
                     }
@@ -238,12 +248,13 @@ pub async fn run(
                 CarPlayBtControl::RestoreStockBt => false,
                 CarPlayBtControl::HoldBack | CarPlayBtControl::ReconnectNow => continue,
             };
-            let bt_now = read_bt_type();
+            let _ = cfg.os_cmd_tx.send(EvuiOsCommand::SetBluezStack(enabling));
+            let cur = os_bt_rx.borrow().clone();
             status_tx.send_replace(CarPlayBtStatus {
-                bt_type: bt_now.clone(),
+                bt_type: if cur.bt_type.is_empty() { "unknown".into() } else { cur.bt_type },
                 bluez_ready: false,
-                can_switch_bluez: can_switch_native_bluez(&bt_now),
-                bt_overridden: is_bt_type_bind_mounted(),
+                can_switch_bluez: cur.can_switch_bluez,
+                bt_overridden: cur.bt_overridden,
                 bt_mac: None,
                 mfi_source: mfi_source.clone(),
                 mfi_ready,
@@ -251,34 +262,11 @@ pub async fn run(
                 held_back: false,
                 active_stage: "switching".to_owned(),
                 detail: if enabling {
-                    "正在无损内存切换至特斯拉内置 BlueZ 蓝牙栈（约 6 秒）…".to_owned()
+                    "正在由 EvuiOS 无损内存切换至特斯拉内置 BlueZ 蓝牙栈（约 6 秒）…".to_owned()
                 } else {
-                    "正在恢复特斯拉原厂蓝牙栈（约 4 秒）…".to_owned()
+                    "正在由 EvuiOS 恢复特斯拉原厂蓝牙栈（约 4 秒）…".to_owned()
                 },
             });
-            match tokio::task::spawn_blocking(move || switch_native_bluez(enabling)).await {
-                Ok(Ok(msg)) => tracing::info!(enabling, "CarPlay BT switch completed: {msg}"),
-                Ok(Err(e)) => {
-                    tracing::warn!(enabling, "CarPlay BT switch failed: {e}");
-                    let bt_after = read_bt_type();
-                    status_tx.send_replace(CarPlayBtStatus {
-                        bt_type: bt_after.clone(),
-                        bluez_ready: false,
-                        can_switch_bluez: can_switch_native_bluez(&bt_after),
-                        bt_overridden: is_bt_type_bind_mounted(),
-                        bt_mac: None,
-                        mfi_source: mfi_source.clone(),
-                        mfi_ready,
-                        connected_phone: None,
-                        held_back: false,
-                        active_stage: "switch_error".to_owned(),
-                        detail: e,
-                    });
-                    tokio::time::sleep(Duration::from_secs(3)).await;
-                }
-                Err(e) => tracing::warn!(enabling, "CarPlay BT switch join error: {e}"),
-            }
-            continue;
         }
     }
 }
@@ -287,9 +275,6 @@ pub async fn run(
 struct SharedProfileState {
     cfg: CarPlayBtConfig,
     bt_mac: String,
-    bt_type: String,
-    can_switch_bluez: bool,
-    bt_overridden: bool,
     mfi_source: String,
     status_tx: watch::Sender<CarPlayBtStatus>,
     stop_rx: watch::Receiver<bool>,
@@ -363,11 +348,12 @@ impl SharedProfileState {
                     TriggerStage::WifiConfigSent => ("wifi_sent", "已向 iPhone 下发车机 5 GHz 热点凭证"),
                     TriggerStage::StartSessionSent => ("carplay_started", "已通知 iPhone 启动无线 CarPlay"),
                 };
+                let os = state.cfg.os_bt.borrow().clone();
                 state.status_tx.send_replace(CarPlayBtStatus {
-                    bt_type: state.bt_type.clone(),
+                    bt_type: if os.bt_type.is_empty() { "bluez".into() } else { os.bt_type },
                     bluez_ready: true,
-                    can_switch_bluez: state.can_switch_bluez,
-                    bt_overridden: state.bt_overridden,
+                    can_switch_bluez: os.can_switch_bluez,
+                    bt_overridden: os.bt_overridden,
                     bt_mac: Some(state.bt_mac.clone()),
                     mfi_source: state.mfi_source.clone(),
                     mfi_ready: true,
@@ -449,11 +435,9 @@ async fn serve_bluez_session(
     cfg: &CarPlayBtConfig,
     adapter_path: &str,
     bt_mac: &str,
-    bt_type: &str,
-    can_switch_bluez: bool,
-    bt_overridden: bool,
     mfi_source: &str,
     status_tx: &watch::Sender<CarPlayBtStatus>,
+    os_bt_rx: &mut watch::Receiver<EvuiOsBtStackState>,
     control_rx: &mut mpsc::UnboundedReceiver<CarPlayBtControl>,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Option<CarPlayBtControl>, String> {
@@ -462,9 +446,6 @@ async fn serve_bluez_session(
     let state = Arc::new(SharedProfileState {
         cfg: cfg.clone(),
         bt_mac: bt_mac.to_owned(),
-        bt_type: bt_type.to_owned(),
-        can_switch_bluez,
-        bt_overridden,
         mfi_source: mfi_source.to_owned(),
         status_tx: status_tx.clone(),
         stop_rx: stop.clone(),
@@ -533,6 +514,22 @@ async fn serve_bluez_session(
                     break;
                 }
             }
+            Ok(()) = os_bt_rx.changed() => {
+                let os = os_bt_rx.borrow_and_update().clone();
+                if os.switching.is_some() {
+                    break;
+                }
+                status_tx.send_if_modified(|st| {
+                    let next_bt = if os.bt_type.is_empty() { st.bt_type.clone() } else { os.bt_type.clone() };
+                    let changed = st.bt_type != next_bt
+                        || st.can_switch_bluez != os.can_switch_bluez
+                        || st.bt_overridden != os.bt_overridden;
+                    st.bt_type = next_bt;
+                    st.can_switch_bluez = os.can_switch_bluez;
+                    st.bt_overridden = os.bt_overridden;
+                    changed
+                });
+            }
             ctrl = control_rx.recv() => {
                 match ctrl {
                     Some(CarPlayBtControl::HoldBack) => {
@@ -555,7 +552,6 @@ async fn serve_bluez_session(
                         });
                     }
                     Some(CarPlayBtControl::ReconnectNow) => {
-                        // Stop any lingering iAP2 RFCOMM heartbeat worker so a fresh StartSession is dialed immediately.
                         state.stop_all();
                         state.held_back.lock().unwrap().clear();
                         status_tx.send_modify(|st| {
@@ -596,8 +592,6 @@ async fn serve_bluez_session(
         if !try_trigger {
             continue;
         }
-        // Always refresh connected BlueZ iAP2 devices so UI shows the real iPhone name and
-        // releases manual holdback automatically once the phone disconnects from Bluetooth.
         let devices = list_connected_iap2_devices(&conn, adapter_path).await.unwrap_or_default();
         let connected_paths: HashSet<&str> = devices.iter().map(|(p, _, _)| p.as_str()).collect();
         {
@@ -639,13 +633,11 @@ async fn serve_bluez_session(
         {
             continue;
         }
-        // Check for paired & connected iPhones advertising iAP2 that have not dialed inbound yet.
         for (dev_path, dev_mac, _alias) in devices {
             if state.has_active_worker(&dev_path) || state.is_held_back(&dev_path) || state.is_held_back("*") {
                 continue;
             }
             tracing::info!(device = %dev_path, mac = %dev_mac, "proactively initiating Wireless CarPlay iAP2");
-            // First try BlueZ ConnectProfile (invokes our registered Profile1.NewConnection)
             if conn
                 .call_method(
                     Some("org.bluez"),
@@ -659,7 +651,6 @@ async fn serve_bluez_session(
             {
                 continue;
             }
-            // Fallback: direct L2CAP SDP lookup + raw AF_BLUETOOTH RFCOMM socket
             let mac_clone = dev_mac.clone();
             if let Ok(Ok(fd)) = tokio::task::spawn_blocking(move || connect_rfcomm_direct(&mac_clone)).await {
                 let _ = state.spawn_rfcomm_fd(dev_path, fd);
@@ -690,16 +681,15 @@ async fn serve_bluez_session(
     _cfg: &CarPlayBtConfig,
     _adapter_path: &str,
     _bt_mac: &str,
-    _bt_type: &str,
-    _can_switch_bluez: bool,
-    _bt_overridden: bool,
     _mfi_source: &str,
     _status_tx: &watch::Sender<CarPlayBtStatus>,
+    os_bt_rx: &mut watch::Receiver<EvuiOsBtStackState>,
     control_rx: &mut mpsc::UnboundedReceiver<CarPlayBtControl>,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Option<CarPlayBtControl>, String> {
     tokio::select! {
         _ = stop.wait_for(|s| *s) => Ok(None),
+        _ = os_bt_rx.changed() => Ok(None),
         ctrl = control_rx.recv() => Ok(ctrl),
     }
 }
@@ -818,16 +808,6 @@ fn front_adapter_path() -> Option<String> {
     Some(format!("/org/bluez/hci{idx}"))
 }
 
-fn read_bt_type() -> String {
-    Command::new("/usr/bin/bt-type")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unknown".to_owned())
-}
-
 fn list_hci_adapters() -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(rd) = std::fs::read_dir("/sys/class/bluetooth") {
@@ -841,260 +821,6 @@ fn list_hci_adapters() -> Vec<String> {
     }
     out.sort();
     out
-}
-
-fn can_switch_native_bluez(bt_type: &str) -> bool {
-    matches!(bt_type, "qca" | "qca-tcu")
-        || bt_type.starts_with("bluez-")
-        || std::path::Path::new("/sys/bus/platform/devices/BTQC6595:00").exists()
-}
-
-fn is_mountpoint(target: &str) -> bool {
-    std::fs::read_to_string("/proc/mounts")
-        .is_ok_and(|m| m.lines().any(|l| l.split_whitespace().nth(1) == Some(target)))
-}
-
-fn is_bt_type_bind_mounted() -> bool {
-    is_mountpoint("/usr/bin/bt-type")
-}
-
-#[cfg(target_os = "linux")]
-fn run_quiet(bin: &str, args: &[&str]) -> bool {
-    Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
-}
-
-#[cfg(target_os = "linux")]
-fn run_sv(args: &[&str]) -> bool {
-    let bin = ["/sbin/sv", "/usr/bin/sv", "/bin/sv"]
-        .into_iter()
-        .find(|p| Path::new(p).exists())
-        .unwrap_or("sv");
-    run_quiet(bin, args)
-}
-
-#[cfg(target_os = "linux")]
-fn list_uart_hci_adapters() -> Vec<String> {
-    let mut out = Vec::new();
-    let Ok(rd) = std::fs::read_dir("/sys/class/bluetooth") else {
-        return out;
-    };
-    for e in rd.flatten() {
-        let Some(name) = e.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if !name.starts_with("hci") {
-            continue;
-        }
-        let target = std::fs::read_link(e.path())
-            .map(|p| p.to_string_lossy().into_owned())
-            .unwrap_or_default();
-        if target.contains("/virtual/") || target.contains("/usb") {
-            continue;
-        }
-        out.push(name);
-    }
-    out.sort();
-    out
-}
-
-/// Safely brings down and detaches UART `hci*` adapters WHILE `BMP-BT-REG-ON=1` (powered ON)
-/// before cutting chip power, avoiding Linux 5.4 `hci_uart` D-state deadlocks.
-#[cfg(target_os = "linux")]
-fn safe_detach_uart_hci_while_powered() -> Result<(), String> {
-    const AF_BLUETOOTH: libc::c_int = 31;
-    const BTPROTO_HCI: libc::c_int = 1;
-    const HCIDEVDOWN: libc::Ioctl = 0x4004_48CAu32 as libc::Ioctl;
-
-    let _ = run_sv(&["stop", "qtcar-bluetooth"]);
-    let _ = run_sv(&["force-stop", "btd", "obexd", "dbus-session-btd", "btd-helper", "bluetoothd"]);
-
-    let uart_hcis = list_uart_hci_adapters();
-    if uart_hcis.is_empty() {
-        let _ = run_sv(&["force-stop", "btattach"]);
-        return Ok(());
-    }
-
-    let gpio = ["/usr/bin/gpio", "/bin/gpio", "/sbin/gpio"]
-        .into_iter()
-        .find(|p| Path::new(p).exists())
-        .unwrap_or("gpio");
-    let _ = run_quiet(gpio, &["BMP-BT-REG-ON", "1"]);
-
-    let hs = unsafe { libc::socket(AF_BLUETOOTH, libc::SOCK_RAW | libc::SOCK_CLOEXEC, BTPROTO_HCI) };
-    if hs >= 0 {
-        for name in &uart_hcis {
-            if let Some(idx) = name.strip_prefix("hci").and_then(|s| s.parse::<libc::c_int>().ok()) {
-                let _ = unsafe { libc::ioctl(hs, HCIDEVDOWN, idx) };
-            }
-        }
-        unsafe { libc::close(hs) };
-    }
-    std::thread::sleep(Duration::from_millis(250));
-    let _ = run_sv(&["force-stop", "btattach"]);
-
-    for _ in 0..24 {
-        if list_uart_hci_adapters().is_empty() {
-            return Ok(());
-        }
-        std::thread::sleep(Duration::from_millis(250));
-    }
-    Err("内核蓝牙驱动 hci0 未能安全卸载，请重启车机屏幕后重试".to_owned())
-}
-
-/// Bind-mounts a RAM-only safety wrapper over `/usr/bin/bt-power-mcu` so car sleep / `bt-power cycle`
-/// always stops `bluetoothd` + `btattach` and waits for `hci0` to vanish BEFORE cutting `BMP-BT-REG-ON`.
-#[cfg(target_os = "linux")]
-fn stage_and_bind_bt_power_guard() {
-    use std::os::unix::fs::PermissionsExt;
-    const STAGE_POWER: &str = "/run/evui-tesla/bt-power-mcu-bluez";
-
-    if !Path::new("/usr/bin/bt-power-mcu").exists() || is_mountpoint("/usr/bin/bt-power-mcu") {
-        return;
-    }
-    let Ok(orig) = std::fs::read_to_string("/usr/bin/bt-power-mcu") else {
-        return;
-    };
-    let needle = "gpio BMP-BT-REG-ON 0;";
-    if !orig.contains(needle) {
-        return;
-    }
-    let guard = concat!(
-        "if is_bluez_bt && [ -d /sys/class/bluetooth/hci0 ]; then\n",
-        "        /sbin/sv force-stop bluetoothd >/dev/null 2>&1 || true;\n",
-        "        /sbin/sv force-stop btattach >/dev/null 2>&1 || true;\n",
-        "        _w=0;\n",
-        "        while [ \"$_w\" -lt 25 ] && [ -d /sys/class/bluetooth/hci0 ]; do\n",
-        "            sleep 0.2;\n",
-        "            _w=$((_w + 1));\n",
-        "        done;\n",
-        "    fi;\n",
-        "    gpio BMP-BT-REG-ON 0;"
-    );
-    let patched = orig.replacen(needle, guard, 1);
-    let _ = std::fs::create_dir_all("/run/evui-tesla");
-    if std::fs::write(STAGE_POWER, patched).is_ok()
-        && std::fs::set_permissions(STAGE_POWER, std::fs::Permissions::from_mode(0o755)).is_ok()
-    {
-        let _ = run_quiet("/bin/mount", &["--bind", STAGE_POWER, "/usr/bin/bt-power-mcu"])
-            || run_quiet("mount", &["--bind", STAGE_POWER, "/usr/bin/bt-power-mcu"]);
-    }
-}
-
-/// Optional RAM-only `/usr/bin/bt-type` switch (`qca` / `qca-tcu` -> `bluez-qca` / `bluez-tcu`),
-/// reversible at runtime or automatically on reboot. Never writes to read-only RootFS.
-fn enable_native_bluez_ram_bind() -> Result<String, String> {
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err("Linux-only".to_owned())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        use std::os::unix::fs::PermissionsExt;
-
-        const STAGE_TYPE: &str = "/run/evui-tesla/bt-type-bluez";
-        safe_detach_uart_hci_while_powered()?;
-
-        let _ = std::fs::create_dir_all("/run/evui-tesla");
-        let script = concat!(
-            "#!/bin/sh\n",
-            "if [ -f /usr/bin/is-tcu-available ] && is-tcu-available; then\n",
-            "    MODEM_TYPE=$(modem-type)\n",
-            "    case \"$MODEM_TYPE\" in\n",
-            "        tcu) echo bluez-tcu ;;\n",
-            "        *)   echo qca-\"$MODEM_TYPE\" ;;\n",
-            "    esac\n",
-            "else\n",
-            "    if [ -d /sys/bus/platform/devices/BTQC6595:00 ]; then\n",
-            "        echo bluez-qca\n",
-            "    else\n",
-            "        echo bluez-bcm\n",
-            "    fi\n",
-            "fi\n"
-        );
-        std::fs::write(STAGE_TYPE, script).map_err(|e| format!("write {STAGE_TYPE}: {e}"))?;
-        std::fs::set_permissions(STAGE_TYPE, std::fs::Permissions::from_mode(0o755))
-            .map_err(|e| format!("chmod {STAGE_TYPE}: {e}"))?;
-        let _ = std::fs::remove_file("/var/run/btd/bt-front");
-
-        if !is_bt_type_bind_mounted()
-            && !run_quiet("/bin/mount", &["--bind", STAGE_TYPE, "/usr/bin/bt-type"])
-            && !run_quiet("mount", &["--bind", STAGE_TYPE, "/usr/bin/bt-type"])
-        {
-            let _ = restore_stock_bt_ram_unbind();
-            return Err("内存挂载 /usr/bin/bt-type 失败（已恢复原厂蓝牙）".to_owned());
-        }
-        stage_and_bind_bt_power_guard();
-
-        let _ = run_quiet("/usr/bin/bt-power", &["cycle"]);
-
-        let mut found_hci: Option<String> = None;
-        for step in 0..60 {
-            let list = list_uart_hci_adapters();
-            if let Some(first) = list.into_iter().next() {
-                found_hci = Some(first.clone());
-                let front_ok = std::fs::read_to_string("/var/run/btd/bt-front")
-                    .is_ok_and(|s| !s.trim().is_empty());
-                if front_ok {
-                    break;
-                }
-                if step >= 12 {
-                    let _ = std::fs::create_dir_all("/var/run/btd");
-                    let _ = std::fs::write("/var/run/btd/bt-front", format!("{first}\n"));
-                    let _ = run_quiet("/bin/chown", &["bt:bt", "/var/run/btd/bt-front"]);
-                    break;
-                }
-            }
-            std::thread::sleep(Duration::from_millis(250));
-        }
-
-        let Some(hci_name) = found_hci else {
-            let _ = restore_stock_bt_ram_unbind();
-            return Err("原车蓝牙芯片未能在 15 秒内切换至 BlueZ HCI（已自动回滚原厂蓝牙）".to_owned());
-        };
-
-        // Allow QCA UART firmware download (`gnbtfw20.tlv` + `gnnv20.bin`) to settle before bluetoothd starts.
-        std::thread::sleep(Duration::from_millis(2200));
-        let _ = run_sv(&["start", "bluetoothd"]);
-        let _ = run_sv(&["start", "qtcar-bluetooth"]);
-        let _ = run_sv(&["up", "btd"]);
-        Ok(format!("switched bt-type={} hci={hci_name}", read_bt_type()))
-    }
-}
-
-/// Cleanly restores Tesla's stock Bluetooth stack by unmounting RAM overlays and restarting `qtcar-bluetooth`.
-fn restore_stock_bt_ram_unbind() -> Result<String, String> {
-    #[cfg(not(target_os = "linux"))]
-    {
-        Err("Linux-only".to_owned())
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let detach_res = safe_detach_uart_hci_while_powered();
-        for target in ["/usr/bin/bt-power-mcu", "/usr/bin/bt-type"] {
-            for _ in 0..5 {
-                if !is_mountpoint(target) {
-                    break;
-                }
-                let _ = run_quiet("/bin/umount", &["-l", target]) || run_quiet("umount", &["-l", target]);
-                std::thread::sleep(Duration::from_millis(120));
-            }
-        }
-        let _ = std::fs::remove_file("/var/run/btd/bt-front");
-        let _ = std::fs::remove_file("/run/evui-tesla/bt-type-bluez");
-        let _ = std::fs::remove_file("/run/evui-tesla/bt-power-mcu-bluez");
-        if detach_res.is_ok() {
-            let _ = run_quiet("/usr/bin/bt-power", &["cycle"]);
-            let _ = run_sv(&["start", "qtcar-bluetooth"]);
-        }
-        detach_res?;
-        Ok(format!("restored bt-type={}", read_bt_type()))
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1245,7 +971,6 @@ fn connect_rfcomm_direct(mac: &str) -> io::Result<std::os::fd::OwnedFd> {
     }
     let bdaddr = BdAddr { b };
 
-    // Pure-Rust L2CAP PSM=1 SDP ServiceSearchAttribute query for PHONE_IAP_UUID
     const IAP2_UUID_BYTES: [u8; 16] = [
         0x00, 0x00, 0x00, 0x00, 0xDE, 0xCA, 0xFA, 0xDE,
         0xDE, 0xCA, 0xDE, 0xAF, 0xDE, 0xCA, 0xCA, 0xFE,

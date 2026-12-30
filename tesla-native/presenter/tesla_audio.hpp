@@ -33,27 +33,37 @@ extern "C" {
 
 namespace evui::tesla {
 
-/// Safe ref-counted acquisition of Tesla's `mediaserver` cabin audio route via `/var/run/audiod/audiod.sock`.
-/// Never disables a stream owned by Tesla native media or another service.
-class AudiodRoute {
+/// Global cabin audio focus client delegating `mediaserver` `SINK_CABIN` routing & native-media pause
+/// to `EvuiOS` (`/run/evuios/audio-focus.sock`, overridable via `EVUIOS_AUDIO_FOCUS_SOCK`).
+///
+/// Holds an active AF_UNIX lease socket open while `users_ > 0`: if `evui-tesla-presenter` exits or crashes,
+/// kernel socket teardown triggers `EvuiOS`'s RAII `ClientLeaseGuard` to release cabin focus automatically.
+class EvuiOsAudioFocus {
 public:
-    explicit AudiodRoute(const char* sock_path = "/var/run/audiod/audiod.sock") : path_(sock_path) {}
+    explicit EvuiOsAudioFocus(const char* sock_path = nullptr)
+        : path_(sock_path ? sock_path : default_socket_path()) {}
+
+    ~EvuiOsAudioFocus() { close_fd(); }
+
+    static const char* default_socket_path() {
+        const char* env_p = std::getenv("EVUIOS_AUDIO_FOCUS_SOCK");
+        return (env_p && *env_p) ? env_p : "/run/evuios/audio-focus.sock";
+    }
 
     bool acquire() {
         std::lock_guard<std::mutex> lock(mu_);
         if (users_ == 0) {
-            auto st = query_status();
-            if (st == State::Absent) {
-                std::string reply;
-                if (!request("stream evui enable mediaserver cabin\n", reply)) {
-                    disable_if_owned();
-                    return false;
-                }
-                st = State::Owned;
+            const auto now = std::chrono::steady_clock::now();
+            if (has_failed_ && now - last_fail_ < std::chrono::milliseconds(500)) {
+                return false;
             }
-            if (st != State::Owned && st != State::Shared) return false;
-            owned_ = (st == State::Owned);
-            std::fprintf(stderr, "[evui-audio] audiod mediaserver cabin %s\n", owned_ ? "acquired" : "shared");
+            if (!open_and_acquire_locked()) {
+                has_failed_ = true;
+                last_fail_ = now;
+                close_fd();
+                return false;
+            }
+            has_failed_ = false;
         }
         ++users_;
         return true;
@@ -61,110 +71,88 @@ public:
 
     void release() {
         std::lock_guard<std::mutex> lock(mu_);
-        if (users_ > 0 && --users_ == 0 && owned_) {
-            disable_if_owned();
-            owned_ = false;
+        if (users_ > 0 && --users_ == 0) {
+            if (fd_ >= 0) {
+                static constexpr const char kRel[] = "{\"cmd\":\"release\",\"role\":\"media\"}\n";
+                (void)::send(fd_, kRel, sizeof(kRel) - 1, MSG_NOSIGNAL);
+            }
+            close_fd();
+            std::fprintf(stderr, "[evui-audio] EvuiOS cabin audio focus released\n");
         }
     }
 
     void recover() {
         std::lock_guard<std::mutex> lock(mu_);
-        if (users_ == 0) disable_if_owned();
+        if (users_ == 0) close_fd();
     }
 
 private:
-    enum class State { Absent, Owned, Shared, Busy, Error };
+    void close_fd() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+    }
 
-    bool request(const char* cmd, std::string& reply) const {
+    bool open_and_acquire_locked() {
+        close_fd();
         sockaddr_un addr{};
         addr.sun_family = AF_UNIX;
         if (path_.size() >= sizeof(addr.sun_path)) return false;
         std::memcpy(addr.sun_path, path_.c_str(), path_.size() + 1);
+
         int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (fd < 0) return false;
-        struct Guard {
-            int fd;
-            ~Guard() { ::close(fd); }
-        } guard{fd};
-        timeval tv{0, 150000};
-        const size_t len = std::strlen(cmd);
+        timeval tv{0, 450000};
+        static constexpr const char kAcq[] =
+            "{\"cmd\":\"acquire\",\"app\":\"evui.connect\",\"role\":\"media\"}\n";
         if (::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv)) != 0 ||
             ::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv)) != 0 ||
             ::connect(fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
-            ::send(fd, cmd, len, MSG_NOSIGNAL) != ssize_t(len)) {
+            ::send(fd, kAcq, sizeof(kAcq) - 1, MSG_NOSIGNAL) != ssize_t(sizeof(kAcq) - 1)) {
+            ::close(fd);
             return false;
         }
-        reply.clear();
-        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(200);
-        while (reply.size() < 65536 && std::chrono::steady_clock::now() < deadline) {
-            char buf[4096];
+        std::string reply;
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(500);
+        while (reply.size() < 4096 && std::chrono::steady_clock::now() < deadline) {
+            char buf[512];
             const ssize_t n = ::recv(fd, buf, sizeof(buf), 0);
-            if (n <= 0) return false;
+            if (n <= 0) {
+                ::close(fd);
+                return false;
+            }
             reply.append(buf, size_t(n));
-            if (reply == "ok\n" ||
-                (reply.size() >= 4 && reply.compare(reply.size() - 4, 4, "\nok\n") == 0)) {
+            const auto nl = reply.find('\n');
+            if (nl != std::string::npos) {
+                const std::string line = reply.substr(0, nl);
+                const bool ok = line.find("\"ok\":true") != std::string::npos ||
+                                line.find("\"ok\": true") != std::string::npos;
+                if (!ok) {
+                    std::fprintf(stderr, "[evui-audio] EvuiOS audio-focus denied: %s\n", line.c_str());
+                    ::close(fd);
+                    return false;
+                }
+                fd_ = fd;
+                std::fprintf(stderr, "[evui-audio] EvuiOS cabin audio focus acquired: %s\n", line.c_str());
                 return true;
             }
-            if (reply.rfind("error ", 0) == 0) return false;
         }
+        ::close(fd);
         return false;
-    }
-
-    State query_status() const {
-        std::string reply;
-        if (!request("stream-dump\n", reply) || reply.find("stream list:") == std::string::npos) {
-            return State::Error;
-        }
-        std::istringstream lines(reply);
-        std::string line, name, owner, sink, pcm;
-        bool enabled = false;
-        State result = State::Absent;
-        while (std::getline(lines, line)) {
-            std::istringstream fields(line);
-            std::string key, value;
-            fields >> key >> value;
-            if (key == "stream:" || key.empty() || key == "ok") {
-                if (name == "mediaserver" || pcm == "mediaserver") {
-                    if (owner.empty() || pcm.empty() || sink.empty()) return State::Error;
-                    if (name == "mediaserver" && owner == "evui") return State::Owned;
-                    if (enabled && sink == "SINK_CABIN") result = State::Shared;
-                    else if (name == "mediaserver") return State::Busy;
-                }
-                name = (key == "stream:") ? value : "";
-                owner.clear();
-                pcm.clear();
-                sink.clear();
-                enabled = false;
-            } else if (key == "owner:") {
-                owner = value;
-            } else if (key == "pcm:") {
-                pcm = value;
-            } else if (key == "sink:") {
-                sink = value;
-            } else if (key == "enabled:") {
-                enabled = (value == "1");
-            }
-        }
-        return result;
-    }
-
-    void disable_if_owned() {
-        if (query_status() == State::Owned) {
-            std::string reply;
-            const bool ok = request("stream evui disable mediaserver\n", reply);
-            std::fprintf(stderr, "[evui-audio] audiod mediaserver cabin %s\n", ok ? "released" : "release failed");
-        }
     }
 
     std::string path_;
     std::mutex mu_;
+    int fd_ = -1;
     int users_ = 0;
-    bool owned_ = false;
+    bool has_failed_ = false;
+    std::chrono::steady_clock::time_point last_fail_{};
 };
 
 /// Dual-sink Tesla PipeWire/ALSA audio output:
 /// - Navigation / Voice prompts -> `app_out_announcement` (mono 48 kHz, mixes over Tesla native music!)
-/// - Media / Telephony -> `mediaserver` (stereo 48 kHz + safe `AudiodRoute` cabin acquire)
+/// - Media / Telephony -> `mediaserver` (stereo 48 kHz + `EvuiOsAudioFocus` cabin focus lease)
 class TeslaAudioEngine {
 public:
     static constexpr int kOutRate = 48000;
@@ -250,7 +238,7 @@ public:
 
     static int self_test() {
         ensure_pipewire_env();
-        AudiodRoute route;
+        EvuiOsAudioFocus route;
         route.recover();
         const int r1 = probe_sink("app_out_announcement", 1, nullptr);
         const int r2 = probe_sink("mediaserver", 2, &route);
@@ -265,7 +253,7 @@ private:
         snd_pcm_t* handle = nullptr;
         std::string device;
         int channels = 2;
-        AudiodRoute* route = nullptr;
+        EvuiOsAudioFocus* route = nullptr;
 
         ~PcmSink() { close(); }
 
@@ -278,7 +266,7 @@ private:
             route = nullptr;
         }
 
-        bool open(const char* dev, int ch, AudiodRoute* r) {
+        bool open(const char* dev, int ch, EvuiOsAudioFocus* r) {
             if (handle && device == dev && channels == ch) return true;
             close();
             int rc = snd_pcm_open(&handle, dev, SND_PCM_STREAM_PLAYBACK, SND_PCM_NONBLOCK);
@@ -325,7 +313,7 @@ private:
         }
     };
 
-    static int probe_sink(const char* dev, int ch, AudiodRoute* route) {
+    static int probe_sink(const char* dev, int ch, EvuiOsAudioFocus* route) {
         PcmSink pcm;
         if (!pcm.open(dev, ch, route)) return 1;
         std::vector<int16_t> silence(size_t(kOutRate / 50) * size_t(ch), 0); // 20 ms
@@ -713,7 +701,7 @@ private:
         int swr_ch_ = 0;
     };
 
-    AudiodRoute route_;
+    EvuiOsAudioFocus route_;
     std::atomic<uint8_t> explicit_duck_pct_{100};
     std::atomic<uint16_t> duck_ramp_ms_{250};
     std::atomic<int64_t> prompt_duck_until_ms_{0};

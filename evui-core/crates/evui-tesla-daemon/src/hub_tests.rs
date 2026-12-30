@@ -33,7 +33,7 @@ use crate::vehicle::{Bluetooth, CarReading, Sound, Source};
 
 const WINDOW: (u16, u16) = (1920, 1040);
 const NAME: &str = "小米 17";
-const PARKED: CarReading = CarReading { gear: VehicleGear::Park, camera_showing: false, camera_on_the_left: false, gear_strip: false, warning: false, ui_popup: false, dark_mode: true, right_hand_drive: false, bluetooth: Bluetooth::Unknown, sound: Sound { source: Source::Unknown, phone_plays: false, native_playing: false }, telemetry: evui_media_bus::VehicleTelemetry { gear: VehicleGear::Park, speed_mps: None, soc_percent: None, rated_range_km: None, energy_wh: None, capacity_wh: None, charging: None, outside_c: None, inside_c: None, gps: None, left_turn_signal: false, right_turn_signal: false, autopilot_active: false, cruise_set_kph: None, speed_limit_kph: None, power_kw: None, speed_unit_mph: false }, speed_fresh: false };
+const PARKED: CarReading = CarReading { gear: VehicleGear::Park, camera_showing: false, camera_on_the_left: false, gear_strip: false, warning: false, ui_popup: false, os_overlay: false, dark_mode: true, right_hand_drive: false, bluetooth: Bluetooth::Unknown, sound: Sound { source: Source::Unknown, phone_plays: false, native_playing: false }, telemetry: evui_media_bus::VehicleTelemetry { gear: VehicleGear::Park, speed_mps: None, soc_percent: None, rated_range_km: None, energy_wh: None, capacity_wh: None, charging: None, outside_c: None, inside_c: None, gps: None, left_turn_signal: false, right_turn_signal: false, autopilot_active: false, cruise_set_kph: None, speed_limit_kph: None, power_kw: None, speed_unit_mph: false }, speed_fresh: false };
 const FULL: HeadunitViewportLayout = HeadunitViewportLayout::FullWidth;
 
 struct Bench {

@@ -13,9 +13,8 @@ mirror up "drawbox=x=717:y=0:w=486:h=1080:color=0x406080:t=fill"; mirror side "d
 IP=$(hostname -I | awk '{print $1}')
 shot(){ import -window root $OUT/$1.png; echo "截图 $1"; }
 tap(){ xdotool mousemove $1 $2; sleep .1; xdotool mousedown 1; sleep .05; xdotool mouseup 1; }
-mkdir -p /run/dbus; dbus-uuidgen --ensure; printf '<busconfig><policy context="default"><allow own="com.tesla.Debug"/><allow send_destination="com.tesla.Debug"/><allow own="com.tesla.CenterDisplayDbus"/><allow send_destination="com.tesla.CenterDisplayDbus"/></policy></busconfig>' >/etc/dbus-1/system.d/fake-car.conf
-dbus-daemon --system --fork
-echo VAPI_shiftState=P >/tmp/car; /bench/fake_car /tmp/car & CAR=$!
+mkdir -p /run/evuios
+echo VAPI_shiftState=P >/tmp/car; /bench/fake_car /tmp/car /run/evuios/vehicle-feed.sock & CAR=$!
 # 窗口状态：IsViewable 为显示，IsUnMapped 为隐藏。
 window(){ xwininfo -name EVUIView 2>/dev/null | awk '/Map State/{s=$3} /-geometry/{g=$2} END{print s, g}'; }
 place(){ xwininfo -name EVUIView 2>/dev/null | awk '/Absolute upper-left Y/{print $4}'; }

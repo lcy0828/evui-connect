@@ -102,6 +102,10 @@ pub enum ClientEvent {
     Input(PresenterInboundEvent),
     /// The presenter fell behind or just attached and needs a fresh keyframe.
     NeedKeyFrame,
+    /// `EvuiOS` opened another foreground app/home from the top bar and asked projection to fold to its tab.
+    OsMinimize,
+    /// `EvuiOS` tapped `evui.connect` from the top bar quick-control panel.
+    OsRestore,
     Gone,
 }
 

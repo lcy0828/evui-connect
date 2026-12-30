@@ -256,6 +256,7 @@ fn action(a: &UiAction) -> Value {
         UiAction::Disconnect => json!(["disconnect"]),
         UiAction::Minimize => json!(["hide"]),
         UiAction::Restore => json!(["open"]),
+        UiAction::EnableHotspot => json!(["enable_hotspot"]),
         UiAction::Key(_) => json!(["key"]),
     }
 }

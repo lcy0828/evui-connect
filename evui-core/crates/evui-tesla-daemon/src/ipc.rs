@@ -33,6 +33,7 @@ pub const IPC_MSG_AUDIO_CONTROL: u8 = 0x22;
 pub const IPC_MSG_UI_SURFACE_PATCH: u8 = 0x23;
 const STILL: u8 = 1;
 const RHD: u8 = 2;
+const NO_RAISE: u8 = 4;
 
 /// First message of every presenter client (`body = [1]`).
 pub const IPC_MSG_HELLO: u8 = 0x10;
@@ -317,10 +318,11 @@ fn layout_code(layout: HeadunitViewportLayout) -> u8 {
 /// the tab is centred on row `y`.
 #[cfg(test)]
 pub fn encode_window_ipc(layout: HeadunitViewportLayout, tab: Option<(u16, u16)>, y: u16, [r, g, b]: [u8; 3], still: bool) -> Bytes {
-    encode_window_ipc_rhd(layout, tab, y, [r, g, b], still, false)
+    encode_window_ipc_rhd(layout, tab, y, [r, g, b], still, false, false)
 }
 
-/// Same as [`encode_window_ipc`] with explicit right-hand-drive mirroring flag for [`HeadunitViewportLayout::SideCluster`].
+/// Same as [`encode_window_ipc`] with explicit right-hand-drive mirroring flag for [`HeadunitViewportLayout::SideCluster`]
+/// and `no_raise` yield flag when an `EvuiOS` overlay panel/window is open.
 pub fn encode_window_ipc_rhd(
     layout: HeadunitViewportLayout,
     tab: Option<(u16, u16)>,
@@ -328,6 +330,7 @@ pub fn encode_window_ipc_rhd(
     [r, g, b]: [u8; 3],
     still: bool,
     rhd: bool,
+    no_raise: bool,
 ) -> Bytes {
     let [y0, y1] = y.to_be_bytes();
     let mut flags = 0u8;
@@ -337,11 +340,14 @@ pub fn encode_window_ipc_rhd(
     if rhd && layout == HeadunitViewportLayout::SideCluster {
         flags |= RHD;
     }
+    if no_raise {
+        flags |= NO_RAISE;
+    }
     match tab {
         _ if layout == HeadunitViewportLayout::Hidden => encode_layout_ipc(layout),
         Some((w, h)) => {
             let ([w0, w1], [h0, h1]) = (w.to_be_bytes(), h.to_be_bytes());
-            encode_place_ipc(0, &[3, w0, w1, h0, h1, y0, y1])
+            encode_place_ipc(flags & NO_RAISE, &[3, w0, w1, h0, h1, y0, y1])
         }
         None => encode_place_ipc(flags, &[layout_code(layout), r, g, b, y0, y1]),
     }

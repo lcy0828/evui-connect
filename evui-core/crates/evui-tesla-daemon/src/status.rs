@@ -1,6 +1,8 @@
 //! The EvuiOS page of this app: `status.json` tells it what to show, and a request file brings back what was tapped.
 
+#[cfg(feature = "runtime")]
 use std::path::{Path, PathBuf};
+#[cfg(feature = "runtime")]
 use std::time::Duration;
 
 use evui_media_bus::{RouteGuidanceSnapshot, SemanticKey};
@@ -137,17 +139,21 @@ impl Request {
     }
 }
 
+#[cfg(feature = "runtime")]
 const PAGE_FORGOTTEN_AFTER: Duration = Duration::from_secs(90);
 
+#[cfg(feature = "runtime")]
 #[derive(Deserialize)]
 struct PageSeen {
     open: bool,
 }
 
 /// EvuiOS lets the page write files into the app's data directory, and moves them into place whole.
+#[cfg(feature = "runtime")]
 #[derive(Clone)]
 pub struct RequestFile(PathBuf);
 
+#[cfg(feature = "runtime")]
 impl RequestFile {
     pub fn new(path: PathBuf) -> Self {
         let _ = std::fs::remove_file(&path); // Tapped before a restart; nobody waits for it any more.
@@ -291,12 +297,14 @@ fn qr_rows(ssid: &str, passphrase: &str) -> String {
 ///
 /// Inside a Tokio runtime, updates are coalesced over a non-blocking `watch` channel and flushed on a background
 /// `spawn_blocking` worker so storage latency never stalls the `Hub` event loop.
+#[cfg(feature = "runtime")]
 pub struct StatusFile {
     path: PathBuf,
     written: Option<AppStatus>,
     async_tx: Option<tokio::sync::watch::Sender<Option<AppStatus>>>,
 }
 
+#[cfg(feature = "runtime")]
 impl StatusFile {
     pub fn new(path: PathBuf) -> Self {
         let async_tx = tokio::runtime::Handle::try_current().ok().map(|handle| {
@@ -334,6 +342,7 @@ impl StatusFile {
     }
 }
 
+#[cfg(feature = "runtime")]
 fn write(path: &Path, status: &AppStatus) -> std::io::Result<()> {
     use std::io::Write;
     let partial = path.with_extension("json.new");
@@ -347,7 +356,7 @@ fn write(path: &Path, status: &AppStatus) -> std::io::Result<()> {
     std::fs::rename(partial, path)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "runtime"))]
 mod tests {
     use super::*;
     use crate::store::scratch_dir;

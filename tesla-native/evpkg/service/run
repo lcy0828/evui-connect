@@ -19,15 +19,6 @@ if [ -S /var/run/pipewire/pipewire-0 ]; then
     export PIPEWIRE_CONFIG_NAME="${PIPEWIRE_CONFIG_NAME:-client.conf}"
 fi
 
-# 如果 EvuiOS 安装或预装了独立的「车机热点」服务（evui.hotspot），则直接复用它管理的热点与租约，
-# 避免首次安装启动顺序不同步或重复操作 ve-evui0 网卡与防火墙；否则回退到内置热点。
-hotspot_args=(--enable-softap)
-if [ -d /opt/games/usr/evuios/apps/evui.hotspot ] \
-    || [ -d /run/evuios/native/evui.hotspot ] \
-    || grep -q '"evui\.hotspot"' /opt/games/usr/evuios/local-repos/preinstalled.json 2>/dev/null; then
-    hotspot_args=(--external-hotspot /run/evuios/hotspot/state.json)
-fi
-
 stopping=0
 daemon=""
 screen=""
@@ -38,8 +29,13 @@ on_term() {
 }
 trap on_term TERM INT
 
-"$bin/evui-tesla-daemon" "${hotspot_args[@]}" --audio-mode cabin-pipewire --data-dir "$EVUIOS_DATA_DIR" --ipc-socket "$socket" \
-    --status-file "$EVUIOS_RUNTIME_DIR/status.json" --request-file "$EVUIOS_DATA_DIR/files/request.json" &
+"$bin/evui-tesla-daemon" \
+    --external-hotspot /run/evuios/hotspot/state.json \
+    --audio-mode cabin-pipewire \
+    --data-dir "$EVUIOS_DATA_DIR" \
+    --ipc-socket "$socket" \
+    --status-file "$EVUIOS_RUNTIME_DIR/status.json" \
+    --request-file "$EVUIOS_DATA_DIR/files/request.json" &
 daemon=$!
 
 # 车机界面重启会带走上屏程序，守护进程和手机连接不受影响，所以只重开它；
