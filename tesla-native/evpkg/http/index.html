@@ -475,7 +475,7 @@ function show(payload) {
     : { title: '投屏没有运行', body: s.state === 'unsupported' ? s.message : reason || '点击启动后即可使用无线 CarPlay、EVUI 与 CarLife / CarWith。', buttons: [{ label: '启动', primary: true, action: 'start' }] };
   const minutes = page.since_ms ? Math.floor((Date.now() - page.since_ms) / 60000) : 0;
   const nav = s.guidance || null;
-  const now = JSON.stringify([running, mode, page, hotspot, cp, phone, nav, s.audio_mode, s.auto_hotspot, s.default_layout, s.carplay_scale, minutes, busy, asking]);
+  const now = JSON.stringify([running, mode, page, hotspot, cp, phone, nav, s.audio_mode, s.auto_hotspot, s.default_layout, s.active_layout, s.layout_note, s.carplay_scale, minutes, busy, asking]);
   if (now === shown) return;
   shown = now;
 
@@ -641,11 +641,21 @@ function show(payload) {
     ));
 
     const defLayout = s.default_layout || 'full_width';
+    const layoutDescMap = {
+      right_split: '原车 3D 分屏（1180×1040）：完整保留特斯拉左侧 3D 车模与路况显示。',
+      side_cluster: '推荐：最左侧 190px 极简数字仪表柱（大字车速/挡位/转向灯/AP/电量 + 底部快捷按钮）+ 1730×1040 宽屏投屏，遇盲区/告警/车速断流自动退回分屏。',
+      full_width: '纯净真全屏（1920×1040）：画面零遮挡，行驶中配合 EvuiOS 顶栏显示车速；遇盲区/告警/车速断流自动退回分屏。',
+    };
+    const layoutDesc = (layoutDescMap[defLayout] || layoutDescMap.full_width) + (s.layout_note ? `（${s.layout_note}）` : '');
     rows.push(makePrefRow(
-      '默认窗口布局',
-      '行驶中自动保持右半屏以保留左侧行车信息；驻车时按此偏好展开。',
+      '行车与窗口布局',
+      layoutDesc,
       [makeSeg(
-        [{ label: '驻车全屏', value: 'full_width' }, { label: '右半屏', value: 'right_split' }],
+        [
+          { label: '原车 3D 分屏', value: 'right_split' },
+          { label: '全屏 + 侧边仪表', value: 'side_cluster' },
+          { label: '纯净真全屏', value: 'full_width' },
+        ],
         defLayout,
         (val) => send({ do: 'set_default_layout', phone: val }),
       )],

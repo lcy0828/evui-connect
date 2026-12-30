@@ -56,6 +56,7 @@ impl WheelControlState {
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct EvuiOsFeedState {
     pub connected: bool,
+    pub speed_kph: Option<u16>,
     pub ui_popup: Option<bool>,
     pub driver_alert: Option<bool>,
     pub gps: Option<GpsFix>,
@@ -99,6 +100,8 @@ enum FeedEvent {
     Telemetry {
         #[serde(default)]
         connected: bool,
+        #[serde(default)]
+        speed_kph: Option<u16>,
         #[serde(default)]
         ui_popup: Option<bool>,
         #[serde(default)]
@@ -192,10 +195,11 @@ async fn serve_connection(
                         continue;
                     };
                     match ev {
-                        FeedEvent::Telemetry { connected, ui_popup, driver_alert, gps } => {
+                        FeedEvent::Telemetry { connected, speed_kph, ui_popup, driver_alert, gps } => {
                             let next = if connected {
                                 EvuiOsFeedState {
                                     connected: true,
+                                    speed_kph,
                                     ui_popup,
                                     driver_alert,
                                     gps: gps.map(Into::into),

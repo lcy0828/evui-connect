@@ -1,7 +1,7 @@
 {
   "schema": "evuios-evpkg/v2",
   "app_id": "evui.connect",
-  "version": "0.9.7",
+  "version": "0.9.8",
   "name": "EVUI 投屏",
   "author": "EvuiOS",
   "summary": "车机原生支持 EVUI、无线 CarPlay 与 CarLife，支持车机导航混音、车顶 GPS、通话按键与智驾告警避让",
@@ -16,6 +16,6 @@
   },
   "store": {
     "description": "车机原生投屏引擎，支持 Android EVUI、iPhone 无线 CarPlay（板载 MFi 3.0 + 蓝牙 iAP2 + mDNS 旁路 + AirPlay 2 硬件解码 + 车机 EV 电量/车速/车顶外置 GPS/通话状态透传）以及 CarLife / CarWith，复用独立「车机热点」。\n\n支持原车蓝牙声音或车机直出混音（导航播报自动压低原车音乐混音 + 播报时滚轮独立调导航音量 + 车内麦克风 Siri 语音）、方向盘长按语音键唤醒 Siri/手机助手（短按保留原车语音）及来电长按接听/挂断；倒车、摄像头、原车空调/控制/语音弹窗出现时自动避让隐藏，前碰/分心/疲劳/泊车辅助等智驾告警出现时自动缩至右半屏并在消除后恢复。",
-    "changelog": "新增顶部投屏协议切换栏（自动识别 / 无线 CarPlay / EVUI / CarLife / CarWith）；页内一键开启/关闭车机 5 GHz 热点并联动切换「共享车机 4G 流量」；修复手动断开无线 CarPlay 后 5 秒自动弹回问题并新增「重新拉起」按钮；新增无线 CarPlay 真实 iPhone 名称、实时 iAP2 握手进度、路线指引回传（0x5200..0x5204 转弯/车道/剩余里程实时解析）、3 档界面缩放、默认窗口布局及配对记录一键清除；CarLife / CarWith 新增车机直出混音（媒体与导航 TTS 独立通道）"
+    "changelog": "新增 3 档行车视图自由切换（原车 3D 分屏 1180×1040 / 全屏 + 190px 极简侧边数字仪表柱 1730×1040 / 纯净真全屏 1920×1040）；侧边数字仪表柱同窗口原子渲染大字车速、挡位、左右转向灯、AP 巡航/限速、实时功率/回收条、电量续航与底部快捷控制，支持左右舵自动镜像与深浅主题自适应；新增 1 秒车速心跳熔断与盲区/智驾告警自动让位；CarPlay AirPlay 扩展为 3 档无断连 viewAreas 精准触控；status.json 新增 active_layout / layout_note 字段供 EvuiOS 顶栏车速胶囊联动"
   }
 }

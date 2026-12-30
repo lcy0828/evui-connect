@@ -57,6 +57,19 @@ int main() {
     auto d6_back = ctrl.evaluate(sig, 15000);
     assert(d6_back.mode == ViewportMode::FullWidth);
 
+    // 7. SideCluster driving mode (190px digital cluster + 1730x1040 projection) shrinks on alert and restores after hold
+    ctrl.set_user_preferred_mode(ViewportMode::SideCluster);
+    auto d7 = ctrl.evaluate(sig, 16000);
+    assert(d7.mode == ViewportMode::SideCluster);
+    assert(d7.rect.x == 0 && d7.rect.y == 60 && d7.rect.width == 1920 && d7.rect.height == 1040);
+    sig.alerts.center_takeover_now = true;
+    auto d7_alert = ctrl.evaluate(sig, 16500);
+    assert(d7_alert.mode == ViewportMode::RightSplit);
+    assert(d7_alert.cancel_active_touches);
+    sig.alerts.center_takeover_now = false;
+    assert(ctrl.evaluate(sig, 17000).mode == ViewportMode::RightSplit);
+    assert(ctrl.evaluate(sig, 22000).mode == ViewportMode::SideCluster);
+
     // What hangs on an edge stays between the status bar and the dock, and above the keyboard.
     static_assert(beside_edge(128, 484) == 420 && beside_edge(224, 484) == 372);
     static_assert(beside_edge(128, 0) == 68 && beside_edge(128, 1200) == 964);

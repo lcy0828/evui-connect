@@ -70,6 +70,7 @@ constexpr uint8_t kSurfaceKeyboard = 2;
 constexpr uint8_t kSurfaceEdge = 3;
 
 constexpr uint8_t kStill = 1; // A flag of `kMsgLayout`.
+constexpr uint8_t kRhd = 2;   // Right-hand-drive mirror flag for `SideCluster`.
 
 enum TouchPhase : uint8_t { kDown = 0, kMove = 1, kUp = 2, kCancel = 3 };
 
@@ -241,14 +242,14 @@ public:
         pixels_.assign(bgra, bgra + bytes);
     }
 
-    void draw() {
+    void draw(int dst_x = 0, int dst_y = 0) {
         if (pixels_.empty()) return;
         const int screen = DefaultScreen(dpy_);
         XImage* img = XCreateImage(dpy_, DefaultVisual(dpy_, screen), unsigned(DefaultDepth(dpy_, screen)), ZPixmap, 0,
                                    reinterpret_cast<char*>(pixels_.data()), unsigned(width_), unsigned(height_), 32, width_ * 4);
         if (!img) return;
         img->byte_order = LSBFirst;
-        XPutImage(dpy_, win_, gc_, img, 0, 0, 0, 0, unsigned(width_), unsigned(height_));
+        XPutImage(dpy_, win_, gc_, img, 0, 0, dst_x, dst_y, unsigned(width_), unsigned(height_));
         img->data = nullptr; // `pixels_` owns the memory.
         XDestroyImage(img);
     }
@@ -267,6 +268,14 @@ public:
         Pixmap shape = XCreateBitmapFromData(dpy_, win_, mask.data(), unsigned(width_), unsigned(height_));
         XShapeCombineMask(dpy_, win_, ShapeBounding, 0, 0, shape, ShapeSet);
         XFreePixmap(dpy_, shape);
+        shaped_ = true;
+    }
+
+    /// Removes any previously applied non-rectangular mask (e.g. when switching from rounded grip to full-height side cluster).
+    void clear_shape() {
+        if (!shaped_) return;
+        XShapeCombineMask(dpy_, win_, ShapeBounding, 0, 0, None, ShapeSet);
+        shaped_ = false;
     }
 
 private:
@@ -275,6 +284,7 @@ private:
     GC gc_ = nullptr;
     int width_ = 0;
     int height_ = 0;
+    bool shaped_ = false;
     std::vector<uint8_t> pixels_;
 };
 
@@ -349,7 +359,7 @@ public:
         return true;
     }
 
-    Result decode(const uint8_t* annex_b, size_t len, int win_w, int win_h, bool show) {
+    Result decode(const uint8_t* annex_b, size_t len, const evui::tesla::Area& target, bool show) {
         if (!ctx_) return Result::kBroken;
         // The decoder may read past the end; its contract requires zeroed padding.
         input_.assign(annex_b, annex_b + len);
@@ -362,24 +372,24 @@ public:
             av_frame_unref(last_);
             av_frame_move_ref(last_, frame_);
             look_at_phone();
-            if (!show || present(win_w, win_h)) result = Result::kShown;
+            if (!show || present(target)) result = Result::kShown;
         }
         return result;
     }
 
     /// A phone whose screen stands still sends nothing new, so the window has to be able to come back by itself.
-    void show_again(int win_w, int win_h) {
+    void show_again(const evui::tesla::Area& target) {
         if (last_->width <= 0) return;
         if (look_again_) look_at_phone();
-        present(win_w, win_h);
+        present(target);
     }
 
     /// The window has changed, and the phone needs a moment to lay itself out anew. Meanwhile its picture stays where it
     /// is on the screen, rather than shrink between black bars only to be replaced.
     void window_changed(int old_width) {
-        if (!follows_window_ || last_->width <= 0 || placement_.to.width <= 0) return;
+        if (!follows_window_ || last_->width <= 0 || local_placement_.to.width <= 0) return;
         if (stay_until_ == 0) {
-            before_ = placement_;
+            before_ = local_placement_;
             before_width_ = old_width;
             before_picture_ = {last_->width, last_->height};
         }
@@ -411,23 +421,37 @@ public:
     }
 
 private:
-    bool present(int win_w, int win_h) {
+    bool present(const evui::tesla::Area& target) {
         using namespace evui::tesla;
-        placement_ = place_picture(last_->width, last_->height, win_w, win_h, upright_ ? column_ : 0);
-        const bool drawn_for_this = placement_.to == Area{0, 0, win_w, win_h} || before_picture_ != std::pair{last_->width, last_->height};
+        const int win_w = target.width, win_h = target.height;
+        local_placement_ = place_picture(last_->width, last_->height, win_w, win_h, upright_ ? column_ : 0);
+        const bool drawn_for_this = local_placement_.to == Area{0, 0, win_w, win_h} || before_picture_ != std::pair{last_->width, last_->height};
         if (!drawn_for_this && stayed_too_long()) follows_window_ = false; // It has a size set on it. No waiting next time.
         if (drawn_for_this || !follows_window_) stay_until_ = 0;
         const bool stays = stay_until_ > 0;
-        if (stays) placement_ = stay_put(before_, before_width_, win_w, win_h);
+        if (stays) local_placement_ = stay_put(before_, before_width_, win_w, win_h);
+        placement_ = local_placement_;
+        placement_.to.x += target.x;
+        placement_.to.y += target.y;
         const Area &from = placement_.from, &to = placement_.to;
         XSetForeground(dpy_, gc_, stays ? backdrop_ : BlackPixel(dpy_, DefaultScreen(dpy_)));
         if (to.height < win_h) {
-            XFillRectangle(dpy_, win_, gc_, 0, 0, unsigned(win_w), unsigned(to.y));
-            XFillRectangle(dpy_, win_, gc_, 0, to.y + to.height, unsigned(win_w), unsigned(win_h - to.y - to.height));
+            if (to.y > target.y) {
+                XFillRectangle(dpy_, win_, gc_, target.x, target.y, unsigned(win_w), unsigned(to.y - target.y));
+            }
+            const int bot = to.y + to.height;
+            if (bot < target.y + win_h) {
+                XFillRectangle(dpy_, win_, gc_, target.x, bot, unsigned(win_w), unsigned(target.y + win_h - bot));
+            }
         }
         if (to.width < win_w) {
-            XFillRectangle(dpy_, win_, gc_, 0, 0, unsigned(to.x), unsigned(win_h));
-            XFillRectangle(dpy_, win_, gc_, to.x + to.width, 0, unsigned(win_w - to.x - to.width), unsigned(win_h));
+            if (to.x > target.x) {
+                XFillRectangle(dpy_, win_, gc_, target.x, target.y, unsigned(to.x - target.x), unsigned(win_h));
+            }
+            const int right = to.x + to.width;
+            if (right < target.x + win_w) {
+                XFillRectangle(dpy_, win_, gc_, right, target.y, unsigned(target.x + win_w - right), unsigned(win_h));
+            }
         }
         if (still_ && present_dimmed(from, to)) return true;
         if (last_->format == AV_PIX_FMT_VAAPI) {
@@ -539,6 +563,7 @@ private:
     AVFrame* last_ = nullptr;
     AVFrame* copy_ = nullptr;
     evui::tesla::Placement placement_;
+    evui::tesla::Placement local_placement_;
     // While the phone has yet to draw for a new window: what it drew for the last one, and how that lay there.
     bool follows_window_ = true; // Lays itself out anew for each window. Every new format is another chance.
     int64_t stay_until_ = 0;
@@ -612,6 +637,7 @@ public:
         : dpy_(dpy),
           link_(sock_path),
           rect_(rect),
+          video_rect_{0, 0, rect.width, rect.height},
           win_(create_window(rect)),
           decoder_(dpy, win_),
           mic_([this](uint16_t samples, bool opus, const uint8_t* data, size_t len) {
@@ -689,8 +715,8 @@ private:
 
     void send_window_size() {
         std::vector<uint8_t> body;
-        put_be16(body, uint16_t(rect_.width));
-        put_be16(body, uint16_t(rect_.height));
+        put_be16(body, uint16_t(video_rect_.width));
+        put_be16(body, uint16_t(video_rect_.height));
         link_.send(kMsgWindowSize, body);
     }
 
@@ -780,10 +806,10 @@ private:
                     if (len == 6) {
                         const bool colour = decoder_.set_backdrop(unsigned(body[1]) << 16 | unsigned(body[2]) << 8 | body[3]);
                         const bool stands = decoder_.set_still(flags & kStill); // The note that says so comes right after this.
-                        on_layout(body[0], 0, 0, read_be16(body + 4));
+                        on_layout(body[0], flags, 0, 0, read_be16(body + 4));
                         if ((colour || stands) && !full_.visible()) redraw();
-                    } else if (len == 1) on_layout(body[0], 0, 0, 0);
-                    else if (len == 7) on_layout(body[0], read_be16(body + 1), read_be16(body + 3), read_be16(body + 5));
+                    } else if (len == 1) on_layout(body[0], flags, 0, 0, 0);
+                    else if (len == 7) on_layout(body[0], flags, read_be16(body + 1), read_be16(body + 3), read_be16(body + 5));
                     break;
                 default:
                     break;
@@ -801,7 +827,7 @@ private:
         // Decode even under the UI, so the picture is ready the moment the UI goes away.
         // With a newer one waiting, showing this one would only put the screen further behind the finger.
         const bool show = !full_.visible() && !link_.has_newer_frame();
-        const auto result = decoder_.decode(data, len, rect_.width, rect_.height, show);
+        const auto result = decoder_.decode(data, len, video_rect_, show);
         follow_picture();
         if (result == VideoDecoder::Result::kShown) {
             pending_since_ = -1;
@@ -820,7 +846,7 @@ private:
             full_.update(w, h, px, bytes);
             if (full_.visible()) slim_ = false;
             shape_window();
-            if (full_.visible()) full_.draw();
+            if (full_.visible()) full_.draw(tab_ ? 0 : video_rect_.x, tab_ ? 0 : video_rect_.y);
             else redraw();
             // The tab is one single button; it may change its looks under the finger.
             if (press_.on == kSurfaceFull && !tab_) press_.active = false;
@@ -833,7 +859,17 @@ private:
                 if (slim_) shape_window();
                 return;
             }
-            shown.apply_shape();
+            if (surface == kSurfaceEdge && h >= rect_.height - 4) {
+                shown.clear_shape();
+            } else {
+                shown.apply_shape();
+            }
+            const bool edge_mismatch = surface == kSurfaceEdge
+                && ((side_cluster_ && h < rect_.height - 4) || (!side_cluster_ && h >= rect_.height - 4));
+            if (edge_mismatch) {
+                XUnmapWindow(dpy_, win);
+                return;
+            }
             place_children();
             XMapRaised(dpy_, win);
             shown.draw();
@@ -856,15 +892,19 @@ private:
 
     /// The same place on the screen in both windows. Navigation apps list what they find at the left, where it stays in sight.
     void place_keyboard() {
-        XMoveResizeWindow(dpy_, keyboard_win_, rect_.width - keyboard_.width(), rect_.height - keyboard_.height(),
+        XMoveResizeWindow(dpy_, keyboard_win_,
+                          video_rect_.x + video_rect_.width - keyboard_.width(),
+                          video_rect_.y + video_rect_.height - keyboard_.height(),
                           unsigned(keyboard_.width()), unsigned(keyboard_.height()));
     }
 
-    /// Everything else that hangs on the edge is at least one button wide.
-    bool is_grip() const { return edge_.visible() && edge_.width() < 76; }
+    bool is_side_cluster_strip() const { return side_cluster_ && edge_.visible() && edge_.height() >= rect_.height - 4; }
 
-    /// Where an upright phone's picture begins, or the window.
-    int left_edge() const { return slim_ && !full_.visible() ? slim_area_.x : 0; }
+    /// Everything else that hangs on the edge is at least one button wide.
+    bool is_grip() const { return !side_cluster_ && edge_.visible() && edge_.width() < 76; }
+
+    /// Where an upright phone's picture begins, or the projection area.
+    int left_edge() const { return slim_ && !full_.visible() ? slim_area_.x : video_rect_.x; }
 
     /// Notes stand at the right: navigation apps show the next turn at the top left. The one about a picture that stands
     /// still belongs in the middle of it. What hangs on the left edge keeps to its row, also when it grows. `pulled`: how
@@ -872,18 +912,34 @@ private:
     void place_children(int pulled = 0) {
         using namespace evui::tesla;
         if (overlay_.visible()) {
-            const int right = rect_.width - overlay_.width() - 24, keys = keyboard_.visible() ? keyboard_.height() : 0;
+            const int right = video_rect_.x + video_rect_.width - overlay_.width() - 24;
+            const int keys = keyboard_.visible() ? keyboard_.height() : 0;
             const bool still = decoder_.still();
-            overlay_at_ = {std::max(0, still ? std::min((left_edge() + rect_.width - overlay_.width()) / 2, right) : right),
-                           still ? std::max(24, (rect_.height - keys - overlay_.height()) / 2) : 24, overlay_.width(), overlay_.height()};
+            overlay_at_ = {std::max(video_rect_.x, still ? std::min((left_edge() + video_rect_.x + video_rect_.width - overlay_.width()) / 2, right) : right),
+                           still ? std::max(24, (video_rect_.height - keys - overlay_.height()) / 2) : 24, overlay_.width(), overlay_.height()};
             place(overlay_win_, overlay_at_);
         }
         if (edge_.visible()) {
-            const int x = std::max(0, std::min(left_edge(), rect_.width - edge_.width()));
-            const bool above_keys = keyboard_.visible() && x + edge_.width() > rect_.width - keyboard_.width();
-            const int y = beside_edge(edge_.height(), tab_y_, above_keys ? keyboard_.height() : 0) - kFullWidthRect.y;
-            edge_at_ = {x + std::max(pulled, -10), y, edge_.width(), edge_.height()};
-            place(edge_win_, edge_at_);
+            const bool full_height_edge = edge_.height() >= rect_.height - 4;
+            if (side_cluster_ != full_height_edge) {
+                XUnmapWindow(dpy_, edge_win_);
+            } else if (side_cluster_) {
+                const int cx = side_cluster_rhd_ ? std::max(0, rect_.width - edge_.width()) : 0;
+                edge_at_ = {cx, 0, edge_.width(), edge_.height()};
+                place(edge_win_, edge_at_);
+                XMapRaised(dpy_, edge_win_);
+                edge_.draw();
+            } else {
+                const int x = std::max(video_rect_.x, std::min(left_edge(), video_rect_.x + video_rect_.width - edge_.width()));
+                const bool above_keys = keyboard_.visible() && x + edge_.width() > video_rect_.x + video_rect_.width - keyboard_.width();
+                const int y = beside_edge(edge_.height(), tab_y_, above_keys ? keyboard_.height() : 0) - kFullWidthRect.y;
+                edge_at_ = {x + std::max(pulled, -10), y, edge_.width(), edge_.height()};
+                place(edge_win_, edge_at_);
+                if (!pulled) {
+                    XMapRaised(dpy_, edge_win_);
+                    edge_.draw();
+                }
+            }
         }
         if (slim_) shape_window();
     }
@@ -898,7 +954,7 @@ private:
     }
 
     void redraw() {
-        decoder_.show_again(rect_.width, rect_.height);
+        decoder_.show_again(video_rect_);
         follow_picture();
     }
 
@@ -941,7 +997,7 @@ private:
     }
 
     /// The tab grows to the left when it has something to say, so it comes with its size.
-    void on_layout(uint8_t mode, int tab_w, int tab_h, int tab_y) {
+    void on_layout(uint8_t mode, uint8_t flags, int tab_w, int tab_h, int tab_y) {
         using namespace evui::tesla;
         constexpr uint8_t kTab = 3;
         last_layout_ = monotonic_ms();
@@ -949,22 +1005,50 @@ private:
         const bool dragged = (press_.active && press_.sliding) || last_layout_ < tab_moved_until_;
         const bool moved = mode != 0 && !dragged && std::exchange(tab_y_, tab_y) != tab_y;
         ViewportRect r{};
+        bool next_cluster = false;
+        bool next_rhd = false;
         switch (mode) {
             case uint8_t(ViewportMode::RightSplit): r = kRightSplitRect; break;
             case uint8_t(ViewportMode::FullWidth): r = kFullWidthRect; break;
+            case uint8_t(ViewportMode::SideCluster):
+                r = kFullWidthRect;
+                next_cluster = true;
+                next_rhd = (flags & kRhd) != 0;
+                break;
             case kTab:
                 if (tab_w <= 0 || tab_h <= 0) return;
                 r = tab_rect(tab_w, tab_h, tab_y_);
                 break;
             default: show(false); return;
         }
-        if (r.y != placed_y_ || r.width != rect_.width || r.height != rect_.height) {
+        const Area next_video = next_cluster
+            ? (next_rhd ? Area{0, 0, std::max(1, r.width - kSideClusterWidth), r.height}
+                        : Area{kSideClusterWidth, 0, std::max(1, r.width - kSideClusterWidth), r.height})
+            : Area{0, 0, r.width, r.height};
+        const bool cluster_changed = (side_cluster_ != next_cluster) || (side_cluster_rhd_ != next_rhd) || !(video_rect_ == next_video);
+        const int old_video_w = video_rect_.width;
+        side_cluster_ = next_cluster;
+        side_cluster_rhd_ = next_rhd;
+        video_rect_ = next_video;
+
+        if (r.x != placed_x_ || r.y != placed_y_ || r.width != rect_.width || r.height != rect_.height) {
+            placed_x_ = r.x;
             placed_y_ = r.y;
             XMoveResizeWindow(dpy_, win_, r.x, r.y, unsigned(r.width), unsigned(r.height));
         }
         // Not left to ConfigureNotify: what floats over the picture is placed relative to this size.
-        resized(r.width, r.height);
-        if (moved) place_children();
+        const bool size_changed = (r.width != rect_.width || r.height != rect_.height);
+        resized(r.width, r.height, old_video_w);
+        if (cluster_changed && !size_changed) {
+            if (!full_.visible()) decoder_.window_changed(old_video_w);
+            send_window_size();
+            if (!full_.visible()) redraw();
+            else full_.draw(tab_ ? 0 : video_rect_.x, tab_ ? 0 : video_rect_.y);
+            place_children();
+            if (keyboard_.visible()) place_keyboard();
+        } else if (moved) {
+            place_children();
+        }
         if (tab_ != (mode == kTab)) {
             tab_ = mode == kTab;
             shape_window();
@@ -972,11 +1056,19 @@ private:
         show(true);
     }
 
-    void resized(int w, int h) {
+    void resized(int w, int h, int prev_video_w = -1) {
         if (w == rect_.width && h == rect_.height) return;
-        if (!full_.visible()) decoder_.window_changed(rect_.width);
+        const int old_video_w = prev_video_w > 0 ? prev_video_w : video_rect_.width;
+        if (!full_.visible()) decoder_.window_changed(old_video_w);
         rect_.width = std::max(w, 1);
         rect_.height = std::max(h, 1);
+        if (side_cluster_) {
+            video_rect_ = side_cluster_rhd_
+                ? evui::tesla::Area{0, 0, std::max(1, rect_.width - evui::tesla::kSideClusterWidth), rect_.height}
+                : evui::tesla::Area{evui::tesla::kSideClusterWidth, 0, std::max(1, rect_.width - evui::tesla::kSideClusterWidth), rect_.height};
+        } else {
+            video_rect_ = {0, 0, rect_.width, rect_.height};
+        }
         send_window_size();
         if (!full_.visible()) redraw();
         place_children();
@@ -1001,6 +1093,7 @@ private:
                 case Expose:
                     if (ev.xexpose.count != 0) break;
                     if (ev.xexpose.window == win_ && !full_.visible()) redraw();
+                    else if (ev.xexpose.window == win_) full_.draw(tab_ ? 0 : video_rect_.x, tab_ ? 0 : video_rect_.y);
                     else surface_of(ev.xexpose.window).draw();
                     break;
                 case ConfigureNotify:
@@ -1073,7 +1166,8 @@ private:
         } else if (press_.active && phase == kMove) {
             const int dx = root_x - press_.root_x, dy = root_y - press_.root_y;
             if (std::abs(dx) > kDragSlop || std::abs(dy) > kDragSlop) press_.dragged = true;
-            const bool tab = tab_ && press_.on == kSurfaceFull, edge = press_.on == kSurfaceEdge;
+            const bool tab = tab_ && press_.on == kSurfaceFull;
+            const bool edge = press_.on == kSurfaceEdge && !is_side_cluster_strip();
             if (press_.pulled || (!tab && !edge)) return;
             if ((tab || is_grip()) && (press_.sliding || (std::abs(dy) > kDragSlop && std::abs(dy) > std::abs(dx)))) {
                 slide(dy);
@@ -1097,6 +1191,8 @@ private:
                 send_tap(kSurfaceFull, rect_.width / 2, rect_.height / 2);
             } else if (press_.on == kSurfaceEdge && is_grip()) {
                 send_tap(kSurfaceEdge, edge_.width() / 2, edge_.height() / 2);
+            } else if (press_.on == kSurfaceFull && !tab_) {
+                send_tap(kSurfaceFull, press_.x - video_rect_.x, press_.y - video_rect_.y);
             } else {
                 send_tap(press_.on, press_.x, press_.y);
             }
@@ -1138,6 +1234,7 @@ private:
     Display* dpy_;
     DaemonLink link_;
     evui::tesla::ViewportRect rect_;
+    evui::tesla::Area video_rect_;
     Window win_;
     Window overlay_win_ = None;
     Window edge_win_ = None;
@@ -1159,7 +1256,10 @@ private:
     bool tab_ = false;
     int tab_y_ = 0;
     int64_t tab_moved_until_ = 0;
+    int placed_x_ = -1;
     int placed_y_ = -1;
+    bool side_cluster_ = false;
+    bool side_cluster_rhd_ = false;
     bool shaped_ = false;
     bool slim_ = false;
     evui::tesla::Area slim_area_{};

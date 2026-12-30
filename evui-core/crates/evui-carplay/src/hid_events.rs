@@ -102,8 +102,14 @@ pub fn build_view_area_command(layout: HeadunitViewportLayout) -> Option<PlistVa
     let index = match layout {
         HeadunitViewportLayout::FullWidth => 0u64,
         HeadunitViewportLayout::RightSplit => 1u64,
+        HeadunitViewportLayout::SideCluster => 2u64,
         HeadunitViewportLayout::Hidden => return None,
     };
+    let adjacent: Vec<PlistValue> = [0u64, 1u64, 2u64]
+        .into_iter()
+        .filter(|&i| i != index)
+        .map(PlistValue::Uint)
+        .collect();
     Some(PlistValue::Dict(vec![
         ("type".into(), PlistValue::String("updateViewArea".into())),
         (
@@ -112,7 +118,7 @@ pub fn build_view_area_command(layout: HeadunitViewportLayout) -> Option<PlistVa
                 ("uuid".into(), PlistValue::String(MAIN_DISPLAY_UUID.into())),
                 ("viewAreaIndex".into(), PlistValue::Uint(index)),
                 ("animationDurationMillis".into(), PlistValue::Uint(10)),
-                ("adjacentViewAreas".into(), PlistValue::Array(vec![PlistValue::Uint(1 - index)])),
+                ("adjacentViewAreas".into(), PlistValue::Array(adjacent)),
             ]),
         ),
     ]))

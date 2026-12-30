@@ -15,10 +15,13 @@ use crate::evuios_feed::EvuiOsFeedState;
 
 const SERVICE: &str = "com.tesla.Debug";
 const PATH: &str = "/Debug";
-const POLL: Duration = Duration::from_millis(200);
+const POLL: Duration = Duration::from_millis(150);
 const ANSWER_TIMEOUT: Duration = Duration::from_millis(500);
 /// Bridges single lost answers without flicker.
 const TRUST_FOR: Duration = Duration::from_millis(1000);
+/// Speed heartbeat fail-safe: if speed telemetry is missing/stale for > 1 s while driving,
+/// full-width / side-cluster modes MUST yield back to `RightSplit` so the native Tesla cluster is exposed.
+const SPEED_STALE_AFTER: Duration = Duration::from_secs(1);
 /// Warnings and day mode may lag a little; asking for everything every time would keep the car's UI thread busy.
 const SLOW_EVERY: u32 = 4;
 
@@ -122,14 +125,28 @@ pub struct CarReading {
     pub bluetooth: Bluetooth,
     pub sound: Sound,
     pub telemetry: VehicleTelemetry,
+    /// True when vehicle speed telemetry has been confirmed within [`SPEED_STALE_AFTER`] (or car is in Park).
+    /// Required for driving full-width / side-cluster modes so a stale speedometer never covers the native cluster.
+    pub speed_fresh: bool,
 }
 
-/// Where the window may be. `preferred` is the driver's choice from the floating menu.
+/// Where the window may be. `preferred` is the driver's choice from the settings page or cluster controls.
 pub fn decide(reading: Option<&CarReading>, preferred: HeadunitViewportLayout) -> VehicleStateSnapshot {
     let gear = reading.map_or(VehicleGear::Unknown, |r| r.gear);
     let layout = match reading {
         Some(r) if !r.camera_showing && !r.ui_popup => match r.gear {
             VehicleGear::Park if !r.warning && !r.camera_on_the_left && !r.gear_strip => preferred,
+            // While driving (or in Neutral), allow SideCluster / FullWidth ONLY when safety alerts, blind spot,
+            // and gear strip are all clear AND live speed telemetry heartbeat is fresh (< 1 s).
+            VehicleGear::Drive | VehicleGear::Neutral
+                if !r.warning
+                    && !r.camera_on_the_left
+                    && !r.gear_strip
+                    && r.speed_fresh
+                    && preferred != HeadunitViewportLayout::RightSplit =>
+            {
+                preferred
+            }
             // The left part shows speed and surroundings, and is where a gear is picked.
             VehicleGear::Park | VehicleGear::Neutral | VehicleGear::Drive => HeadunitViewportLayout::RightSplit,
             VehicleGear::Reverse | VehicleGear::Unknown => HeadunitViewportLayout::Hidden,
@@ -164,8 +181,11 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>, mut feed: watch::
     };
     let mut round = 0;
     let mut answered = Instant::now();
+    let mut last_dbus_speed_at: Option<Instant> = None;
+    let mut last_feed_speed_at: Option<Instant> = None;
     let mut reported = false;
     let mut last_dbus_reading: Option<CarReading> = None;
+    let fresh_within = |ts: Option<Instant>| ts.is_some_and(|t| t.elapsed() < SPEED_STALE_AFTER);
     loop {
         let feed_woke = tokio::select! {
             _ = tick.tick() => false,
@@ -173,10 +193,20 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>, mut feed: watch::
         };
         let feed_state = *feed.borrow_and_update();
         if feed_woke {
+            if feed_state.speed_kph.is_some() {
+                last_feed_speed_at = Some(Instant::now());
+            } else if !feed_state.connected {
+                last_feed_speed_at = None;
+            }
             if let Some(mut r) = last_dbus_reading.clone() {
                 r.ui_popup = r.ui_popup || feed_state.ui_popup.unwrap_or(false);
                 r.warning = r.warning || feed_state.driver_alert.unwrap_or(false);
                 r.telemetry.gps = feed_state.gps;
+                if let Some(kph) = feed_state.speed_kph.filter(|_| fresh_within(last_feed_speed_at)) {
+                    r.telemetry.speed_mps = Some(f32::from(kph) / 3.6);
+                }
+                let has_fresh_speed = fresh_within(last_dbus_speed_at) || fresh_within(last_feed_speed_at);
+                r.speed_fresh = r.gear == VehicleGear::Park || (r.telemetry.speed_mps.is_some() && has_fresh_speed);
                 out.send_if_modified(|v| {
                     let new = v.as_ref() != Some(&r);
                     *v = Some(r);
@@ -204,11 +234,23 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>, mut feed: watch::
                 if std::mem::take(&mut reported) {
                     tracing::info!("the car answers again");
                 }
+                if dbus_r.telemetry.speed_mps.is_some() {
+                    last_dbus_speed_at = Some(Instant::now());
+                }
                 last_dbus_reading = Some(dbus_r.clone());
                 let mut r = dbus_r;
                 r.ui_popup = r.ui_popup || feed_state.ui_popup.unwrap_or(false);
                 r.warning = r.warning || feed_state.driver_alert.unwrap_or(false);
                 r.telemetry.gps = feed_state.gps;
+                // Only borrow EvuiOS feed speed when the feed itself pushed a fresh sample within 1 s.
+                if r.telemetry.speed_mps.is_none()
+                    && fresh_within(last_feed_speed_at)
+                    && let Some(kph) = feed_state.speed_kph
+                {
+                    r.telemetry.speed_mps = Some(f32::from(kph) / 3.6);
+                }
+                let has_fresh_speed = fresh_within(last_dbus_speed_at) || fresh_within(last_feed_speed_at);
+                r.speed_fresh = r.gear == VehicleGear::Park || (r.telemetry.speed_mps.is_some() && has_fresh_speed);
                 out.send_if_modified(|v| {
                     let new = v.as_ref() != Some(&r);
                     *v = Some(r);
@@ -221,11 +263,22 @@ pub async fn watch_car(out: watch::Sender<Option<CarReading>>, mut feed: watch::
                 bus = None;
                 if answered.elapsed() >= TRUST_FOR {
                     last_dbus_reading = None;
+                    last_dbus_speed_at = None;
                     if !std::mem::replace(&mut reported, true) {
                         let why = failed.map_or_else(|_| "timed out".to_owned(), |r| r.map_or_else(|e| e.to_string(), |_| String::new()));
                         tracing::warn!("the car's gear cannot be read ({why}); the window stays hidden");
                     }
                     out.send_if_modified(|v| v.take().is_some());
+                } else if !fresh_within(last_dbus_speed_at)
+                    && !fresh_within(last_feed_speed_at)
+                    && let Some(mut r) = last_dbus_reading.clone()
+                {
+                    r.speed_fresh = r.gear == VehicleGear::Park;
+                    out.send_if_modified(|v| {
+                        let new = v.as_ref() != Some(&r);
+                        *v = Some(r);
+                        new
+                    });
                 }
             }
         }
@@ -286,7 +339,26 @@ async fn slow_values(bus: &Connection) -> zbus::Result<Slow> {
         p0 == Some(true) || p1 == Some(true) || p2 == Some(true) || p3 == Some(true) || p4 == Some(true)
     };
     let telemetry_fut = async {
-        let (soc, rated_mi, charging, full_kwh, buf_kwh, cur_kwh, out_c, in_c, in_valid) = tokio::join!(
+        let (
+            soc,
+            rated_mi,
+            charging,
+            full_kwh,
+            buf_kwh,
+            cur_kwh,
+            out_c,
+            in_c,
+            in_valid,
+            ap_das,
+            ap_vapi,
+            cruise_gui,
+            cruise_vapi,
+            limit_gui,
+            limit_das,
+            pwr_hv,
+            pwr_vapi,
+            dist_units,
+        ) = tokio::join!(
             optional_f32(bus, "VAPI_usableBatteryLevel"),
             optional_f32(bus, "VAPI_ratedRange"),
             optional_bool(bus, "VAPI_isCharging"),
@@ -296,7 +368,29 @@ async fn slow_values(bus: &Connection) -> zbus::Result<Slow> {
             optional_f32(bus, "HVAC_outsideTemp"),
             optional_f32(bus, "HVAC_insideTemp"),
             optional_bool(bus, "HVAC_insideTempValid"),
+            read(bus, "DAS_autopilotState"),
+            read(bus, "VAPI_autopilotState"),
+            optional_f32(bus, "GUI_cruiseSetSpeed"),
+            optional_f32(bus, "VAPI_cruiseSetSpeed"),
+            optional_f32(bus, "GUI_speedLimit"),
+            optional_f32(bus, "DAS_speedLimit"),
+            optional_f32(bus, "VAPI_hvBatteryPower"),
+            optional_f32(bus, "VAPI_power"),
+            read(bus, "GUI_distanceUnits"),
         );
+        let speed_unit_mph = dist_units
+            .ok()
+            .is_some_and(|u| u.trim().eq_ignore_ascii_case("Miles") || u.trim().eq_ignore_ascii_case("MPH"));
+        let autopilot_active = ap_das
+            .ok()
+            .is_some_and(|v| is_autopilot_active(&v))
+            || ap_vapi.ok().is_some_and(|v| is_autopilot_active(&v));
+        let cruise_set_kph = resolve_speed_kph(cruise_gui, cruise_vapi, speed_unit_mph, 1.0, 260.0);
+        let speed_limit_kph = resolve_speed_kph(limit_gui, limit_das, speed_unit_mph, 5.0, 250.0);
+        let power_kw = pwr_hv
+            .or(pwr_vapi)
+            .filter(|&v| (-200.0..=600.0).contains(&v))
+            .map(|v| v.round() as i16);
         let (energy_wh, capacity_wh) = match (full_kwh, buf_kwh) {
             (Some(full), Some(buf)) if buf >= 0.0 && buf < full && full <= 300.0 => {
                 let cap = Some((full - buf) * 1000.0);
@@ -318,6 +412,13 @@ async fn slow_values(bus: &Connection) -> zbus::Result<Slow> {
             outside_c: out_c,
             inside_c: if in_valid == Some(true) { in_c } else { None },
             gps: None,
+            left_turn_signal: false,
+            right_turn_signal: false,
+            autopilot_active,
+            cruise_set_kph,
+            speed_limit_kph,
+            power_kw,
+            speed_unit_mph,
         }
     };
     let sound = async {
@@ -490,14 +591,28 @@ async fn fast_values(bus: &Connection, slow: &Slow) -> zbus::Result<CarReading> 
             || addw_on
             || ddaw_on)
     };
-    let (gear, power, a, b, blind_spot, strip, speed_mps, fast_popup, fast_warning) =
-        tokio::try_join!(read(bus, "VAPI_shiftState"), power, a, b, flag(bus, BLIND_SPOT), strip, speed, fast_popups, fast_warnings)?;
+    let turn_signals = async {
+        let (l_gui, r_gui, l_vapi, r_vapi) = tokio::join!(
+            optional_bool(bus, "GUI_leftTurnSignal"),
+            optional_bool(bus, "GUI_rightTurnSignal"),
+            optional_bool(bus, "VAPI_turnSignalLeft"),
+            optional_bool(bus, "VAPI_turnSignalRight"),
+        );
+        Ok((
+            l_gui == Some(true) || l_vapi == Some(true),
+            r_gui == Some(true) || r_vapi == Some(true),
+        ))
+    };
+    let (gear, power, a, b, blind_spot, strip, speed_mps, fast_popup, fast_warning, (left_turn, right_turn)) =
+        tokio::try_join!(read(bus, "VAPI_shiftState"), power, a, b, flag(bus, BLIND_SPOT), strip, speed, fast_popups, fast_warnings, turn_signals)?;
     static SEEN: std::sync::Once = std::sync::Once::new();
     SEEN.call_once(|| tracing::info!("gear strip: {strip:?}"));
     let resolved_gear = gear_with(&gear, &power);
     let mut telemetry = slow.telemetry;
     telemetry.gear = resolved_gear;
     telemetry.speed_mps = speed_mps;
+    telemetry.left_turn_signal = left_turn;
+    telemetry.right_turn_signal = right_turn;
     Ok(CarReading {
         gear: resolved_gear,
         camera_showing: a || b || (blind_spot && !slow.blind_spot_on_the_left),
@@ -510,6 +625,7 @@ async fn fast_values(bus: &Connection, slow: &Slow) -> zbus::Result<CarReading> 
         bluetooth: slow.bluetooth.clone(),
         sound: slow.sound,
         telemetry,
+        speed_fresh: resolved_gear == VehicleGear::Park || speed_mps.is_some(),
     })
 }
 
@@ -561,6 +677,29 @@ fn is_ddaw_active(raw: &str, enabled: bool) -> bool {
     t.parse::<i32>().ok() == Some(1) || t.eq_ignore_ascii_case("Warning") || t.eq_ignore_ascii_case("Active")
 }
 
+/// Convert a GUI display-unit speed or internal imperial (`VAPI_*` / `DAS_*`, always mph) fallback to km/h.
+fn resolve_speed_kph(gui: Option<f32>, vapi_mph: Option<f32>, speed_unit_mph: bool, min_val: f32, max_kph: f32) -> Option<u16> {
+    if let Some(v) = gui.filter(|&v| v.is_finite() && v >= min_val && v <= max_kph) {
+        let kph = if speed_unit_mph { v * 1.609344 } else { v };
+        if kph <= max_kph {
+            return Some(kph.round() as u16);
+        }
+    }
+    vapi_mph
+        .filter(|&v| v.is_finite() && v >= min_val && v * 1.609344 <= max_kph)
+        .map(|v| (v * 1.609344).round() as u16)
+}
+
+/// `DAS_autopilotState` / `VAPI_autopilotState`: active when Autosteer / TACC / FSD is engaged.
+fn is_autopilot_active(raw: &str) -> bool {
+    let t = raw.trim();
+    if let Ok(code) = t.parse::<i32>() {
+        return matches!(code, 2..=6);
+    }
+    let lower = t.to_ascii_lowercase();
+    lower.contains("active") || lower.contains("autosteer") || lower.contains("tacc") || lower.contains("engaged")
+}
+
 /// "<invalid>" counts as false: some of these are only set once the feature was used.
 fn is_true(value: &str) -> bool {
     value.eq_ignore_ascii_case("true") || value == "1"
@@ -604,7 +743,48 @@ mod tests {
             bluetooth: Bluetooth::Unknown,
             sound: Sound::default(),
             telemetry: VehicleTelemetry::default(),
+            speed_fresh: false,
         }
+    }
+
+    #[test]
+    fn driving_fullscreen_and_side_cluster_require_fresh_speed_and_yield_to_alerts() {
+        use HeadunitViewportLayout::{FullWidth, Hidden, RightSplit, SideCluster};
+        let driving_fresh = CarReading {
+            speed_fresh: true,
+            telemetry: VehicleTelemetry { gear: VehicleGear::Drive, speed_mps: Some(23.9), ..VehicleTelemetry::default() },
+            ..car("D")
+        };
+        let driving_stale = CarReading { speed_fresh: false, ..driving_fresh.clone() };
+
+        // With fresh speed heartbeat (< 1s), both SideCluster and FullWidth are allowed in Drive.
+        assert_eq!(decide(Some(&driving_fresh), SideCluster).layout, SideCluster);
+        assert_eq!(decide(Some(&driving_fresh), FullWidth).layout, FullWidth);
+        assert_eq!(decide(Some(&driving_fresh), RightSplit).layout, RightSplit);
+
+        // Speed heartbeat timeout (> 1s) immediately falls back to RightSplit so native speedometer is exposed.
+        assert_eq!(decide(Some(&driving_stale), SideCluster).layout, RightSplit);
+        assert_eq!(decide(Some(&driving_stale), FullWidth).layout, RightSplit);
+
+        // Blind spot, ADAS warning, gear strip, popup, and Reverse unconditionally yield even with fresh speed.
+        assert_eq!(decide(Some(&CarReading { camera_on_the_left: true, ..driving_fresh.clone() }), SideCluster).layout, RightSplit);
+        assert_eq!(decide(Some(&CarReading { warning: true, ..driving_fresh.clone() }), SideCluster).layout, RightSplit);
+        assert_eq!(decide(Some(&CarReading { gear_strip: true, ..driving_fresh.clone() }), FullWidth).layout, RightSplit);
+        assert_eq!(decide(Some(&CarReading { ui_popup: true, ..driving_fresh.clone() }), SideCluster).layout, Hidden);
+        assert_eq!(decide(Some(&CarReading { gear: VehicleGear::Reverse, ..driving_fresh }), SideCluster).layout, Hidden);
+
+        // Autopilot parser checks
+        assert!(is_autopilot_active("ACTIVE_NOMINAL"));
+        assert!(is_autopilot_active("Autosteer"));
+        assert!(is_autopilot_active("3"));
+        assert!(!is_autopilot_active("0"));
+        assert!(!is_autopilot_active("DISABLED"));
+        assert!(!is_autopilot_active("<invalid>"));
+
+        // GUI (display-unit) vs VAPI (always mph) conversion
+        assert_eq!(resolve_speed_kph(Some(90.0), Some(56.0), false, 1.0, 260.0), Some(90));
+        assert_eq!(resolve_speed_kph(None, Some(56.0), false, 1.0, 260.0), Some(90));
+        assert_eq!(resolve_speed_kph(Some(55.0), None, true, 1.0, 260.0), Some(89));
     }
 
     #[test]

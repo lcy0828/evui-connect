@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
-use evui_media_bus::ProtocolKind;
+use evui_media_bus::{HeadunitViewportLayout, ProtocolKind};
 use serde::{Deserialize, Serialize};
 
 const MAX_REMEMBERED_PHONES: usize = 16;
@@ -95,6 +95,54 @@ impl CarPlayScale {
     }
 }
 
+/// Preferred viewport layout chosen by the driver (persisted across restarts).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DrivingLayoutMode {
+    /// Standard Tesla split (`1180x1040`), exposing the full native 3D cluster on the left.
+    RightSplit,
+    /// Widescreen (`1730x1040`) paired with a flush `190x1040` minimalist digital cluster strip.
+    SideCluster,
+    /// Pure full width (`1920x1040`), designed to pair with EvuiOS's top status bar speedometer.
+    FullWidth,
+}
+
+impl DrivingLayoutMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::RightSplit => "right_split",
+            Self::SideCluster => "side_cluster",
+            Self::FullWidth => "full_width",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "right_split" | "right-split" | "split" => Some(Self::RightSplit),
+            "side_cluster" | "side-cluster" | "cluster" | "hud" => Some(Self::SideCluster),
+            "full_width" | "full-width" | "full" | "pure" | "pure_fullscreen" => Some(Self::FullWidth),
+            _ => None,
+        }
+    }
+
+    pub fn to_layout(self) -> HeadunitViewportLayout {
+        match self {
+            Self::RightSplit => HeadunitViewportLayout::RightSplit,
+            Self::SideCluster => HeadunitViewportLayout::SideCluster,
+            Self::FullWidth => HeadunitViewportLayout::FullWidth,
+        }
+    }
+
+    pub fn from_layout(layout: HeadunitViewportLayout) -> Option<Self> {
+        match layout {
+            HeadunitViewportLayout::RightSplit => Some(Self::RightSplit),
+            HeadunitViewportLayout::SideCluster => Some(Self::SideCluster),
+            HeadunitViewportLayout::FullWidth => Some(Self::FullWidth),
+            HeadunitViewportLayout::Hidden => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RememberedPhone {
     pub device_id: String,
@@ -124,6 +172,9 @@ struct StoredState {
     projection_mode: ProjectionMode,
     /// Whether starting `evui.connect` automatically requests enabling the car 5 GHz hotspot.
     auto_hotspot: bool,
+    /// Preferred viewport layout (`right_split`, `side_cluster`, or `full_width`).
+    /// When `None` (legacy config), falls back to `prefers_split`.
+    driving_layout: Option<DrivingLayoutMode>,
     /// CarPlay display scaling preset (maps to AirPlay `widthPhysical`/`heightPhysical`).
     carplay_scale: CarPlayScale,
 }
@@ -174,12 +225,23 @@ impl DeviceStore {
         (&self.state.hotspot_ssid, &self.state.hotspot_passphrase)
     }
 
+    #[cfg(test)]
     pub fn prefers_split(&self) -> bool {
-        self.state.prefers_split
+        self.driving_layout() == DrivingLayoutMode::RightSplit
     }
 
-    pub fn set_prefers_split(&mut self, split: bool) {
-        if self.state.prefers_split != split {
+    pub fn driving_layout(&self) -> DrivingLayoutMode {
+        self.state.driving_layout.unwrap_or(if self.state.prefers_split {
+            DrivingLayoutMode::RightSplit
+        } else {
+            DrivingLayoutMode::FullWidth
+        })
+    }
+
+    pub fn set_driving_layout(&mut self, mode: DrivingLayoutMode) {
+        let split = mode == DrivingLayoutMode::RightSplit;
+        if self.state.driving_layout != Some(mode) || self.state.prefers_split != split {
+            self.state.driving_layout = Some(mode);
             self.state.prefers_split = split;
             self.save();
         }
@@ -421,10 +483,16 @@ mod tests {
         a.set_projection_mode(ProjectionMode::CarPlay);
         a.set_auto_hotspot(true);
         a.set_carplay_scale(CarPlayScale::Large);
+        a.set_driving_layout(DrivingLayoutMode::SideCluster);
         let b = DeviceStore::open(&dir);
         assert_eq!(b.projection_mode(), ProjectionMode::CarPlay);
         assert!(b.auto_hotspot());
         assert_eq!(b.carplay_scale(), CarPlayScale::Large);
+        assert_eq!(b.driving_layout(), DrivingLayoutMode::SideCluster);
+        assert!(!b.prefers_split());
+        assert_eq!(DrivingLayoutMode::parse("side_cluster"), Some(DrivingLayoutMode::SideCluster));
+        assert_eq!(DrivingLayoutMode::parse("full_width"), Some(DrivingLayoutMode::FullWidth));
+        assert_eq!(DrivingLayoutMode::parse("right_split"), Some(DrivingLayoutMode::RightSplit));
         assert_eq!(CarPlayScale::Large.physical_mm(), (244, 132));
         assert_eq!(CarPlayScale::Standard.physical_mm(), (344, 186));
         assert_eq!(CarPlayScale::Compact.physical_mm(), (440, 238));

@@ -30,6 +30,9 @@ pub struct EnhancedCarPlayDisplaySpec {
     pub height: u32,
     pub split_width: u32,
     pub split_height: u32,
+    /// Widescreen projection width when paired with the flush `190px` side digital cluster (`1730x1040`).
+    pub side_cluster_width: u32,
+    pub side_cluster_height: u32,
     pub width_mm: u32,
     pub height_mm: u32,
     pub initial_layout: HeadunitViewportLayout,
@@ -58,6 +61,8 @@ impl Default for EnhancedCarPlayDisplaySpec {
             height: 1040,
             split_width: 1180,
             split_height: 1040,
+            side_cluster_width: 1730,
+            side_cluster_height: 1040,
             width_mm: 344,
             height_mm: 186,
             initial_layout: HeadunitViewportLayout::FullWidth,
@@ -267,16 +272,27 @@ pub fn build_enhanced_airplay_info_bplist(spec: &EnhancedCarPlayDisplaySpec) -> 
         && spec.split_width <= spec.width
         && spec.split_height <= spec.height
         && (spec.split_width < spec.width || spec.split_height < spec.height);
+    let has_side_cluster = has_split
+        && spec.side_cluster_width > 0
+        && spec.side_cluster_height > 0
+        && spec.side_cluster_width < spec.width
+        && spec.side_cluster_width != spec.split_width
+        && spec.side_cluster_height <= spec.height;
 
     let mut areas = vec![view_area_entry(spec.width, spec.height, has_split)];
     if has_split {
         areas.push(view_area_entry(spec.split_width, spec.split_height, true));
     }
+    if has_side_cluster {
+        areas.push(view_area_entry(spec.side_cluster_width, spec.side_cluster_height, true));
+    }
 
     let initial_idx = match spec.initial_layout {
         HeadunitViewportLayout::RightSplit if has_split => 1u64,
+        HeadunitViewportLayout::SideCluster if has_side_cluster => 2u64,
         _ => 0u64,
     };
+    let area_count = areas.len() as u64;
 
     let mut display_entries = vec![
         ("uuid".into(), PlistValue::String(MAIN_DISPLAY_UUID.into())),
@@ -291,12 +307,13 @@ pub fn build_enhanced_airplay_info_bplist(spec: &EnhancedCarPlayDisplaySpec) -> 
         ("viewAreas".into(), PlistValue::Array(areas)),
         ("initialViewArea".into(), PlistValue::Uint(initial_idx)),
     ];
-    if has_split {
+    if area_count > 1 {
+        let adjacent: Vec<PlistValue> = (0..area_count)
+            .filter(|&i| i != initial_idx)
+            .map(PlistValue::Uint)
+            .collect();
         display_entries.push(("viewAreaTransitionControl".into(), PlistValue::Bool(true)));
-        display_entries.push((
-            "adjacentViewAreas".into(),
-            PlistValue::Array(vec![PlistValue::Uint(1 - initial_idx)]),
-        ));
+        display_entries.push(("adjacentViewAreas".into(), PlistValue::Array(adjacent)));
     }
 
     let hid_devices = PlistValue::Array(vec![

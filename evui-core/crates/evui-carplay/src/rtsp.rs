@@ -717,7 +717,11 @@ pub async fn run_carplay_rtsp_session_with_options(
         had_mic: had_mic.clone(),
         sink: sink.clone(),
     };
-    let mut touch_tracker = CarPlayTouchTracker::new(display_spec.width as u16, display_spec.height as u16);
+    let (init_w, init_h) = display_spec
+        .initial_layout
+        .dimensions()
+        .unwrap_or((display_spec.width, display_spec.height));
+    let mut touch_tracker = CarPlayTouchTracker::new(init_w as u16, init_h as u16);
 
     let res = 'session: loop {
         tokio::select! {

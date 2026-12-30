@@ -43,7 +43,14 @@ pub struct AppStatus {
     pub projection_mode: &'static str,
     pub auto_hotspot: bool,
     pub audio_mode: &'static str,
+    /// User's preferred viewport layout (`right_split`, `side_cluster`, or `full_width`).
     pub default_layout: &'static str,
+    /// Currently effective on-screen layout (`hidden`, `right_split`, `side_cluster`, or `full_width`).
+    /// EvuiOS's top status bar reads `state == "projecting" && active_layout == "full_width"` to show its driving speed pill.
+    pub active_layout: &'static str,
+    /// Optional human-readable notice when driving fullscreen temporarily yielded (e.g. speed heartbeat timeout).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub layout_note: Option<String>,
     pub carplay_scale: &'static str,
     pub hotspot: HotspotInfo,
     pub phone: PhoneInfo,

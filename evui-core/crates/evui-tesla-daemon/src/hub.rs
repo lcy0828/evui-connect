@@ -29,17 +29,17 @@ use crate::fanout::{ClientEvent, Fanout, PacketKind};
 use crate::ipc::{
     IpcRole, PresenterInboundEvent, SURFACE_EDGE, SURFACE_FULL, SURFACE_KEYBOARD, SURFACE_OVERLAY,
     encode_audio_duck_ipc, encode_audio_flush_ipc, encode_audio_stop_ipc, encode_layout_ipc,
-    encode_mic_control_ipc, encode_ui_surface_ipc, encode_window_ipc,
+    encode_mic_control_ipc, encode_ui_surface_ipc, encode_window_ipc_rhd,
 };
 use crate::keyboard::{Key, Keyboard, KeyboardView, Stage};
 use crate::link_scan::{FoundPhone, Scan};
 use crate::session::{Router, SessionCommands, SessionEnd, SessionEvent, SessionId, SessionSink};
-use crate::store::{CarPlayScale, DeviceStore, ProjectionMode, RememberedPhone};
+use crate::store::{CarPlayScale, DeviceStore, DrivingLayoutMode, ProjectionMode, RememberedPhone};
 use crate::trouble::Trouble;
 use crate::softap::{HotspotControl, HotspotStatus};
 use crate::status::{AppState, AppStatus, CarPlayInfo, HotspotInfo, Page, PageButton, PhoneInfo, Request, RequestFile, StatusFile};
 use crate::vehicle::{Bluetooth, CarReading, Sound, Source, decide};
-use crate::ui::{self, Bar, Disconnect, EdgeView, Effort, FullView, Lamp, OverlayView, PhoneRow, Rendered, Silence, Switch, UiAction, Wait, Width};
+use crate::ui::{self, Bar, Disconnect, EdgeView, Effort, FullView, Lamp, OverlayView, PhoneRow, Rendered, SideCluster, Silence, Switch, UiAction, Wait, Width};
 
 /// A phone out of sight this long has left the car; the next time it appears it may connect by itself again.
 const PHONE_LEFT_AFTER: Duration = Duration::from_secs(20);
@@ -364,9 +364,10 @@ impl Hub {
         self.watch_switch();
         self.watch_silence();
         let now = Instant::now();
-        for until in [&mut self.bar_until, &mut self.hint_until] {
-            until.take_if(|t| now >= *t);
+        if self.bar_until.take_if(|t| now >= *t).is_some() {
+            self.asked_disconnect = false;
         }
+        self.hint_until.take_if(|t| now >= *t);
         if self.prompt_until.take_if(|t| now >= *t).is_some() {
             self.sync_wheel_state();
         }
@@ -750,6 +751,7 @@ impl Hub {
         self.fanout.publish(PacketKind::Audio, encode_audio_stop_ipc());
         self.fanout.clear_video();
         self.bar_until = None;
+        self.asked_disconnect = false;
         self.hint_until = None;
         self.phone_state = PhoneCallState::None;
         self.guidance = None;
@@ -799,6 +801,7 @@ impl Hub {
                 PresenterInboundEvent::Touch(t) => {
                     if t.phase == TouchPhase::Down {
                         self.bar_until = None; // The driver went on with the phone; that tap counts there.
+                        self.asked_disconnect = false;
                     }
                     self.router.touch(t);
                 }
@@ -863,10 +866,14 @@ impl Hub {
             if std::mem::replace(&mut self.was_slim, slim) && !slim {
                 self.full_width_at = Some(Instant::now());
             }
-            let preferred =
-                if slim || self.store.prefers_split() { HeadunitViewportLayout::RightSplit } else { HeadunitViewportLayout::FullWidth };
+            let preferred = if slim {
+                HeadunitViewportLayout::RightSplit
+            } else {
+                self.store.driving_layout().to_layout()
+            };
             let mut wanted = decide(self.cfg.car.borrow().as_ref(), preferred);
-            if wanted.layout != HeadunitViewportLayout::FullWidth {
+            let wanted_wide = matches!(wanted.layout, HeadunitViewportLayout::FullWidth | HeadunitViewportLayout::SideCluster);
+            if !wanted_wide {
                 self.full_width_at = None;
             } else if self.vehicle.layout != wanted.layout && self.vehicle.gear != VehicleGear::Unknown {
                 let now = Instant::now();
@@ -885,6 +892,7 @@ impl Hub {
                 self.router.cancel_touches();
                 self.lift_keys();
                 self.bar_until = None;
+                self.asked_disconnect = false;
             }
             self.router.layout(v.layout);
         }
@@ -996,19 +1004,16 @@ impl Hub {
                 return;
             }
             Request::SetDefaultLayout(val) => {
-                match val.trim().to_ascii_lowercase().as_str() {
-                    "right_split" | "right-split" | "split" => {
-                        self.store.set_prefers_split(true);
-                        self.fanout.plugin_layout.send_replace(Some(encode_layout_ipc(HeadunitViewportLayout::RightSplit)));
-                        self.apply_car();
-                    }
-                    "full_width" | "full-width" | "full" => {
-                        self.store.set_prefers_split(false);
+                if let Some(mode) = DrivingLayoutMode::parse(&val) {
+                    let layout = mode.to_layout();
+                    self.store.set_driving_layout(mode);
+                    self.asked_disconnect = false;
+                    self.bar_until = None;
+                    if layout != HeadunitViewportLayout::RightSplit {
                         self.full_width_at = Some(Instant::now());
-                        self.fanout.plugin_layout.send_replace(Some(encode_layout_ipc(HeadunitViewportLayout::FullWidth)));
-                        self.apply_car();
                     }
-                    _ => {}
+                    self.fanout.plugin_layout.send_replace(Some(encode_layout_ipc(layout)));
+                    self.apply_car();
                 }
                 return;
             }
@@ -1090,7 +1095,10 @@ impl Hub {
                 }
             }
             UiAction::OpenBar => self.open_bar(),
-            UiAction::CloseBar => self.bar_until = None,
+            UiAction::CloseBar => {
+                self.bar_until = None;
+                self.asked_disconnect = false;
+            }
             UiAction::Key(_) => {} // Keys come as `KeyboardTouch`.
             UiAction::AskDisconnect => {
                 self.open_bar();
@@ -1098,8 +1106,11 @@ impl Hub {
             }
             UiAction::SetLayout(layout) => {
                 self.bar_until = None;
+                self.asked_disconnect = false;
                 self.store.set_knows_controls();
-                self.store.set_prefers_split(layout == HeadunitViewportLayout::RightSplit);
+                if let Some(mode) = DrivingLayoutMode::from_layout(layout) {
+                    self.store.set_driving_layout(mode);
+                }
                 self.full_width_at = Some(Instant::now()); // The driver does not have to wait.
                 // The plugin answers with the layout it could actually apply.
                 self.fanout.plugin_layout.send_replace(Some(encode_layout_ipc(layout)));
@@ -1344,16 +1355,22 @@ impl Hub {
     }
 
     fn width(&self) -> Width {
+        let car = self.cfg.car.borrow();
         if self.plugin_attached {
             Width::Free
-        } else if self.vehicle.gear != VehicleGear::Park || self.vehicle.driver_alert_active {
+        } else if self.vehicle.driver_alert_active {
             Width::WhenParked
-        } else if self.cfg.car.borrow().as_ref().is_some_and(|r| r.gear_strip) {
+        } else if car.as_ref().is_some_and(|r| r.gear_strip) {
             Width::WhenBrakeReleased
         } else if self.slim() {
             Width::WhenSideways
-        } else {
+        } else if self.vehicle.gear == VehicleGear::Park
+            || (matches!(self.vehicle.gear, VehicleGear::Drive | VehicleGear::Neutral)
+                && car.as_ref().is_some_and(|r| r.speed_fresh))
+        {
             Width::Free
+        } else {
+            Width::WhenParked
         }
     }
 
@@ -1504,9 +1521,60 @@ impl Hub {
         }
     }
 
+    fn side_cluster_view(&self) -> SideCluster {
+        let car = self.cfg.car.borrow();
+        let (rhd, t) = car
+            .as_ref()
+            .map(|r| (r.right_hand_drive, r.telemetry))
+            .unwrap_or_else(|| (false, VehicleTelemetry::default()));
+        let speed = t.speed_mps.filter(|v| v.is_finite() && *v >= 0.0).map(|mps| {
+            let scaled = if t.speed_unit_mph { mps / 0.44704 } else { mps * 3.6 };
+            scaled.round().clamp(0.0, 999.0) as u16
+        });
+        let convert_kph = |kph: u16| -> u16 {
+            if t.speed_unit_mph {
+                (f32::from(kph) / 1.609344).round() as u16
+            } else {
+                kph
+            }
+        };
+        SideCluster {
+            gear: self.vehicle.gear,
+            speed,
+            speed_unit_mph: t.speed_unit_mph,
+            left_turn_signal: t.left_turn_signal,
+            right_turn_signal: t.right_turn_signal,
+            autopilot_active: t.autopilot_active,
+            cruise_set: t.cruise_set_kph.map(convert_kph),
+            speed_limit: t.speed_limit_kph.map(convert_kph),
+            soc_percent: t.soc_percent.map(|s| s.round().clamp(0.0, 100.0) as u8),
+            rated_range_km: t.rated_range_km.map(|km| {
+                let display = if t.speed_unit_mph { km / 1.609344 } else { km };
+                display.round().clamp(0.0, 9999.0) as u16
+            }),
+            charging: t.charging.unwrap_or(false),
+            power_kw: t.power_kw,
+            right_hand_drive: rhd,
+            disconnect: match &self.active {
+                Some(a) if a.phase == Phase::Playing => {
+                    if self.asked_disconnect {
+                        Disconnect::Asked
+                    } else {
+                        Disconnect::Offered
+                    }
+                }
+                _ => Disconnect::Unavailable,
+            },
+            link_weak: self.link() == LinkHealth::Weak,
+        }
+    }
+
     fn edge_view(&self) -> EdgeView {
         if self.minimized {
             return EdgeView::Hidden;
+        }
+        if self.vehicle.layout == HeadunitViewportLayout::SideCluster {
+            return EdgeView::Cluster(self.side_cluster_view());
         }
         if self.bar_until.is_none() {
             return if self.hint_until.is_some() && self.link() != LinkHealth::Silent { EdgeView::Hint } else { EdgeView::Grip };
@@ -1536,7 +1604,15 @@ impl Hub {
         };
         let (view, dark) = (self.full_view(), self.vehicle.dark_mode);
         let layout = if view == FullView::Gone { HeadunitViewportLayout::Hidden } else { self.vehicle.layout };
-        let place = encode_window_ipc(layout, ui::tab_size(&view), self.store.tab_y(), ui::backdrop(dark), self.link() == LinkHealth::Silent);
+        let rhd = self.cfg.car.borrow().as_ref().is_some_and(|r| r.right_hand_drive);
+        let place = encode_window_ipc_rhd(
+            layout,
+            ui::tab_size(&view),
+            self.store.tab_y(),
+            ui::backdrop(dark),
+            self.link() == LinkHealth::Silent,
+            rhd,
+        );
         if self.shown_window.as_ref() != Some(&place) {
             // Until the presenter reports the new size, draw for the size it was asked for.
             if let (false, Some((w, h))) = (self.minimized, self.vehicle.layout.dimensions()) {
@@ -1703,7 +1779,24 @@ impl Hub {
             AudioRoutingPolicy::CabinPipeWire => "cabin_pipewire",
             AudioRoutingPolicy::BluetoothSafe => "bluetooth_safe",
         };
-        let default_layout = if self.store.prefers_split() { "right_split" } else { "full_width" };
+        let pref_layout = self.store.driving_layout();
+        let default_layout = pref_layout.as_str();
+        let active_layout = if self.minimized { "hidden" } else { self.vehicle.layout.as_str() };
+        let layout_note = if pref_layout != DrivingLayoutMode::RightSplit
+            && self.vehicle.layout == HeadunitViewportLayout::RightSplit
+            && matches!(self.vehicle.gear, VehicleGear::Drive | VehicleGear::Neutral)
+        {
+            let car = self.cfg.car.borrow();
+            if car.as_ref().is_some_and(|r| r.warning || r.camera_on_the_left || r.gear_strip) {
+                Some("盲区/告警避让中，已暂时缩回原车分屏".to_owned())
+            } else if !car.as_ref().is_some_and(|r| r.speed_fresh) {
+                Some("车速心跳暂未就绪，已安全退回原车分屏".to_owned())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let active_protocol = self.active.as_ref().map_or("", |a| match a.phone.protocol {
             ProtocolKind::CarPlay => "carplay",
             ProtocolKind::Evui => "evui",
@@ -1720,6 +1813,8 @@ impl Hub {
             auto_hotspot: self.store.auto_hotspot(),
             audio_mode,
             default_layout,
+            active_layout,
+            layout_note,
             carplay_scale: self.store.carplay_scale().as_str(),
             hotspot: HotspotInfo::from_status(
                 &hotspot_now,

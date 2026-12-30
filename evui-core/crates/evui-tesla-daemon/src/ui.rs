@@ -5,7 +5,7 @@ pub mod keyboard;
 
 use std::sync::{LazyLock, OnceLock};
 
-use evui_media_bus::HeadunitViewportLayout;
+use evui_media_bus::{HeadunitViewportLayout, VehicleGear};
 use fontdue::{Font, FontSettings};
 use qrcodegen::{QrCode, QrCodeEcc};
 use tiny_skia::{
@@ -77,6 +77,26 @@ pub enum Wait {
     Trouble(Trouble),
 }
 
+/// Live state rendered inside the flush `190×1040` minimalist digital side cluster strip.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SideCluster {
+    pub gear: VehicleGear,
+    pub speed: Option<u16>,
+    pub speed_unit_mph: bool,
+    pub left_turn_signal: bool,
+    pub right_turn_signal: bool,
+    pub autopilot_active: bool,
+    pub cruise_set: Option<u16>,
+    pub speed_limit: Option<u16>,
+    pub soc_percent: Option<u8>,
+    pub rated_range_km: Option<u16>,
+    pub charging: bool,
+    pub power_kw: Option<i16>,
+    pub right_hand_drive: bool,
+    pub disconnect: Disconnect,
+    pub link_weak: bool,
+}
+
 /// At the left edge of the picture, the one that moves when the window changes its size. It is the driver's side, and the
 /// phone's apps have the least to tap on there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -86,6 +106,8 @@ pub enum EdgeView {
     /// What the grip is for, until the driver has used it.
     Hint,
     Bar(Bar),
+    /// Flush `190×1040` minimalist digital cluster strip (Scheme D) replacing the floating grip.
+    Cluster(SideCluster),
 }
 
 /// Notes over the picture.
@@ -454,6 +476,11 @@ impl Canvas {
         let screen = rounded(x + 3.0, y + 4.0, 46.0, 36.0, 7.0);
         match glyph {
             Glyph::Full => self.fill(&rounded(x + 1.0, y + 2.0, 50.0, 40.0, 8.0), color),
+            Glyph::Cluster => {
+                self.stroke(&screen, color, line);
+                self.fill(&rounded(x + 3.0, y + 4.0, 12.0, 36.0, 4.0), color);
+                self.fill(&rounded(x + 18.0, y + 4.0, 31.0, 36.0, 5.0), with_alpha(color, 0.72));
+            }
             Glyph::Split => {
                 self.stroke(&screen, color, line);
                 self.fill(&rounded(x + 21.0, y + 4.0, 28.0, 36.0, 6.0), color);
@@ -1228,6 +1255,7 @@ pub fn render_edge(view: EdgeView, dark: bool) -> Rendered {
             c.finish()
         }
         EdgeView::Bar(bar) => render_bar(bar, t),
+        EdgeView::Cluster(cluster) => render_side_cluster(cluster, t),
     }
 }
 
@@ -1245,6 +1273,7 @@ pub fn render_overlay(view: OverlayView, dark: bool) -> Rendered {
 #[derive(Clone, Copy)]
 enum Glyph {
     Full,
+    Cluster,
     Split,
     Away,
     PhoneOff,
@@ -1291,33 +1320,38 @@ fn render_note(glyph: Glyph, color: Color, [title, detail]: [&str; 2], buttons: 
 }
 
 fn render_bar(bar: Bar, t: &Theme) -> Rendered {
-    let (cell_w, cell_h, pad, gap) = (136.0, 112.0, 12.0, 8.0);
+    let (cell_w, cell_h, pad, gap) = (132.0, 112.0, 12.0, 8.0);
     let idle = |on: bool| if on { Color::WHITE } else { t.text };
     let later = |when| (Glyph::Full, when, with_alpha(t.text, 0.5), None, None);
     let full = bar.layout == HeadunitViewportLayout::FullWidth;
-    let mut cells = vec![
-        match bar.width {
-            Width::Free => (Glyph::Full, "全屏", idle(full), full.then_some(*BRAND), Some(UiAction::SetLayout(HeadunitViewportLayout::FullWidth))),
-            Width::WhenParked => later("停车可用"),
-            Width::WhenBrakeReleased => later("松开刹车"),
-            Width::WhenSideways => later("横屏可用"),
-        },
-        (Glyph::Split, "半屏", idle(!full), (!full).then_some(*BRAND), Some(UiAction::SetLayout(HeadunitViewportLayout::RightSplit))),
-        (Glyph::Away, "收起", t.text, None, Some(UiAction::Minimize)),
-    ];
+    let cluster = bar.layout == HeadunitViewportLayout::SideCluster;
+    let split = bar.layout == HeadunitViewportLayout::RightSplit;
+    let mut cells = Vec::new();
+    match bar.width {
+        Width::Free => {
+            cells.push((Glyph::Cluster, "侧边仪表", idle(cluster), cluster.then_some(*BRAND), Some(UiAction::SetLayout(HeadunitViewportLayout::SideCluster))));
+            cells.push((Glyph::Full, "全屏", idle(full), full.then_some(*BRAND), Some(UiAction::SetLayout(HeadunitViewportLayout::FullWidth))));
+        }
+        Width::WhenParked => cells.push(later("需车速")),
+        Width::WhenBrakeReleased => cells.push(later("松开刹车")),
+        Width::WhenSideways => cells.push(later("横屏可用")),
+    }
+    cells.push((Glyph::Split, "半屏", idle(split), split.then_some(*BRAND), Some(UiAction::SetLayout(HeadunitViewportLayout::RightSplit))));
+    cells.push((Glyph::Away, "收起", t.text, None, Some(UiAction::Minimize)));
+    let divider_at = cells.len();
     match bar.disconnect {
         Disconnect::Unavailable => {}
         Disconnect::Offered => cells.push((Glyph::PhoneOff, "断开", t.danger, None, Some(UiAction::AskDisconnect))),
         Disconnect::Asked => cells.push((Glyph::PhoneOff, "确认断开", Color::WHITE, Some(rgb(0xD9, 0x3A, 0x30)), Some(UiAction::Disconnect))),
     }
-    let rule = if cells.len() > 3 { 10.0 } else { 0.0 };
+    let rule = if cells.len() > divider_at { 10.0 } else { 0.0 };
     let w = BESIDE_GRIP + cell_w * cells.len() as f32 + gap * (cells.len() as f32 - 1.0) + rule + pad;
     let h = cell_h + pad * 2.0 + if bar.hint_switches { 88.0 } else if bar.hint.is_some() { 48.0 } else { 0.0 };
     let mut c = grip_canvas(w, h, 36.0, t);
     c.hits.push((Rect::from_xywh(0.0, 0.0, BESIDE_GRIP, h).expect("grip"), UiAction::CloseBar));
     let mut x = BESIDE_GRIP;
     for (i, (glyph, label, color, back, action)) in cells.into_iter().enumerate() {
-        if i == 3 {
+        if i == divider_at && rule > 0.0 {
             c.fill(&rounded(x - gap / 2.0 + 4.0, pad + 18.0, 2.0, cell_h - 36.0, 1.0), with_alpha(t.text, 0.16));
             x += rule;
         }
@@ -1325,7 +1359,7 @@ fn render_bar(bar: Bar, t: &Theme) -> Rendered {
             c.fill(&rounded(x, pad, cell_w, cell_h, 26.0), back);
         }
         c.glyph(glyph, x + (cell_w - 52.0) / 2.0, pad + 13.0, color);
-        c.text(label, x + (cell_w - text_width(label, 26.0)) / 2.0, pad + 65.0, 26.0, color);
+        c.text(label, x + (cell_w - text_width(label, 25.0)) / 2.0, pad + 65.0, 25.0, color);
         if let Some(action) = action {
             c.hits.push((Rect::from_xywh(x, pad, cell_w, cell_h).expect("bar cell"), action));
         }
@@ -1336,6 +1370,172 @@ fn render_bar(bar: Bar, t: &Theme) -> Rendered {
     } else if let Some(hint) = bar.hint {
         c.text(hint, BESIDE_GRIP + (w - BESIDE_GRIP - pad - text_width(hint, 26.0)) / 2.0, pad + cell_h + 6.0, 26.0, t.muted);
     }
+    c.finish()
+}
+
+/// Width in pixels of the flush minimalist digital side cluster strip (`190 × 1040`).
+pub const SIDE_CLUSTER_WIDTH: u32 = 190;
+pub const SIDE_CLUSTER_HEIGHT: u32 = 1040;
+
+fn render_side_cluster(sc: SideCluster, t: &Theme) -> Rendered {
+    let (w, h) = (SIDE_CLUSTER_WIDTH as f32, SIDE_CLUSTER_HEIGHT as f32);
+    let mut c = Canvas::new(SIDE_CLUSTER_WIDTH, SIDE_CLUSTER_HEIGHT);
+    c.map.fill(t.background);
+
+    // Subtle 1px seam separating the digital cluster from the projection viewport
+    let seam_x = if sc.right_hand_drive { 0.0 } else { w - 1.0 };
+    c.fill(&rounded(seam_x, 0.0, 1.0, h, 0.0), with_alpha(t.text, 0.12));
+
+    // 1. Left / right vector turn signal arrows (never depend on font arrow glyphs)
+    let draw_arrow = |c: &mut Canvas, left: bool, active: bool| {
+        let color = if active { t.good } else { with_alpha(t.text, 0.14) };
+        let mut p = PathBuilder::new();
+        if left {
+            p.move_to(28.0, 44.0);
+            p.line_to(54.0, 29.0);
+            p.line_to(54.0, 59.0);
+        } else {
+            p.move_to(w - 28.0, 44.0);
+            p.line_to(w - 54.0, 29.0);
+            p.line_to(w - 54.0, 59.0);
+        }
+        p.close();
+        if let Some(path) = p.finish() {
+            c.fill(&path, color);
+        }
+    };
+    draw_arrow(&mut c, true, sc.left_turn_signal);
+    draw_arrow(&mut c, false, sc.right_turn_signal);
+
+    // 2. Giant glanceable speedometer (74px tabular digits)
+    let speed_str = match sc.speed {
+        Some(v) => v.to_string(),
+        None if sc.gear == VehicleGear::Park => "0".to_owned(),
+        None => "--".to_owned(),
+    };
+    c.label(&speed_str, 74.0, [0.0, 74.0, w, 92.0], t.text);
+    c.label(if sc.speed_unit_mph { "mph" } else { "km/h" }, 20.0, [0.0, 166.0, w, 30.0], t.muted);
+
+    // 3. P / R / N / D pill row
+    let gears = [
+        (VehicleGear::Park, "P"),
+        (VehicleGear::Reverse, "R"),
+        (VehicleGear::Neutral, "N"),
+        (VehicleGear::Drive, "D"),
+    ];
+    for (i, (g, label)) in gears.into_iter().enumerate() {
+        let gx = 13.0 + i as f32 * 42.0;
+        let gy = 214.0;
+        let active = g == sc.gear;
+        if active {
+            c.fill(&rounded(gx, gy, 38.0, 40.0, 11.0), *BRAND);
+            c.label(label, 24.0, [gx, gy, 38.0, 40.0], Color::WHITE);
+        } else {
+            c.label(label, 22.0, [gx, gy, 38.0, 40.0], with_alpha(t.text, 0.34));
+        }
+    }
+
+    // Divider 1
+    c.fill(&rounded(22.0, 276.0, w - 44.0, 1.5, 0.75), with_alpha(t.text, 0.10));
+
+    // 4. Autopilot steering wheel icon + cruise set speed
+    let ap_color = if sc.autopilot_active { *BRAND } else { with_alpha(t.text, 0.28) };
+    let (wx, wy, wr) = (w / 2.0, 326.0, 22.0);
+    c.stroke(&rounded(wx - wr, wy - wr, wr * 2.0, wr * 2.0, wr), ap_color, 4.0);
+    let mut spokes = PathBuilder::new();
+    spokes.move_to(wx - wr + 4.0, wy - 2.0);
+    spokes.line_to(wx + wr - 4.0, wy - 2.0);
+    spokes.move_to(wx, wy - 2.0);
+    spokes.line_to(wx, wy + wr - 3.0);
+    if let Some(path) = spokes.finish() {
+        c.stroke(&path, ap_color, 3.5);
+    }
+    let ap_label = match (sc.autopilot_active, sc.cruise_set) {
+        (true, Some(set)) => format!("AP {set}"),
+        (true, None) => "AP 巡航".to_owned(),
+        (false, _) => "人工驾驶".to_owned(),
+    };
+    c.label(&ap_label, 20.0, [0.0, 358.0, w, 30.0], if sc.autopilot_active { t.blue } else { t.muted });
+
+    // Speed limit circular sign (shown only when car reports a valid road speed limit)
+    if let Some(limit) = sc.speed_limit {
+        let (lx, ly, lr) = (w / 2.0, 434.0, 27.0);
+        c.fill(&rounded(lx - lr, ly - lr, lr * 2.0, lr * 2.0, lr), Color::WHITE);
+        c.stroke(&rounded(lx - lr, ly - lr, lr * 2.0, lr * 2.0, lr), rgb(0xE5, 0x48, 0x4D), 5.0);
+        c.label(&limit.to_string(), 22.0, [lx - lr, ly - lr, lr * 2.0, lr * 2.0], rgb(0x14, 0x18, 0x1F));
+        if sc.speed.is_some_and(|s| s > limit.saturating_add(3)) {
+            c.label("超速", 18.0, [0.0, 466.0, w, 26.0], t.danger);
+        }
+    }
+
+    // Divider 2
+    c.fill(&rounded(22.0, 504.0, w - 44.0, 1.5, 0.75), with_alpha(t.text, 0.10));
+
+    // 5. Instantaneous propulsion (+kW) / regen (-kW) bar (shown when reported)
+    if let Some(kw) = sc.power_kw {
+        let txt = if kw > 0 { format!("+{kw} kW") } else { format!("{kw} kW") };
+        c.label(&txt, 18.0, [0.0, 520.0, w, 26.0], if kw < 0 { t.good } else { t.muted });
+        let (bx, by, bw, bh) = (20.0, 554.0, w - 40.0, 10.0);
+        c.fill(&rounded(bx, by, bw, bh, 5.0), with_alpha(t.text, 0.14));
+        let mid = bx + bw * 0.36;
+        if kw >= 0 {
+            let frac = (f32::from(kw) / 100.0).clamp(0.0, 1.0);
+            let pw = (bw * 0.64 * frac).max(if kw > 0 { 4.0 } else { 0.0 });
+            if pw > 0.0 {
+                c.fill(&rounded(mid, by, pw, bh, 5.0), t.text);
+            }
+        } else {
+            let frac = (f32::from(kw.unsigned_abs()) / 60.0).clamp(0.0, 1.0);
+            let rw = (bw * 0.36 * frac).max(4.0);
+            c.fill(&rounded(mid - rw, by, rw, bh, 5.0), t.good);
+        }
+    }
+
+    // 6. Battery SOC & rated range
+    if let Some(soc) = sc.soc_percent {
+        let soc_color = if sc.charging {
+            t.good
+        } else if soc < 20 {
+            t.warning
+        } else {
+            t.text
+        };
+        c.label(&format!("{soc}%"), 34.0, [0.0, 590.0, w, 44.0], soc_color);
+        if let Some(km) = sc.rated_range_km {
+            let unit = if sc.speed_unit_mph { "mi" } else { "km" };
+            c.label(&format!("{km} {unit}"), 20.0, [0.0, 636.0, w, 28.0], t.muted);
+        }
+    }
+
+    // Divider 3
+    c.fill(&rounded(22.0, 692.0, w - 44.0, 1.5, 0.75), with_alpha(t.text, 0.10));
+
+    if sc.link_weak {
+        c.label("信号较弱", 18.0, [0.0, 704.0, w, 26.0], t.warning);
+    }
+
+    // 7. Integrated bottom quick-controls (replaces the floating left grip cleanly)
+    let (bx, bw) = (18.0, w - 36.0);
+    c.button_sized("原车分屏", 22.0, bx, 742.0, bw, 62.0, Button::Quiet, t, UiAction::SetLayout(HeadunitViewportLayout::RightSplit));
+    c.button_sized("纯净全屏", 22.0, bx, 816.0, bw, 62.0, Button::Quiet, t, UiAction::SetLayout(HeadunitViewportLayout::FullWidth));
+    c.button_sized("收起投屏", 22.0, bx, 890.0, bw, 62.0, Button::Quiet, t, UiAction::Minimize);
+
+    match sc.disconnect {
+        Disconnect::Unavailable => {}
+        Disconnect::Offered => {
+            let path = rounded(bx, 964.0, bw, 54.0, 18.0);
+            c.fill(&path, with_alpha(t.danger, 0.14));
+            c.label("断开", 21.0, [bx, 964.0, bw, 54.0], t.danger);
+            c.hits.push((Rect::from_xywh(bx, 964.0, bw, 54.0).expect("disconnect btn"), UiAction::AskDisconnect));
+        }
+        Disconnect::Asked => {
+            let path = rounded(bx, 964.0, bw, 54.0, 18.0);
+            c.fill(&path, rgb(0xD9, 0x3A, 0x30));
+            c.label("确认断开", 21.0, [bx, 964.0, bw, 54.0], Color::WHITE);
+            c.hits.push((Rect::from_xywh(bx, 964.0, bw, 54.0).expect("confirm disconnect btn"), UiAction::Disconnect));
+        }
+    }
+
     c.finish()
 }
 
@@ -1494,10 +1694,12 @@ mod tests {
             save(format!("no-answer-{light}"), &render_overlay(OverlayView::NoAnswer, dark));
         }
         let choices = |bar| render_edge(EdgeView::Bar(bar), true).hits;
+        let cluster = UiAction::SetLayout(HeadunitViewportLayout::SideCluster);
         let full = UiAction::SetLayout(HeadunitViewportLayout::FullWidth);
-        assert_eq!(hit(&choices(parked), 80, 60), Some(full.clone()));
+        assert_eq!(hit(&choices(parked), 80, 60), Some(cluster.clone()));
+        assert_eq!(hit(&choices(parked), 220, 60), Some(full.clone()));
         assert_eq!(hit(&choices(parked), 14, 90), Some(UiAction::CloseBar));
-        assert!(choices(driving).iter().all(|(_, a)| *a != full));
+        assert!(choices(driving).iter().all(|(_, a)| *a != full && *a != cluster));
     }
 
     #[test]
@@ -1554,5 +1756,42 @@ mod tests {
         let em = 30.0;
         assert!(text_width("“”", em) < em * 1.3 && text_width("“”", em) > em * 0.6);
         assert_eq!(text_width("，。", em), em * 2.0);
+    }
+
+    #[test]
+    fn side_cluster_renders_tappable_controls_inside_190x1040() {
+        let base = SideCluster {
+            gear: VehicleGear::Drive,
+            speed: Some(86),
+            speed_unit_mph: false,
+            left_turn_signal: true,
+            right_turn_signal: false,
+            autopilot_active: true,
+            cruise_set: Some(90),
+            speed_limit: Some(80),
+            soc_percent: Some(72),
+            rated_range_km: Some(342),
+            charging: false,
+            power_kw: Some(24),
+            right_hand_drive: false,
+            disconnect: Disconnect::Offered,
+            link_weak: true,
+        };
+        for dark in [true, false] {
+            for rhd in [false, true] {
+                let sc = SideCluster { right_hand_drive: rhd, ..base };
+                let r = render_edge(EdgeView::Cluster(sc), dark);
+                assert_eq!((r.width, r.height), (SIDE_CLUSTER_WIDTH as u16, SIDE_CLUSTER_HEIGHT as u16));
+                assert_eq!(r.pixels.len(), (SIDE_CLUSTER_WIDTH * SIDE_CLUSTER_HEIGHT * 4) as usize);
+                for (rect, _) in &r.hits {
+                    assert!(rect.left() >= 0.0 && rect.right() <= SIDE_CLUSTER_WIDTH as f32);
+                    assert!(rect.top() >= 0.0 && rect.bottom() <= SIDE_CLUSTER_HEIGHT as f32);
+                }
+                assert!(r.hits.iter().any(|(_, a)| *a == UiAction::SetLayout(HeadunitViewportLayout::RightSplit)));
+                assert!(r.hits.iter().any(|(_, a)| *a == UiAction::SetLayout(HeadunitViewportLayout::FullWidth)));
+                assert!(r.hits.iter().any(|(_, a)| *a == UiAction::Minimize));
+                assert!(r.hits.iter().any(|(_, a)| *a == UiAction::AskDisconnect));
+            }
+        }
     }
 }

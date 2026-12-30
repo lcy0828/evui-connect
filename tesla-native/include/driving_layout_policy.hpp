@@ -13,9 +13,10 @@ enum class Gear : uint8_t {
 };
 
 enum class ViewportMode : uint8_t {
-    Hidden = 0,     // Yielded completely (Reverse gear, CameraPopup, or backgrounded)
-    RightSplit = 1, // 1180x1040 right pane, exposing left 3D cluster / AP alert / park assist
-    FullWidth = 2,  // 1920x1040 at (0, 60) between native top status bar (60px) and bottom dock (100px)
+    Hidden = 0,      // Yielded completely (Reverse gear, CameraPopup, or backgrounded)
+    RightSplit = 1,  // 1180x1040 right pane, exposing left 3D cluster / AP alert / park assist
+    FullWidth = 2,   // 1920x1040 at (0, 60) between native top status bar (60px) and bottom dock (100px)
+    SideCluster = 4, // 1920x1040 window split into 190px digital cluster strip + 1730x1040 projection
 };
 
 struct ViewportRect {
@@ -27,6 +28,7 @@ struct ViewportRect {
 
 inline constexpr ViewportRect kFullWidthRect{0, 60, 1920, 1040};
 inline constexpr ViewportRect kRightSplitRect{740, 60, 1180, 1040};
+inline constexpr int kSideClusterWidth = 190;
 /// The upper end of what hangs on an edge of the window: anywhere between the car's status bar and its dock, or whatever
 /// takes the last `taken` rows above that. All in rows of the screen.
 constexpr int beside_edge(int height, int centre_y, int taken = 0) noexcept {
@@ -116,7 +118,7 @@ public:
         : restore_hold_ms_(restore_hold_ms) {}
 
     constexpr void set_user_preferred_mode(ViewportMode mode) noexcept {
-        if (mode == ViewportMode::FullWidth || mode == ViewportMode::RightSplit) {
+        if (mode == ViewportMode::FullWidth || mode == ViewportMode::RightSplit || mode == ViewportMode::SideCluster) {
             preferred_mode_ = mode;
             waiting_alert_clear_since_ms_ = -1;
         }
@@ -133,11 +135,13 @@ public:
         out.keep_below_blind_spot_overlay = true;
 
         // 1. Reverse gear, Rear/360 CameraPopup, or app moved to background -> immediately yield screen
+        const bool preferred_wide = (preferred_mode_ == ViewportMode::FullWidth || preferred_mode_ == ViewportMode::SideCluster);
+        const bool last_wide = (last_mode_ == ViewportMode::FullWidth || last_mode_ == ViewportMode::SideCluster);
         if (sig.must_hide_for_camera_or_reverse()) {
             out.mode = ViewportMode::Hidden;
             out.cancel_active_touches = (last_mode_ != ViewportMode::Hidden);
             waiting_alert_clear_since_ms_ = -1;
-            was_displaced_from_full_ = (preferred_mode_ == ViewportMode::FullWidth);
+            was_displaced_from_full_ = preferred_wide;
             last_mode_ = out.mode;
             return out;
         }
@@ -146,8 +150,8 @@ public:
         if (sig.requires_left_cluster() || !sig.full_width_gear_allowed()) {
             out.mode = ViewportMode::RightSplit;
             out.rect = kRightSplitRect;
-            out.cancel_active_touches = (last_mode_ == ViewportMode::FullWidth);
-            if (preferred_mode_ == ViewportMode::FullWidth) {
+            out.cancel_active_touches = last_wide;
+            if (preferred_wide) {
                 was_displaced_from_full_ = true;
             }
             waiting_alert_clear_since_ms_ = -1;
@@ -156,7 +160,7 @@ public:
         }
 
         // 3. Alert / Park Assist / Reverse just cleared -> hold RightSplit for `restore_hold_ms_` before auto-expanding
-        if (was_displaced_from_full_ && preferred_mode_ == ViewportMode::FullWidth) {
+        if (was_displaced_from_full_ && preferred_wide) {
             if (last_mode_ == ViewportMode::Hidden && !sig.requires_left_cluster()) {
                 // Returning directly from Reverse camera with zero proximity warnings: restore immediately
                 was_displaced_from_full_ = false;
@@ -178,8 +182,8 @@ public:
         // 4. Normal Park / Drive operation (Note: turn-signal `blind_spot_camera_open` does NOT shrink FullWidth
         // because `BlindSpotOverlayView` floats natively above our layer!)
         out.mode = preferred_mode_;
-        out.rect = (out.mode == ViewportMode::FullWidth) ? kFullWidthRect : kRightSplitRect;
-        out.lift_native_voice_card = (out.mode == ViewportMode::FullWidth) && sig.native_voice_card_open;
+        out.rect = (out.mode == ViewportMode::RightSplit) ? kRightSplitRect : kFullWidthRect;
+        out.lift_native_voice_card = (out.mode != ViewportMode::RightSplit) && sig.native_voice_card_open;
         last_mode_ = out.mode;
         return out;
     }

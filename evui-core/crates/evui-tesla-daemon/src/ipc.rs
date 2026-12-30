@@ -31,6 +31,7 @@ pub const IPC_MSG_LAYOUT: u8 = 0x21;
 /// `2 = stop cabin mic capture`.
 pub const IPC_MSG_AUDIO_CONTROL: u8 = 0x22;
 const STILL: u8 = 1;
+const RHD: u8 = 2;
 
 /// First message of every client: 1 = presenter (receives media and UI), 2 = QtCar plugin (control only).
 pub const IPC_MSG_HELLO: u8 = 0x10;
@@ -243,20 +244,41 @@ fn layout_code(layout: HeadunitViewportLayout) -> u8 {
         HeadunitViewportLayout::Hidden => 0,
         HeadunitViewportLayout::RightSplit => 1,
         HeadunitViewportLayout::FullWidth => 2,
+        HeadunitViewportLayout::SideCluster => 4,
     }
 }
 
 /// For the presenter: like the layout, or a tab of this size while the driver has put the projection away. The grip or
 /// the tab is centred on row `y`.
+#[cfg(test)]
 pub fn encode_window_ipc(layout: HeadunitViewportLayout, tab: Option<(u16, u16)>, y: u16, [r, g, b]: [u8; 3], still: bool) -> Bytes {
+    encode_window_ipc_rhd(layout, tab, y, [r, g, b], still, false)
+}
+
+/// Same as [`encode_window_ipc`] with explicit right-hand-drive mirroring flag for [`HeadunitViewportLayout::SideCluster`].
+pub fn encode_window_ipc_rhd(
+    layout: HeadunitViewportLayout,
+    tab: Option<(u16, u16)>,
+    y: u16,
+    [r, g, b]: [u8; 3],
+    still: bool,
+    rhd: bool,
+) -> Bytes {
     let [y0, y1] = y.to_be_bytes();
+    let mut flags = 0u8;
+    if still {
+        flags |= STILL;
+    }
+    if rhd && layout == HeadunitViewportLayout::SideCluster {
+        flags |= RHD;
+    }
     match tab {
         _ if layout == HeadunitViewportLayout::Hidden => encode_layout_ipc(layout),
         Some((w, h)) => {
             let ([w0, w1], [h0, h1]) = (w.to_be_bytes(), h.to_be_bytes());
             encode_place_ipc(0, &[3, w0, w1, h0, h1, y0, y1])
         }
-        None => encode_place_ipc(if still { STILL } else { 0 }, &[layout_code(layout), r, g, b, y0, y1]),
+        None => encode_place_ipc(flags, &[layout_code(layout), r, g, b, y0, y1]),
     }
 }
 
@@ -366,6 +388,7 @@ pub async fn read_presenter_event<R: AsyncRead + Unpin>(
             let layout = match body[1] {
                 1 => HeadunitViewportLayout::RightSplit,
                 2 => HeadunitViewportLayout::FullWidth,
+                4 => HeadunitViewportLayout::SideCluster,
                 _ => HeadunitViewportLayout::Hidden,
             };
             let bits = body[2];

@@ -144,17 +144,30 @@ pub enum HeadunitViewportLayout {
     /// Right-hand split view (`1180x1040`), exposing the left Tesla 3D cluster / AP alert / park assist.
     RightSplit,
     /// Full-width driving/parked view (`1920x1040` at `(0, 60)` between top status bar and bottom dock,
-    /// layered below `BlindSpotOverlayView` so turn-signal cameras float cleanly above).
+    /// paired with EvuiOS top status bar speed telemetry when driving).
     FullWidth,
+    /// Driving widescreen (`1730x1040`) paired with a flush `190x1040` minimalist digital cluster strip
+    /// rendered atomically inside the same `1920x1040` presenter window (auto-mirrored for RHD).
+    SideCluster,
 }
 
 impl HeadunitViewportLayout {
-    /// The phone's picture fills the window.
+    /// The phone's picture fills the projection area of the window.
     pub const fn dimensions(self) -> Option<(u32, u32)> {
         match self {
             Self::Hidden => None,
             Self::RightSplit => Some((1180, 1040)),
+            Self::SideCluster => Some((1730, 1040)),
             Self::FullWidth => Some((1920, 1040)),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Hidden => "hidden",
+            Self::RightSplit => "right_split",
+            Self::SideCluster => "side_cluster",
+            Self::FullWidth => "full_width",
         }
     }
 }
@@ -237,6 +250,13 @@ pub struct VehicleTelemetry {
     pub outside_c: Option<f32>,
     pub inside_c: Option<f32>,
     pub gps: Option<GpsFix>,
+    pub left_turn_signal: bool,
+    pub right_turn_signal: bool,
+    pub autopilot_active: bool,
+    pub cruise_set_kph: Option<u16>,
+    pub speed_limit_kph: Option<u16>,
+    pub power_kw: Option<i16>,
+    pub speed_unit_mph: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

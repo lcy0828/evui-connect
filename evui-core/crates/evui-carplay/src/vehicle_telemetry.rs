@@ -1411,6 +1411,7 @@ mod tests {
             outside_c: Some(-1.0),
             inside_c: Some(21.0),
             gps: None,
+            ..VehicleTelemetry::default()
         };
         let mask = (1 << 3) | (1 << 4) | (1 << 5) | (1 << 6) | (1 << 21) | (1 << 22) | (1 << 23) | (1 << 24) | (1 << 25);
         let wire = build_vehicle_status_update(&t, mask);

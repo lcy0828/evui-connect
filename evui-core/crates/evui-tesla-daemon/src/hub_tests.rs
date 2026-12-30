@@ -33,7 +33,7 @@ use crate::vehicle::{Bluetooth, CarReading, Sound, Source};
 
 const WINDOW: (u16, u16) = (1920, 1040);
 const NAME: &str = "小米 17";
-const PARKED: CarReading = CarReading { gear: VehicleGear::Park, camera_showing: false, camera_on_the_left: false, gear_strip: false, warning: false, ui_popup: false, dark_mode: true, right_hand_drive: false, bluetooth: Bluetooth::Unknown, sound: Sound { source: Source::Unknown, phone_plays: false, native_playing: false }, telemetry: evui_media_bus::VehicleTelemetry { gear: VehicleGear::Park, speed_mps: None, soc_percent: None, rated_range_km: None, energy_wh: None, capacity_wh: None, charging: None, outside_c: None, inside_c: None, gps: None } };
+const PARKED: CarReading = CarReading { gear: VehicleGear::Park, camera_showing: false, camera_on_the_left: false, gear_strip: false, warning: false, ui_popup: false, dark_mode: true, right_hand_drive: false, bluetooth: Bluetooth::Unknown, sound: Sound { source: Source::Unknown, phone_plays: false, native_playing: false }, telemetry: evui_media_bus::VehicleTelemetry { gear: VehicleGear::Park, speed_mps: None, soc_percent: None, rated_range_km: None, energy_wh: None, capacity_wh: None, charging: None, outside_c: None, inside_c: None, gps: None, left_turn_signal: false, right_turn_signal: false, autopilot_active: false, cruise_set_kph: None, speed_limit_kph: None, power_kw: None, speed_unit_mph: false }, speed_fresh: false };
 const FULL: HeadunitViewportLayout = HeadunitViewportLayout::FullWidth;
 
 struct Bench {
@@ -202,7 +202,7 @@ impl Bench {
 
     /// Where the presenter was last told to be; hidden until told.
     fn window(&self) -> HeadunitViewportLayout {
-        [HeadunitViewportLayout::RightSplit, FULL]
+        [HeadunitViewportLayout::RightSplit, HeadunitViewportLayout::SideCluster, FULL]
             .into_iter()
             .find(|l| [false, true].iter().any(|still| self.told(*l, *still)))
             .unwrap_or(HeadunitViewportLayout::Hidden)
@@ -1374,4 +1374,106 @@ async fn projection_mode_hotspot_control_and_truthful_carplay_status() {
     b.plays().await;
     let st = wait_status(Box::new(|v| v["phone"]["connected"] == true && v["phone"]["protocol"] == "evui")).await;
     assert_eq!(st["state"], "projecting");
+}
+
+#[tokio::test]
+async fn driving_side_cluster_and_pure_fullscreen_enforce_speed_fail_safe() {
+    use HeadunitViewportLayout::{FullWidth, RightSplit, SideCluster};
+    let mut b = Bench::start_as(true, true).await;
+    let dir = b.dir.clone();
+    let send_req = |req: &str| {
+        std::fs::write(dir.join("new"), req).unwrap();
+        std::fs::rename(dir.join("new"), dir.join("request.json")).unwrap();
+    };
+    let wait_status = |pred: Box<dyn Fn(&Value) -> bool>| {
+        let path = dir.join("status.json");
+        async move {
+            for _ in 0..100 {
+                if let Ok(raw) = std::fs::read(&path)
+                    && let Ok(v) = serde_json::from_slice::<Value>(&raw)
+                    && pred(&v)
+                {
+                    return v;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("status.json never matched predicate; latest={:?}", std::fs::read_to_string(&path));
+        }
+    };
+
+    b.phone_appears().await;
+    b.plays().await;
+    b.window_becomes(FULL).await;
+
+    let driving = CarReading {
+        gear: VehicleGear::Drive,
+        speed_fresh: true,
+        telemetry: evui_media_bus::VehicleTelemetry {
+            gear: VehicleGear::Drive,
+            speed_mps: Some(23.9), // ~86 km/h
+            soc_percent: Some(72.0),
+            rated_range_km: Some(342.0),
+            left_turn_signal: true,
+            autopilot_active: true,
+            cruise_set_kph: Some(90),
+            speed_limit_kph: Some(80),
+            power_kw: Some(24),
+            ..evui_media_bus::VehicleTelemetry::default()
+        },
+        ..PARKED
+    };
+    b.car.send_replace(Some(driving.clone()));
+
+    // Request SideCluster via page request.json -> 190px cluster strip + 1730x1040 viewport
+    send_req(r#"{"do":"set_default_layout","phone":"side_cluster"}"#);
+    b.window_becomes(SideCluster).await;
+    b.phone_gets("side cluster 1730 width", |v| v["type"] == "display-preference" && v["pixelWidth"] == 1730).await;
+    let st = wait_status(Box::new(|v| v["default_layout"] == "side_cluster" && v["active_layout"] == "side_cluster")).await;
+    assert!(st.get("layout_note").is_none());
+
+    let expected_cluster = ui::SideCluster {
+        gear: VehicleGear::Drive,
+        speed: Some(86),
+        speed_unit_mph: false,
+        left_turn_signal: true,
+        right_turn_signal: false,
+        autopilot_active: true,
+        cruise_set: Some(90),
+        speed_limit: Some(80),
+        soc_percent: Some(72),
+        rated_range_km: Some(342),
+        charging: false,
+        power_kw: Some(24),
+        right_hand_drive: false,
+        disconnect: Disconnect::Offered,
+        link_weak: false,
+    };
+    b.at_edge(EdgeView::Cluster(expected_cluster)).await;
+
+    // Tapping "断开" enters confirm state; touching the projection resets it cleanly so it never sticks.
+    let cluster_hits = ui::render_edge(EdgeView::Cluster(expected_cluster), true).hits;
+    b.tap(SURFACE_EDGE, &cluster_hits, &UiAction::AskDisconnect);
+    let asked_cluster = ui::SideCluster { disconnect: Disconnect::Asked, ..expected_cluster };
+    b.at_edge(EdgeView::Cluster(asked_cluster)).await;
+    b.presenter(PresenterInboundEvent::Touch(NormalizedTouch {
+        phase: TouchPhase::Down,
+        pointer_id: 0,
+        x: 0.5,
+        y: 0.5,
+        timestamp_ms: 100,
+    }));
+    b.at_edge(EdgeView::Cluster(expected_cluster)).await;
+
+    // Tapping "纯净全屏" on the 190x1040 SideCluster switches straight to FullWidth (1920x1040)
+    b.tap(SURFACE_EDGE, &cluster_hits, &UiAction::SetLayout(FullWidth));
+    b.window_becomes(FullWidth).await;
+    b.phone_gets("pure fullscreen 1920 width", |v| v["type"] == "display-preference" && v["pixelWidth"] == 1920).await;
+    wait_status(Box::new(|v| v["default_layout"] == "full_width" && v["active_layout"] == "full_width")).await;
+
+    // Speed heartbeat timeout (> 1s) immediately drops back to RightSplit (1180x1040) and reports layout_note
+    b.car.send_replace(Some(CarReading { speed_fresh: false, ..driving }));
+    b.window_becomes(RightSplit).await;
+    b.phone_gets("fail-safe split 1180 width", |v| v["type"] == "display-preference" && v["pixelWidth"] == 1180).await;
+    let st_fail = wait_status(Box::new(|v| v["active_layout"] == "right_split" && v["layout_note"].is_string())).await;
+    assert!(st_fail["layout_note"].as_str().unwrap().contains("车速心跳"));
 }
