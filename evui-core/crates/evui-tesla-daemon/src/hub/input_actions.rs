@@ -11,7 +11,7 @@ use crate::fanout::ClientEvent;
 use crate::ipc::{PresenterInboundEvent, SURFACE_EDGE, SURFACE_OVERLAY};
 use crate::softap::{HotspotControl, HotspotStatus};
 use crate::status::Request;
-use crate::store::{CarPlayScale, DrivingLayoutMode, ProjectionMode};
+use crate::store::{CarPlayScale, DrivingLayoutMode, ProjectionMode, UiStyle};
 use crate::ui::{self, Silence, Switch, UiAction, Width};
 use crate::vehicle::decide;
 
@@ -250,6 +250,12 @@ impl Hub {
             Request::SetCarplayScale(val) => {
                 if let Some(scale) = CarPlayScale::parse(&val) {
                     self.store.set_carplay_scale(scale);
+                }
+                return;
+            }
+            Request::SetUiStyle(val) => {
+                if let Some(style) = UiStyle::parse(&val) {
+                    self.store.set_ui_style(style);
                 }
                 return;
             }

@@ -569,6 +569,7 @@ impl Hub {
             active_layout,
             layout_note,
             carplay_scale: self.store.carplay_scale().as_str(),
+            ui_style: self.store.ui_style().as_str(),
             hotspot: HotspotInfo::from_status(
                 &hotspot_now,
                 self.cfg.hotspot_control.is_some(),

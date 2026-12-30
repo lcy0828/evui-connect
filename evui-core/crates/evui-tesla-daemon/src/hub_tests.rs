@@ -1327,10 +1327,11 @@ async fn projection_mode_hotspot_control_and_truthful_carplay_status() {
     assert_eq!(st["projection_mode"], "auto");
     assert_eq!(st["default_layout"], "full_width");
     assert_eq!(st["carplay_scale"], "standard");
+    assert_eq!(st["ui_style"], "oem");
     assert_eq!(st["hotspot"]["can_toggle"], true);
     assert_eq!(st["hotspot"]["share_cellular"], false);
 
-    // Cellular share, default layout, CarPlay DPI scale, pairing clear, and CarPlay reconnect work via request.json.
+    // Cellular share, default layout, CarPlay DPI scale, UI style, pairing clear, and CarPlay reconnect work via request.json.
     send_req(r#"{"do":"set_share_cellular","phone":"on"}"#);
     assert_eq!(
         tokio::time::timeout(Duration::from_secs(2), b.hotspot_ctrl_rx.recv()).await.unwrap(),
@@ -1343,6 +1344,10 @@ async fn projection_mode_hotspot_control_and_truthful_carplay_status() {
     wait_status(Box::new(|v| v["default_layout"] == "right_split")).await;
     send_req(r#"{"do":"set_carplay_scale","phone":"large"}"#);
     wait_status(Box::new(|v| v["carplay_scale"] == "large")).await;
+    send_req(r#"{"do":"set_ui_style","phone":"tactile"}"#);
+    wait_status(Box::new(|v| v["ui_style"] == "tactile")).await;
+    send_req(r#"{"do":"set_ui_style","phone":"studio"}"#);
+    wait_status(Box::new(|v| v["ui_style"] == "studio")).await;
     send_req(r#"{"do":"clear_carplay_pairings"}"#);
     wait_status(Box::new(|v| v["carplay"]["paired_count"] == 0)).await;
     send_req(r#"{"do":"reconnect_carplay"}"#);

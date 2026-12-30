@@ -54,6 +54,7 @@ pub struct AppStatus {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub layout_note: Option<String>,
     pub carplay_scale: &'static str,
+    pub ui_style: &'static str,
     pub hotspot: HotspotInfo,
     pub phone: PhoneInfo,
     pub page: Page,
@@ -119,6 +120,7 @@ pub enum Request {
     SetAutoHotspot(String),
     SetDefaultLayout(String),
     SetCarplayScale(String),
+    SetUiStyle(String),
     Key(SemanticKey),
 }
 
@@ -387,6 +389,8 @@ mod tests {
         assert_eq!(requests.take(), Some(Request::SetDefaultLayout("right_split".into())));
         std::fs::write(&path, r#"{"do":"set_carplay_scale","phone":"large"}"#).unwrap();
         assert_eq!(requests.take(), Some(Request::SetCarplayScale("large".into())));
+        std::fs::write(&path, r#"{"do":"set_ui_style","phone":"studio"}"#).unwrap();
+        assert_eq!(requests.take(), Some(Request::SetUiStyle("studio".into())));
         std::fs::write(&path, r#"{"do":"clear_carplay_pairings"}"#).unwrap();
         assert_eq!(requests.take(), Some(Request::ClearCarplayPairings));
         std::fs::write(&path, r#"{"do":"reconnect_carplay"}"#).unwrap();

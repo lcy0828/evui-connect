@@ -57,6 +57,38 @@ impl ProjectionMode {
     }
 }
 
+/// User-selectable Web control-center visual & layout style (persisted across restarts).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UiStyle {
+    /// Scheme A: Tesla V12 OEM Minimalist (Left Device Stage + Right Visual Control Pod).
+    #[default]
+    Oem,
+    /// Scheme B: Studio Dual-Card Stage + Floating Control Dock.
+    Studio,
+    /// Scheme C: Tactile Precision Automotive Instrument Matrix.
+    Tactile,
+}
+
+impl UiStyle {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Oem => "oem",
+            Self::Studio => "studio",
+            Self::Tactile => "tactile",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "oem" | "a" | "tesla" => Some(Self::Oem),
+            "studio" | "b" | "stage" => Some(Self::Studio),
+            "tactile" | "c" | "instrument" | "bento" => Some(Self::Tactile),
+            _ => None,
+        }
+    }
+}
+
 /// CarPlay virtual physical display size preset controlling iOS CarPlay icon/UI scaling (DPI).
 /// Smaller reported physical mm yields higher computed DPI -> larger touch targets on the 15" display.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -177,6 +209,8 @@ struct StoredState {
     driving_layout: Option<DrivingLayoutMode>,
     /// CarPlay display scaling preset (maps to AirPlay `widthPhysical`/`heightPhysical`).
     carplay_scale: CarPlayScale,
+    /// User-selected control page UI layout theme (`oem`, `studio`, or `tactile`).
+    ui_style: UiStyle,
 }
 
 pub struct DeviceStore {
@@ -315,6 +349,17 @@ impl DeviceStore {
     pub fn set_carplay_scale(&mut self, scale: CarPlayScale) {
         if self.state.carplay_scale != scale {
             self.state.carplay_scale = scale;
+            self.save();
+        }
+    }
+
+    pub fn ui_style(&self) -> UiStyle {
+        self.state.ui_style
+    }
+
+    pub fn set_ui_style(&mut self, style: UiStyle) {
+        if self.state.ui_style != style {
+            self.state.ui_style = style;
             self.save();
         }
     }
@@ -516,11 +561,15 @@ mod tests {
         a.set_auto_hotspot(true);
         a.set_carplay_scale(CarPlayScale::Large);
         a.set_driving_layout(DrivingLayoutMode::SideCluster);
+        a.set_ui_style(UiStyle::Tactile);
         let b = DeviceStore::open(&dir);
         assert_eq!(b.projection_mode(), ProjectionMode::CarPlay);
         assert!(b.auto_hotspot());
         assert_eq!(b.carplay_scale(), CarPlayScale::Large);
         assert_eq!(b.driving_layout(), DrivingLayoutMode::SideCluster);
+        assert_eq!(b.ui_style(), UiStyle::Tactile);
+        assert_eq!(UiStyle::parse("studio"), Some(UiStyle::Studio));
+        assert_eq!(UiStyle::parse("oem"), Some(UiStyle::Oem));
         assert!(!b.prefers_split());
         assert_eq!(DrivingLayoutMode::parse("side_cluster"), Some(DrivingLayoutMode::SideCluster));
         assert_eq!(DrivingLayoutMode::parse("full_width"), Some(DrivingLayoutMode::FullWidth));

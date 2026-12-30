@@ -275,8 +275,8 @@ struct Keys {
     pressed: Color,
 }
 
-static BRAND: LazyLock<Color> = LazyLock::new(|| rgb(0x34, 0x82, 0xFF));
-static BRAND_END: LazyLock<Color> = LazyLock::new(|| rgb(0x14, 0xC8, 0xE8));
+static BRAND: LazyLock<Color> = LazyLock::new(|| rgb(0x2D, 0x6C, 0xDF));
+static BRAND_END: LazyLock<Color> = LazyLock::new(|| rgb(0x23, 0x56, 0xB8));
 
 fn rgb(r: u8, g: u8, b: u8) -> Color {
     Color::from_rgba8(r, g, b, 255)
@@ -287,26 +287,26 @@ fn theme(dark: bool) -> &'static Theme {
 }
 
 static DARK: LazyLock<Theme> = LazyLock::new(|| Theme {
-    background: rgb(0x0C, 0x0E, 0x12),
-    card: rgb(0x1B, 0x1F, 0x26),
-    text: rgb(0xF2, 0xF4, 0xF7),
-    muted: rgb(0x9C, 0xA6, 0xB5),
-    danger: rgb(0xFF, 0x7A, 0x70),
-    warning: rgb(0xF0, 0xA4, 0x3A),
-    good: rgb(0x34, 0xC7, 0x7B),
-    blue: rgb(0x7D, 0xB0, 0xFF),
-    keys: Keys { board: rgb(0x1B, 0x1F, 0x26), typing: rgb(0x36, 0x3D, 0x49), other: rgb(0x28, 0x2E, 0x38), pressed: rgb(0x6A, 0x76, 0x89) },
+    background: rgb(0x0E, 0x10, 0x14),
+    card: rgb(0x18, 0x1B, 0x21),
+    text: rgb(0xF3, 0xF4, 0xF6),
+    muted: rgb(0x8E, 0x96, 0xA4),
+    danger: rgb(0xF0, 0x65, 0x5B),
+    warning: rgb(0xE5, 0x9A, 0x3C),
+    good: rgb(0x2A, 0xC7, 0x69),
+    blue: rgb(0x6E, 0xA3, 0xFF),
+    keys: Keys { board: rgb(0x18, 0x1B, 0x21), typing: rgb(0x32, 0x38, 0x43), other: rgb(0x25, 0x2A, 0x33), pressed: rgb(0x64, 0x6F, 0x80) },
 });
 static LIGHT: LazyLock<Theme> = LazyLock::new(|| Theme {
-    background: rgb(0xF1, 0xF3, 0xF6),
+    background: rgb(0xF2, 0xF4, 0xF7),
     card: rgb(0xFF, 0xFF, 0xFF),
-    text: rgb(0x14, 0x18, 0x1F),
-    muted: rgb(0x5B, 0x66, 0x76),
-    danger: rgb(0xC4, 0x32, 0x28),
-    warning: rgb(0xB4, 0x68, 0x00),
-    good: rgb(0x0F, 0x7A, 0x45),
-    blue: rgb(0x1D, 0x63, 0xD8),
-    keys: Keys { board: rgb(0xD3, 0xD8, 0xDF), typing: rgb(0xFF, 0xFF, 0xFF), other: rgb(0xB7, 0xBF, 0xCA), pressed: rgb(0x93, 0xA0, 0xB1) },
+    text: rgb(0x12, 0x15, 0x1B),
+    muted: rgb(0x5E, 0x67, 0x75),
+    danger: rgb(0xC8, 0x32, 0x28),
+    warning: rgb(0xB8, 0x6B, 0x08),
+    good: rgb(0x12, 0x80, 0x48),
+    blue: rgb(0x1F, 0x5F, 0xD0),
+    keys: Keys { board: rgb(0xD5, 0xDA, 0xE1), typing: rgb(0xFF, 0xFF, 0xFF), other: rgb(0xB9, 0xC0, 0xCB), pressed: rgb(0x94, 0xA0, 0xB0) },
 });
 
 fn font() -> &'static Font {
@@ -817,10 +817,10 @@ pub fn tab_size(view: &FullView) -> Option<(u16, u16)> {
 
 const NOTICE_TEXT_X: f32 = 118.0;
 
-/// A card over somebody else's picture. Without a line around it, it would melt into a map of the same brightness.
+/// A card over somebody else's picture. A subtle hairline keeps it legible over maps of similar luminance.
 fn float(c: &mut Canvas, x: f32, w: f32, h: f32, radius: f32, t: &Theme) {
     c.fill(&rounded(x, 0.0, w, h, radius), t.card);
-    c.stroke(&rounded(x + 1.0, 1.0, w - 2.0, h - 2.0, radius - 1.0), with_alpha(t.text, 0.22), 2.0);
+    c.stroke(&rounded(x + 0.75, 0.75, w - 1.5, h - 1.5, radius - 0.75), with_alpha(t.text, 0.13), 1.5);
 }
 
 /// Runs past the edge it hangs on, so only the corners facing the screen are round. The presenter cuts them out.
@@ -1382,41 +1382,25 @@ fn render_side_cluster(sc: SideCluster, t: &Theme) -> Rendered {
     let mut c = Canvas::new(SIDE_CLUSTER_WIDTH, SIDE_CLUSTER_HEIGHT);
     c.map.fill(t.background);
 
-    // Subtle 1px seam separating the digital cluster from the projection viewport
+    // 0. Inner edge hairline + vertical power / regen filament along the seam (zero horizontal clutter)
     let seam_x = if sc.right_hand_drive { 0.0 } else { w - 1.0 };
-    c.fill(&rounded(seam_x, 0.0, 1.0, h, 0.0), with_alpha(t.text, 0.12));
-
-    // 1. Left / right vector turn signal arrows (never depend on font arrow glyphs)
-    let draw_arrow = |c: &mut Canvas, left: bool, active: bool| {
-        let color = if active { t.good } else { with_alpha(t.text, 0.14) };
-        let mut p = PathBuilder::new();
-        if left {
-            p.move_to(28.0, 44.0);
-            p.line_to(54.0, 29.0);
-            p.line_to(54.0, 59.0);
-        } else {
-            p.move_to(w - 28.0, 44.0);
-            p.line_to(w - 54.0, 29.0);
-            p.line_to(w - 54.0, 59.0);
+    c.fill(&rounded(seam_x, 0.0, 1.0, h, 0.0), with_alpha(t.text, 0.10));
+    let fil_x = if sc.right_hand_drive { 1.5 } else { w - 4.0 };
+    let (fil_top, fil_mid, fil_bot) = (96.0, 440.0, 784.0);
+    c.fill(&rounded(fil_x, fil_top, 2.5, fil_bot - fil_top, 1.25), with_alpha(t.text, 0.06));
+    if let Some(kw) = sc.power_kw {
+        if kw > 0 {
+            let frac = (f32::from(kw) / 120.0).clamp(0.03, 1.0);
+            let len = (fil_mid - fil_top) * frac;
+            c.fill(&rounded(fil_x, fil_mid - len, 2.5, len, 1.25), with_alpha(t.text, 0.78));
+        } else if kw < 0 {
+            let frac = (f32::from(kw.unsigned_abs()) / 70.0).clamp(0.04, 1.0);
+            let len = (fil_bot - fil_mid) * frac;
+            c.fill(&rounded(fil_x, fil_mid, 2.5, len, 1.25), t.good);
         }
-        p.close();
-        if let Some(path) = p.finish() {
-            c.fill(&path, color);
-        }
-    };
-    draw_arrow(&mut c, true, sc.left_turn_signal);
-    draw_arrow(&mut c, false, sc.right_turn_signal);
+    }
 
-    // 2. Giant glanceable speedometer (74px tabular digits)
-    let speed_str = match sc.speed {
-        Some(v) => v.to_string(),
-        None if sc.gear == VehicleGear::Park => "0".to_owned(),
-        None => "--".to_owned(),
-    };
-    c.label(&speed_str, 74.0, [0.0, 74.0, w, 92.0], t.text);
-    c.label(if sc.speed_unit_mph { "mph" } else { "km/h" }, 20.0, [0.0, 166.0, w, 30.0], t.muted);
-
-    // 3. P / R / N / D pill row
+    // 1. Clean typographic P / R / N / D strip at top (`y = 26..62`)
     let gears = [
         (VehicleGear::Park, "P"),
         (VehicleGear::Reverse, "R"),
@@ -1424,74 +1408,95 @@ fn render_side_cluster(sc: SideCluster, t: &Theme) -> Rendered {
         (VehicleGear::Drive, "D"),
     ];
     for (i, (g, label)) in gears.into_iter().enumerate() {
-        let gx = 13.0 + i as f32 * 42.0;
-        let gy = 214.0;
-        let active = g == sc.gear;
-        if active {
-            c.fill(&rounded(gx, gy, 38.0, 40.0, 11.0), *BRAND);
-            c.label(label, 24.0, [gx, gy, 38.0, 40.0], Color::WHITE);
+        let gx = 19.0 + i as f32 * 39.0;
+        let gy = 26.0;
+        if g == sc.gear {
+            let pill_bg = if g == VehicleGear::Reverse {
+                with_alpha(t.danger, 0.22)
+            } else {
+                with_alpha(t.text, 0.13)
+            };
+            let fg = if g == VehicleGear::Reverse { t.danger } else { t.text };
+            c.fill(&rounded(gx, gy, 35.0, 34.0, 9.0), pill_bg);
+            c.label(label, 22.0, [gx, gy, 35.0, 34.0], fg);
         } else {
-            c.label(label, 22.0, [gx, gy, 38.0, 40.0], with_alpha(t.text, 0.34));
+            c.label(label, 20.0, [gx, gy, 35.0, 34.0], with_alpha(t.text, 0.26));
         }
     }
 
-    // Divider 1
-    c.fill(&rounded(22.0, 276.0, w - 44.0, 1.5, 0.75), with_alpha(t.text, 0.10));
-
-    // 4. Autopilot steering wheel icon + cruise set speed
-    let ap_color = if sc.autopilot_active { *BRAND } else { with_alpha(t.text, 0.28) };
-    let (wx, wy, wr) = (w / 2.0, 326.0, 22.0);
-    c.stroke(&rounded(wx - wr, wy - wr, wr * 2.0, wr * 2.0, wr), ap_color, 4.0);
-    let mut spokes = PathBuilder::new();
-    spokes.move_to(wx - wr + 4.0, wy - 2.0);
-    spokes.line_to(wx + wr - 4.0, wy - 2.0);
-    spokes.move_to(wx, wy - 2.0);
-    spokes.line_to(wx, wy + wr - 3.0);
-    if let Some(path) = spokes.finish() {
-        c.stroke(&path, ap_color, 3.5);
-    }
-    let ap_label = match (sc.autopilot_active, sc.cruise_set) {
-        (true, Some(set)) => format!("AP {set}"),
-        (true, None) => "AP 巡航".to_owned(),
-        (false, _) => "人工驾驶".to_owned(),
+    // 2. Turn signal chevrons (`y = 78..102`, crisp minimal vector chevrons)
+    let draw_chevron = |c: &mut Canvas, left: bool, active: bool| {
+        let color = if active { t.good } else { with_alpha(t.text, 0.11) };
+        let cx = if left { 34.0 } else { w - 34.0 };
+        let dir = if left { -1.0 } else { 1.0 };
+        let mut p = PathBuilder::new();
+        p.move_to(cx - dir * 7.0, 80.0);
+        p.line_to(cx + dir * 7.0, 90.0);
+        p.line_to(cx - dir * 7.0, 100.0);
+        if let Some(path) = p.finish() {
+            c.stroke(&path, color, if active { 4.0 } else { 2.8 });
+        }
     };
-    c.label(&ap_label, 20.0, [0.0, 358.0, w, 30.0], if sc.autopilot_active { t.blue } else { t.muted });
+    draw_chevron(&mut c, true, sc.left_turn_signal);
+    draw_chevron(&mut c, false, sc.right_turn_signal);
 
-    // Speed limit circular sign (shown only when car reports a valid road speed limit)
-    if let Some(limit) = sc.speed_limit {
-        let (lx, ly, lr) = (w / 2.0, 434.0, 27.0);
-        c.fill(&rounded(lx - lr, ly - lr, lr * 2.0, lr * 2.0, lr), Color::WHITE);
-        c.stroke(&rounded(lx - lr, ly - lr, lr * 2.0, lr * 2.0, lr), rgb(0xE5, 0x48, 0x4D), 5.0);
-        c.label(&limit.to_string(), 22.0, [lx - lr, ly - lr, lr * 2.0, lr * 2.0], rgb(0x14, 0x18, 0x1F));
-        if sc.speed.is_some_and(|s| s > limit.saturating_add(3)) {
-            c.label("超速", 18.0, [0.0, 466.0, w, 26.0], t.danger);
-        }
-    }
+    // 3. Hero glanceable speedometer (`82px` tabular digits, zero visual noise)
+    let speed_str = match sc.speed {
+        Some(v) => v.to_string(),
+        None if sc.gear == VehicleGear::Park => "0".to_owned(),
+        None => "--".to_owned(),
+    };
+    c.label(&speed_str, 82.0, [0.0, 106.0, w, 96.0], t.text);
+    let unit_str = if sc.speed_unit_mph { "mph" } else { "km/h" };
+    let sub_line = match sc.power_kw {
+        Some(kw) if kw > 0 => format!("{unit_str} · +{kw} kW"),
+        Some(kw) if kw < 0 => format!("{unit_str} · {kw} kW"),
+        _ => unit_str.to_owned(),
+    };
+    let sub_color = if sc.power_kw.is_some_and(|k| k < 0) { t.good } else { t.muted };
+    c.label(&sub_line, 18.0, [0.0, 204.0, w, 26.0], sub_color);
 
-    // Divider 2
-    c.fill(&rounded(22.0, 504.0, w - 44.0, 1.5, 0.75), with_alpha(t.text, 0.10));
+    // 4. Side-by-side circular Autopilot & Speed-Limit badges (`y = 296..364`)
+    let has_limit = sc.speed_limit.is_some();
+    let ap_cx = if has_limit { 58.0 } else { w / 2.0 };
+    let lim_cx = if sc.autopilot_active || sc.cruise_set.is_some() { 132.0 } else { w / 2.0 };
+    let badge_cy = 330.0;
 
-    // 5. Instantaneous propulsion (+kW) / regen (-kW) bar (shown when reported)
-    if let Some(kw) = sc.power_kw {
-        let txt = if kw > 0 { format!("+{kw} kW") } else { format!("{kw} kW") };
-        c.label(&txt, 18.0, [0.0, 520.0, w, 26.0], if kw < 0 { t.good } else { t.muted });
-        let (bx, by, bw, bh) = (20.0, 554.0, w - 40.0, 10.0);
-        c.fill(&rounded(bx, by, bw, bh, 5.0), with_alpha(t.text, 0.14));
-        let mid = bx + bw * 0.36;
-        if kw >= 0 {
-            let frac = (f32::from(kw) / 100.0).clamp(0.0, 1.0);
-            let pw = (bw * 0.64 * frac).max(if kw > 0 { 4.0 } else { 0.0 });
-            if pw > 0.0 {
-                c.fill(&rounded(mid, by, pw, bh, 5.0), t.text);
-            }
+    // Autopilot circle (filled sapphire when engaged with cruise speed, subtle ring when manual)
+    let wr = 27.0;
+    if sc.autopilot_active {
+        c.fill(&rounded(ap_cx - wr, badge_cy - wr, wr * 2.0, wr * 2.0, wr), *BRAND);
+        if let Some(set) = sc.cruise_set {
+            c.label(&set.to_string(), 22.0, [ap_cx - wr, badge_cy - wr, wr * 2.0, wr * 2.0], Color::WHITE);
         } else {
-            let frac = (f32::from(kw.unsigned_abs()) / 60.0).clamp(0.0, 1.0);
-            let rw = (bw * 0.36 * frac).max(4.0);
-            c.fill(&rounded(mid - rw, by, rw, bh, 5.0), t.good);
+            c.label("AP", 20.0, [ap_cx - wr, badge_cy - wr, wr * 2.0, wr * 2.0], Color::WHITE);
+        }
+    } else {
+        let ring = with_alpha(t.text, 0.20);
+        c.stroke(&rounded(ap_cx - 21.0, badge_cy - 21.0, 42.0, 42.0, 21.0), ring, 3.0);
+        let mut spokes = PathBuilder::new();
+        spokes.move_to(ap_cx - 17.0, badge_cy - 1.5);
+        spokes.line_to(ap_cx + 17.0, badge_cy - 1.5);
+        spokes.move_to(ap_cx, badge_cy - 1.5);
+        spokes.line_to(ap_cx, badge_cy + 18.0);
+        if let Some(path) = spokes.finish() {
+            c.stroke(&path, ring, 2.8);
         }
     }
 
-    // 6. Battery SOC & rated range
+    if let Some(limit) = sc.speed_limit {
+        let lr = 27.0;
+        let over = sc.speed.is_some_and(|s| s > limit.saturating_add(3));
+        c.fill(&rounded(lim_cx - lr, badge_cy - lr, lr * 2.0, lr * 2.0, lr), Color::WHITE);
+        c.stroke(
+            &rounded(lim_cx - lr, badge_cy - lr, lr * 2.0, lr * 2.0, lr),
+            if over { t.danger } else { rgb(0xE0, 0x43, 0x43) },
+            if over { 5.5 } else { 4.5 },
+        );
+        c.label(&limit.to_string(), 22.0, [lim_cx - lr, badge_cy - lr, lr * 2.0, lr * 2.0], rgb(0x12, 0x15, 0x1B));
+    }
+
+    // 5. Minimalist Battery SOC + Range + Slim Progress Bar (`y = 486..576`)
     if let Some(soc) = sc.soc_percent {
         let soc_color = if sc.charging {
             t.good
@@ -1500,39 +1505,136 @@ fn render_side_cluster(sc: SideCluster, t: &Theme) -> Rendered {
         } else {
             t.text
         };
-        c.label(&format!("{soc}%"), 34.0, [0.0, 590.0, w, 44.0], soc_color);
-        if let Some(km) = sc.rated_range_km {
-            let unit = if sc.speed_unit_mph { "mi" } else { "km" };
-            c.label(&format!("{km} {unit}"), 20.0, [0.0, 636.0, w, 28.0], t.muted);
+        let range_part = sc.rated_range_km.map(|km| {
+            let u = if sc.speed_unit_mph { "mi" } else { "km" };
+            format!("{km} {u}")
+        });
+        c.text(&format!("{soc}%"), 24.0, 488.0, 28.0, soc_color);
+        if let Some(r_txt) = &range_part {
+            let rw = text_width(r_txt, 19.0);
+            c.text(r_txt, (w - 24.0 - rw).max(96.0), 495.0, 19.0, t.muted);
         }
+        let (bx, by, bw, bh) = (24.0, 532.0, w - 48.0, 6.0);
+        c.fill(&rounded(bx, by, bw, bh, 3.0), with_alpha(t.text, 0.11));
+        let fill_w = (bw * (f32::from(soc.min(100)) / 100.0)).max(6.0);
+        let bar_col = if sc.charging || soc >= 20 { t.good } else { t.warning };
+        c.fill(&rounded(bx, by, fill_w, bh, 3.0), bar_col);
     }
-
-    // Divider 3
-    c.fill(&rounded(22.0, 692.0, w - 44.0, 1.5, 0.75), with_alpha(t.text, 0.10));
 
     if sc.link_weak {
-        c.label("信号较弱", 18.0, [0.0, 704.0, w, 26.0], t.warning);
+        c.fill(&rounded(24.0, 790.0, w - 48.0, 32.0, 10.0), with_alpha(t.warning, 0.14));
+        c.label("无线信号较弱", 16.0, [24.0, 790.0, w - 48.0, 32.0], t.warning);
     }
 
-    // 7. Integrated bottom quick-controls (replaces the floating left grip cleanly)
-    let (bx, bw) = (18.0, w - 36.0);
-    c.button_sized("原车分屏", 22.0, bx, 742.0, bw, 62.0, Button::Quiet, t, UiAction::SetLayout(HeadunitViewportLayout::RightSplit));
-    c.button_sized("纯净全屏", 22.0, bx, 816.0, bw, 62.0, Button::Quiet, t, UiAction::SetLayout(HeadunitViewportLayout::FullWidth));
-    c.button_sized("收起投屏", 22.0, bx, 890.0, bw, 62.0, Button::Quiet, t, UiAction::Minimize);
+    // 6. Sleek 2x2 Tactile Icon Dock (`y = 842..1008`) — replaces the 4 stacked boxy debug buttons
+    let draw_dock_tile = |c: &mut Canvas,
+                          tx: f32,
+                          ty: f32,
+                          tw: f32,
+                          th: f32,
+                          glyph: Glyph,
+                          caption: &str,
+                          bg: Color,
+                          fg: Color,
+                          action: UiAction| {
+        c.fill(&rounded(tx, ty, tw, th, 16.0), bg);
+        c.glyph(glyph, tx + (tw - 52.0) / 2.0, ty + 6.0, fg);
+        c.label(caption, 15.0, [tx, ty + 48.0, tw, 22.0], with_alpha(fg, 0.88));
+        c.hits.push((Rect::from_xywh(tx, ty, tw, th).expect("dock tile"), action));
+    };
+
+    let tile_bg = with_alpha(t.text, 0.07);
+    draw_dock_tile(
+        &mut c,
+        16.0,
+        842.0,
+        74.0,
+        74.0,
+        Glyph::Split,
+        "分屏",
+        tile_bg,
+        t.text,
+        UiAction::SetLayout(HeadunitViewportLayout::RightSplit),
+    );
+    draw_dock_tile(
+        &mut c,
+        100.0,
+        842.0,
+        74.0,
+        74.0,
+        Glyph::Full,
+        "全屏",
+        tile_bg,
+        t.text,
+        UiAction::SetLayout(HeadunitViewportLayout::FullWidth),
+    );
 
     match sc.disconnect {
-        Disconnect::Unavailable => {}
+        Disconnect::Unavailable => {
+            draw_dock_tile(
+                &mut c,
+                16.0,
+                926.0,
+                158.0,
+                74.0,
+                Glyph::Away,
+                "收起",
+                tile_bg,
+                t.text,
+                UiAction::Minimize,
+            );
+        }
         Disconnect::Offered => {
-            let path = rounded(bx, 964.0, bw, 54.0, 18.0);
-            c.fill(&path, with_alpha(t.danger, 0.14));
-            c.label("断开", 21.0, [bx, 964.0, bw, 54.0], t.danger);
-            c.hits.push((Rect::from_xywh(bx, 964.0, bw, 54.0).expect("disconnect btn"), UiAction::AskDisconnect));
+            draw_dock_tile(
+                &mut c,
+                16.0,
+                926.0,
+                74.0,
+                74.0,
+                Glyph::Away,
+                "收起",
+                tile_bg,
+                t.text,
+                UiAction::Minimize,
+            );
+            draw_dock_tile(
+                &mut c,
+                100.0,
+                926.0,
+                74.0,
+                74.0,
+                Glyph::PhoneOff,
+                "断开",
+                with_alpha(t.danger, 0.14),
+                t.danger,
+                UiAction::AskDisconnect,
+            );
         }
         Disconnect::Asked => {
-            let path = rounded(bx, 964.0, bw, 54.0, 18.0);
-            c.fill(&path, rgb(0xD9, 0x3A, 0x30));
-            c.label("确认断开", 21.0, [bx, 964.0, bw, 54.0], Color::WHITE);
-            c.hits.push((Rect::from_xywh(bx, 964.0, bw, 54.0).expect("confirm disconnect btn"), UiAction::Disconnect));
+            draw_dock_tile(
+                &mut c,
+                16.0,
+                926.0,
+                74.0,
+                74.0,
+                Glyph::Away,
+                "收起",
+                tile_bg,
+                t.text,
+                UiAction::Minimize,
+            );
+            draw_dock_tile(
+                &mut c,
+                100.0,
+                926.0,
+                74.0,
+                74.0,
+                Glyph::PhoneOff,
+                "确认",
+                rgb(0xD9, 0x3A, 0x30),
+                Color::WHITE,
+                UiAction::Disconnect,
+            );
         }
     }
 
