@@ -44,17 +44,35 @@ daemon=$!
     presenter_pid=""
     sleep_pid=""
     stop_screen() {
+        stopping=1
         [ -n "$presenter_pid" ] && kill -TERM "$presenter_pid" 2>/dev/null || true
         [ -n "$sleep_pid" ] && kill -TERM "$sleep_pid" 2>/dev/null || true
         [ -n "$presenter_pid" ] && wait "$presenter_pid" 2>/dev/null || true
         exit 0
     }
     trap stop_screen TERM INT
+    last_crash_ts=0
+    last_crash_rc=0
     while :; do
         "$bin/evui-tesla-presenter" --ipc-socket "$socket" &
         presenter_pid=$!
-        wait "$presenter_pid" 2>/dev/null || true
+        rc=0
+        wait "$presenter_pid" 2>/dev/null || rc=$?
         presenter_pid=""
+        if [ "$stopping" -eq 0 ] && [ "$rc" -ne 0 ] && [ "$rc" -ne 143 ] && [ "$rc" -ne 130 ]; then
+            now_s="$(date +%s 2>/dev/null || echo 0)"
+            if [ "$rc" -ne "$last_crash_rc" ] || [ $((now_s - last_crash_ts)) -ge 300 ]; then
+                last_crash_ts="$now_s"
+                last_crash_rc="$rc"
+                err_dir="$EVUIOS_DATA_DIR/pending_errors"
+                mkdir -p "$err_dir" 2>/dev/null || true
+                marker="$err_dir/presenter_crash_${now_s}_${rc}.txt"
+                {
+                    printf 'exit_code=%s\ntimestamp=%s\n' "$rc" "$now_s"
+                    [ -f "$EVUIOS_RUNTIME_DIR/presenter-errors.log" ] && tail -n 40 "$EVUIOS_RUNTIME_DIR/presenter-errors.log" 2>/dev/null || true
+                } >"$marker.tmp" 2>/dev/null && mv -f "$marker.tmp" "$marker" 2>/dev/null || rm -f "$marker.tmp" 2>/dev/null || true
+            fi
+        fi
         sleep 2 &
         sleep_pid=$!
         wait "$sleep_pid" 2>/dev/null || true

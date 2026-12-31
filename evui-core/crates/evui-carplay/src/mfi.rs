@@ -74,7 +74,8 @@ pub struct SoftwareP256Mfi {
 
 impl SoftwareP256Mfi {
     pub fn from_bytes(pk8_bytes: &[u8], cert_bytes: &[u8]) -> Result<Self, MfiError> {
-        if cert_bytes.is_empty() || cert_bytes.len() > 32 * 1024 {
+        let cert_der = decode_cert_der_or_pem(cert_bytes)?;
+        if cert_der.is_empty() || cert_der.len() > 16 * 1024 {
             return Err(MfiError::IdentityInvalid("certificate length out of bounds".into()));
         }
         let signing_key = if let Ok(pem) = std::str::from_utf8(pk8_bytes)
@@ -88,7 +89,7 @@ impl SoftwareP256Mfi {
         };
         Ok(Self {
             signing_key,
-            certificate: cert_bytes.to_vec(),
+            certificate: cert_der,
         })
     }
 
@@ -176,8 +177,75 @@ pub fn verify_mfi_identity(auth: &dyn MfiAuthenticator) -> Result<(), MfiError> 
         .map_err(|e| MfiError::IdentityInvalid(format!("certificate/key mismatch: {e}")))
 }
 
-/// Try Tesla onboard MFi 3.0 chip first, then software `identity.pk8` + `certificate.p7b` directories.
-pub fn select_mfi_identity(search_dirs: &[PathBuf]) -> Option<Arc<dyn MfiAuthenticator>> {
+/// Short grouped uppercase SHA-256 fingerprint (first 6 bytes, e.g. `A3F1·8C02·9E4B`) for UI display.
+pub fn certificate_sha256_short(cert_der: &[u8]) -> String {
+    let digest = Sha256::digest(cert_der);
+    format!(
+        "{:02X}{:02X}·{:02X}{:02X}·{:02X}{:02X}",
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5]
+    )
+}
+
+/// Accept either raw DER (`.p7b`/`.cer`/`.der`) or a PEM-armored certificate/PKCS#7 blob.
+fn decode_cert_der_or_pem(raw: &[u8]) -> Result<Vec<u8>, MfiError> {
+    if raw.is_empty() || raw.len() > 32 * 1024 {
+        return Err(MfiError::IdentityInvalid("certificate length out of bounds".into()));
+    }
+    if let Ok(text) = std::str::from_utf8(raw)
+        && text.contains("-----BEGIN")
+    {
+        let mut b64 = Vec::with_capacity(raw.len());
+        let mut in_block = false;
+        for line in text.lines() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("-----BEGIN ") {
+                in_block = true;
+                continue;
+            }
+            if trimmed.starts_with("-----END ") {
+                break;
+            }
+            if in_block {
+                b64.extend_from_slice(trimmed.as_bytes());
+            }
+        }
+        return decode_base64_std(&b64)
+            .ok_or_else(|| MfiError::IdentityInvalid("invalid PEM base64 in certificate".into()));
+    }
+    Ok(raw.to_vec())
+}
+
+fn decode_base64_std(input: &[u8]) -> Option<Vec<u8>> {
+    let mut out = Vec::with_capacity(input.len() * 3 / 4);
+    let mut buf = 0u32;
+    let mut bits = 0u8;
+    for &ch in input {
+        if ch.is_ascii_whitespace() {
+            continue;
+        }
+        if ch == b'=' {
+            break;
+        }
+        let val = match ch {
+            b'A'..=b'Z' => ch - b'A',
+            b'a'..=b'z' => ch - b'a' + 26,
+            b'0'..=b'9' => ch - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => return None,
+        };
+        buf = (buf << 6) | u32::from(val);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push((buf >> bits) as u8);
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Probe and cryptographically verify the Tesla onboard MFi 3.0 hardware chip (`/dev/i2c-2@0x10`).
+pub fn probe_onboard_mfi() -> Option<Arc<dyn MfiAuthenticator>> {
     match TeslaHardwareMfiChip::probe_default() {
         Ok(chip) => match verify_mfi_identity(&chip) {
             Ok(()) => {
@@ -185,13 +253,22 @@ pub fn select_mfi_identity(search_dirs: &[PathBuf]) -> Option<Arc<dyn MfiAuthent
                     cert_bytes = chip.cached_cert.len(),
                     "MFi source=chip (/dev/i2c-2@0x10) verified locally"
                 );
-                return Some(Arc::new(chip));
+                Some(Arc::new(chip))
             }
-            Err(e) => tracing::warn!("onboard MFi chip self-test failed: {e}"),
+            Err(e) => {
+                tracing::warn!("onboard MFi chip self-test failed: {e}");
+                None
+            }
         },
-        Err(e) => tracing::debug!("onboard MFi chip unavailable: {e}"),
+        Err(e) => {
+            tracing::debug!("onboard MFi chip unavailable: {e}");
+            None
+        }
     }
+}
 
+/// Load and cryptographically verify software `identity.pk8` + `certificate.p7b` from the first valid directory.
+pub fn load_software_mfi(search_dirs: &[PathBuf]) -> Option<Arc<dyn MfiAuthenticator>> {
     for dir in search_dirs {
         match SoftwareP256Mfi::from_dir(dir) {
             Ok(sw) => match verify_mfi_identity(&sw) {
@@ -209,6 +286,11 @@ pub fn select_mfi_identity(search_dirs: &[PathBuf]) -> Option<Arc<dyn MfiAuthent
         }
     }
     None
+}
+
+/// Try Tesla onboard MFi 3.0 chip first, then software `identity.pk8` + `certificate.p7b` directories.
+pub fn select_mfi_identity(search_dirs: &[PathBuf]) -> Option<Arc<dyn MfiAuthenticator>> {
+    probe_onboard_mfi().or_else(|| load_software_mfi(search_dirs))
 }
 
 /// Serialized Linux `/dev/i2c-2@0x10` onboard MFi 3.0 coprocessor driver for Tesla INFOZ (AMD MP2).
@@ -464,5 +546,22 @@ mod tests {
 
         let bad = SoftwareP256Mfi::from_bytes(pk8_der.as_bytes(), &cert2).unwrap();
         assert!(verify_mfi_identity(&bad).is_err(), "mismatched key/cert must fail self-test");
+
+        // Also accept PEM-armored certificate blobs transparently.
+        let b64_alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut pem_body = String::new();
+        for chunk in cert1.chunks(3) {
+            let b0 = chunk[0];
+            let b1 = *chunk.get(1).unwrap_or(&0);
+            let b2 = *chunk.get(2).unwrap_or(&0);
+            pem_body.push(b64_alphabet[(b0 >> 2) as usize] as char);
+            pem_body.push(b64_alphabet[(((b0 & 3) << 4) | (b1 >> 4)) as usize] as char);
+            pem_body.push(if chunk.len() > 1 { b64_alphabet[(((b1 & 0x0f) << 2) | (b2 >> 6)) as usize] as char } else { '=' });
+            pem_body.push(if chunk.len() > 2 { b64_alphabet[(b2 & 0x3f) as usize] as char } else { '=' });
+        }
+        let pem_cert = format!("-----BEGIN CERTIFICATE-----\n{pem_body}\n-----END CERTIFICATE-----\n");
+        let good_pem = SoftwareP256Mfi::from_bytes(pk8_der.as_bytes(), pem_cert.as_bytes()).unwrap();
+        verify_mfi_identity(&good_pem).expect("PEM certificate must decode and verify");
+        assert_eq!(certificate_sha256_short(&cert1).chars().count(), 14);
     }
 }

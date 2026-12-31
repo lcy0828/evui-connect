@@ -10,12 +10,16 @@
 //! - `fanout`: Unix socket to `evui-tesla-presenter` (decoupled video, audio, audio control, and dirty-band UI).
 
 mod carplay_bt;
+mod diagnostics;
+mod error_report;
 mod evuios_feed;
 mod fanout;
 mod hub;
 mod ipc;
 mod keyboard;
 mod link_scan;
+mod mfi_manager;
+mod mfi_upload;
 mod pinyin;
 mod session;
 mod softap;
@@ -50,15 +54,16 @@ use tokio::net::{TcpListener, UnixListener};
 use tokio::signal::unix::{SignalKind, signal};
 use tokio::sync::{mpsc, watch};
 
-use crate::carplay_bt::{CarPlayBtConfig, CarPlayBtControl, CarPlayBtStatus};
+use crate::carplay_bt::{AaBtStatus, CarPlayBtConfig, CarPlayBtControl, CarPlayBtStatus};
 use crate::evuios_feed::{EvuiOsBtStackState, EvuiOsCommand};
 use crate::fanout::{Fanout, serve_client};
 use crate::hub::{Hub, HubConfig};
+use crate::mfi_manager::SharedMfi;
 use crate::link_scan::run_link_scan;
 use crate::session::Router;
 use crate::softap::{
-    CARPLAY_PORT_SPAN, DEFAULT_EXTERNAL_HOTSPOT, HotspotControl, HotspotStatus, SOFTAP_IFACE,
-    SOFTAP_IPV4,
+    CARPLAY_PORT_SPAN, DEFAULT_EXTERNAL_HOTSPOT, DEFAULT_TESLA_ANDROID_AUTO_PORT, HotspotControl,
+    HotspotStatus, SOFTAP_IFACE, SOFTAP_IPV4,
 };
 use crate::status::{RequestFile, StatusFile};
 use crate::store::DeviceStore;
@@ -85,7 +90,9 @@ struct CliOptions {
     status_file: Option<PathBuf>,
     request_file: Option<PathBuf>,
     external_hotspot: Option<PathBuf>,
+    error_report_url: Option<String>,
     carplay_port: u16,
+    android_auto_port: u16,
     disable_mdns: bool,
     /// Phones to probe in addition to hotspot clients, e.g. for bench tests without Wi-Fi hardware.
     phone_ips: Vec<Ipv4Addr>,
@@ -105,7 +112,9 @@ impl CliOptions {
             status_file: None,
             request_file: None,
             external_hotspot: Some(PathBuf::from(DEFAULT_EXTERNAL_HOTSPOT)),
+            error_report_url: std::env::var("EVUI_ERROR_REPORT_URL").ok(),
             carplay_port: DEFAULT_AIRPLAY_RTSP_PORT,
+            android_auto_port: DEFAULT_TESLA_ANDROID_AUTO_PORT,
             disable_mdns: false,
             phone_ips: Vec::new(),
             audio_policy: AudioRoutingPolicy::BluetoothSafe,
@@ -122,8 +131,12 @@ impl CliOptions {
                 "--check-carplay" => opts.check_carplay_only = true,
                 "--external-hotspot" => opts.external_hotspot = Some(PathBuf::from(value()?)),
                 "--no-hotspot" => opts.external_hotspot = None,
+                "--error-report-url" => opts.error_report_url = Some(value()?),
                 "--no-mdns" => opts.disable_mdns = true,
                 "--carplay-port" => opts.carplay_port = value()?.parse().map_err(|_| "--carplay-port: not a port")?,
+                "--android-auto-port" => {
+                    opts.android_auto_port = value()?.parse().map_err(|_| "--android-auto-port: not a port")?
+                }
                 "--data-dir" => opts.data_dir = PathBuf::from(value()?),
                 "--mfi-dir" => opts.mfi_dir = Some(PathBuf::from(value()?)),
                 "--status-file" => opts.status_file = Some(PathBuf::from(value()?)),
@@ -164,12 +177,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
+    let log_ring = diagnostics::LogRingBuffer::default();
+    let (tracing_err_tx, tracing_err_rx) = mpsc::unbounded_channel();
+    {
+        use tracing_subscriber::layer::SubscriberExt;
+        use tracing_subscriber::util::SubscriberInitExt;
+        let filter = tracing_subscriber::EnvFilter::try_from_default_env()
+            .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+        tracing_subscriber::registry()
+            .with(filter)
+            .with(tracing_subscriber::fmt::layer())
+            .with(diagnostics::LogRingLayer::new(
+                log_ring.clone(),
+                Some(tracing_err_tx),
+            ))
+            .init();
+    }
 
     let mfi_dirs = opts.mfi_search_dirs();
 
@@ -208,19 +231,61 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::create_dir_all(&opts.data_dir)?;
     let mut store = DeviceStore::open(&opts.data_dir);
     store.enable_async_flush();
+    let runtime_dir = opts
+        .status_file
+        .as_deref()
+        .and_then(|p| p.parent())
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("EVUIOS_RUNTIME_DIR").map(PathBuf::from));
+    let app_version = env!("CARGO_PKG_VERSION").to_owned();
+    let installation_id = store.client_id().to_owned();
+    error_report::install_panic_hook(
+        opts.data_dir.clone(),
+        runtime_dir.clone(),
+        installation_id.clone(),
+        app_version.clone(),
+        log_ring.clone(),
+    );
+    error_report::check_unclean_exit_and_mark_alive(
+        &opts.data_dir,
+        runtime_dir.as_deref(),
+        &installation_id,
+        &app_version,
+    );
+    let error_reporter = error_report::ErrorReporter::spawn(
+        error_report::ErrorReporterConfig {
+            data_dir: opts.data_dir.clone(),
+            runtime_dir: runtime_dir.clone(),
+            installation_id,
+            app_version,
+            endpoints: error_report::parse_endpoints(opts.error_report_url.as_deref()),
+            evuios_api: std::env::var("EVUIOS_API").ok(),
+            initial_enabled: store.auto_error_upload(),
+        },
+        log_ring.clone(),
+        Some(tracing_err_rx),
+    );
     let carplay_identity =
         AccessoryIdentity::load_or_create(&opts.data_dir.join("carplay_identity.key"), "58:55:CA:1A:EE:01")?;
     let carplay_pairings = PairingStore::open(opts.data_dir.join("carplay_pairings.json"));
-    let carplay_mfi = match select_mfi_identity(&mfi_dirs) {
-        Some(mfi) => {
-            tracing::info!(source = mfi.source_kind().as_str(), "Wireless CarPlay MFi identity verified");
-            Some(mfi)
-        }
-        None => {
-            tracing::warn!("Wireless CarPlay MFi unavailable; waiting for onboard chip or mfi/ files");
-            None
-        }
-    };
+    let upload_dir = opts
+        .request_file
+        .as_deref()
+        .and_then(|p| p.parent())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| opts.data_dir.join("files"));
+    let carplay_mfi = SharedMfi::probe(opts.data_dir.join("mfi"), mfi_dirs, upload_dir.clone(), store.mfi_policy());
+    let mfi_now = carplay_mfi.status();
+    if mfi_now.ready {
+        tracing::info!(
+            source = %mfi_now.source,
+            policy = mfi_now.policy.as_str(),
+            cert_bytes = mfi_now.cert_bytes,
+            "Wireless CarPlay MFi identity verified"
+        );
+    } else {
+        tracing::warn!("Wireless CarPlay MFi unavailable; waiting for onboard chip or imported mfi/ files");
+    }
 
     let (leases_tx, leases_rx) = watch::channel(opts.phone_ips.iter().copied().collect::<BTreeSet<_>>());
     let (hotspot_tx, hotspot) = watch::channel(HotspotStatus::Off);
@@ -253,9 +318,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let (stop_carplay, carplay_stopped) = watch::channel(false);
     let carplay_airplay_active = Arc::new(AtomicBool::new(false));
+    let android_auto_active = Arc::new(AtomicBool::new(false));
     let (carplay_enabled_tx, carplay_enabled_rx) = watch::channel(store.projection_mode().allows_carplay());
+    let (android_auto_enabled_tx, android_auto_enabled_rx) =
+        watch::channel(store.projection_mode().allows_android_auto());
+    let (carplay_no_auto_tx, carplay_no_auto_rx) = watch::channel(store.carplay_no_auto_macs());
     let (carplay_bt_mac_tx, carplay_bt_mac) = watch::channel(None);
     let (carplay_bt_status_tx, carplay_bt_status) = watch::channel(CarPlayBtStatus::default());
+    let (aa_bt_status_tx, aa_bt_status) = watch::channel(AaBtStatus::default());
     let (carplay_bt_control_tx, carplay_bt_control_rx) = mpsc::unbounded_channel::<CarPlayBtControl>();
 
     let bt_task = tokio::spawn(carplay_bt::run(
@@ -263,14 +333,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             identity: carplay_identity.clone(),
             mfi: carplay_mfi.clone(),
             carplay_port: opts.carplay_port,
+            android_auto_port: opts.android_auto_port,
             hotspot: hotspot.clone(),
             carplay_enabled: carplay_enabled_rx,
+            android_auto_enabled: android_auto_enabled_rx,
+            carplay_no_auto_macs: carplay_no_auto_rx,
             airplay_connected: carplay_airplay_active.clone(),
+            android_auto_connected: android_auto_active.clone(),
             os_bt: os_bt_rx,
             os_cmd_tx: os_cmd_tx.clone(),
         },
         carplay_bt_mac_tx,
         carplay_bt_status_tx,
+        aa_bt_status_tx,
         carplay_bt_control_rx,
         carplay_stopped.clone(),
     ));
@@ -299,6 +374,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (phones_tx, phones_rx) = mpsc::channel(4);
     let (clients_tx, clients_rx) = mpsc::unbounded_channel();
     let (carplay_tx, carplay_rx) = mpsc::channel(4);
+    let (android_auto_tx, android_auto_rx) = mpsc::channel(4);
 
     match listen_for_carplay(using_car_hotspot, opts.carplay_port) {
         Ok(listener) => {
@@ -311,6 +387,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             });
         }
         Err(e) => tracing::error!("CarPlay port {} unavailable: {e}", opts.carplay_port),
+    }
+
+    match listen_for_carplay(using_car_hotspot, opts.android_auto_port) {
+        Ok(listener) => {
+            tracing::info!(port = opts.android_auto_port, "Wireless Android Auto TCP listener ready");
+            tokio::spawn(async move {
+                while let Ok(conn) = listener.accept().await {
+                    if android_auto_tx.send(conn).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+        Err(e) => tracing::error!("Android Auto port {} unavailable: {e}", opts.android_auto_port),
     }
 
     tokio::spawn(run_link_scan(leases_rx, busy_rx, phones_tx));
@@ -355,17 +445,27 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         carplay_mfi,
         carplay_bt_mac,
         carplay_bt_status,
+        aa_bt_status,
         carplay_bt_control: carplay_bt_control_tx,
         carplay_enabled: carplay_enabled_tx,
+        android_auto_enabled: android_auto_enabled_tx,
+        carplay_no_auto_macs: carplay_no_auto_tx,
         carplay_airplay_active,
+        android_auto_active,
+        android_auto_port: opts.android_auto_port,
+        android_auto_cert_dir: Some(opts.data_dir.join("android_auto")),
         carplay_port_range,
         audio_policy: opts.audio_policy,
         status_file: opts.status_file.clone().map(StatusFile::new),
         requests: opts.request_file.clone().map(RequestFile::new),
+        upload_dir,
+        runtime_dir,
+        diagnostics_ring: log_ring,
+        error_reporter,
         wheel_state: Some(wheel_state_tx),
     };
     let hub = Hub::new(hub_cfg, store, fanout.clone(), router, busy_tx);
-    let mut hub_task = tokio::spawn(hub.run(phones_rx, clients_rx, carplay_rx));
+    let mut hub_task = tokio::spawn(hub.run(phones_rx, clients_rx, carplay_rx, android_auto_rx));
 
     let result = loop {
         tokio::select! {
@@ -379,6 +479,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     tracing::info!("shutting down evui-tesla-daemon");
+    error_report::clear_alive_marker(&opts.data_dir);
     let _ = std::fs::remove_file(&opts.ipc_socket);
     stop_carplay.send_replace(true);
     let _ = tokio::time::timeout(CARPLAY_STOP_TIMEOUT, bt_task).await;
@@ -571,6 +672,7 @@ mod e2e_tests {
                 port_range: None,
                 require_paired_controller: true,
                 telemetry: None,
+                gps_mode: None,
             };
             run_carplay_rtsp_session_with_options(
                 sock,

@@ -13,9 +13,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use evui_media_bus::{
-    GpsFix, GuidanceLane, PhoneCallState, ProjectionSink, ProtocolKind, RouteGuidanceSnapshot,
-    RouteGuidanceState, VehicleGear, VehicleTelemetry,
+    GpsFix, GuidanceLane, NowPlayingSnapshot, PhoneCallState, ProjectionSink, ProtocolKind,
+    RouteGuidanceSnapshot, RouteGuidanceState, VehicleGear, VehicleTelemetry,
 };
+use serde::{Deserialize, Serialize};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
@@ -34,6 +35,9 @@ const SESSION_CTRL: u8 = 10;
 const MSG_START_CALL_STATE_UPDATES: u16 = 0x4154;
 const MSG_CALL_STATE_UPDATE: u16 = 0x4155;
 const MSG_STOP_CALL_STATE_UPDATES: u16 = 0x4156;
+const MSG_START_NOW_PLAYING_UPDATES: u16 = 0x5000;
+const MSG_NOW_PLAYING_UPDATE: u16 = 0x5001;
+const MSG_STOP_NOW_PLAYING_UPDATES: u16 = 0x5002;
 const MSG_START_ROUTE_GUIDANCE: u16 = 0x5200;
 const MSG_ROUTE_GUIDANCE_UPDATE: u16 = 0x5201;
 const MSG_ROUTE_GUIDANCE_MANEUVER: u16 = 0x5202;
@@ -50,6 +54,220 @@ const MSG_STOP_VEHICLE_STATUS: u16 = 0xA102;
 const MSG_START_LOCATION_INFO: u16 = 0xFFFA;
 const MSG_LOCATION_INFO: u16 = 0xFFFB;
 const MSG_STOP_LOCATION_INFO: u16 = 0xFFFC;
+
+/// Configurable CarPlay external GPS forwarding & coordinate calibration mode.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CarPlayGpsMode {
+    /// Disable external car GPS sentences so iPhone uses its own GPS receiver.
+    Off,
+    /// Auto: forward fresh vehicle WGS-84 GPS fixes directly (default for Tesla EvuiOS GNSS).
+    #[default]
+    Auto,
+    /// Force raw WGS-84 passthrough without coordinate conversion.
+    Wgs84,
+    /// Convert GCJ-02 (China Mars coordinates) back to WGS-84 before emitting NMEA for iOS CoreLocation.
+    Gcj02,
+}
+
+impl CarPlayGpsMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Auto => "auto",
+            Self::Wgs84 => "wgs84",
+            Self::Gcj02 => "gcj02",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "disabled" | "phone" => Some(Self::Off),
+            "auto" => Some(Self::Auto),
+            "wgs84" | "wgs-84" | "raw" => Some(Self::Wgs84),
+            "gcj02" | "gcj-02" | "china" => Some(Self::Gcj02),
+            _ => None,
+        }
+    }
+}
+
+/// Rough mainland China bounding check used to skip GCJ-02 conversion outside China.
+pub fn is_in_china_bbox(lat: f64, lon: f64) -> bool {
+    (0.8293..=55.8271).contains(&lat) && (72.004..=137.8347).contains(&lon)
+}
+
+fn wgs84_to_gcj02_delta(lat: f64, lon: f64) -> (f64, f64) {
+    use std::f64::consts::PI;
+    const A: f64 = 6_378_245.0;
+    const EE: f64 = 0.006_693_421_622_965_943;
+    let x = lon - 105.0;
+    let y = lat - 35.0;
+    let mut dlat = -100.0
+        + 2.0 * x
+        + 3.0 * y
+        + 0.2 * y * y
+        + 0.1 * x * y
+        + 0.2 * x.abs().sqrt()
+        + (20.0 * (6.0 * x * PI).sin() + 20.0 * (2.0 * x * PI).sin()) * 2.0 / 3.0
+        + (20.0 * (y * PI).sin() + 40.0 * (y / 3.0 * PI).sin()) * 2.0 / 3.0
+        + (160.0 * (y / 12.0 * PI).sin() + 320.0 * (y * PI / 30.0).sin()) * 2.0 / 3.0;
+    let mut dlon = 300.0
+        + x
+        + 2.0 * y
+        + 0.1 * x * x
+        + 0.1 * x * y
+        + 0.1 * x.abs().sqrt()
+        + (20.0 * (6.0 * x * PI).sin() + 20.0 * (2.0 * x * PI).sin()) * 2.0 / 3.0
+        + (20.0 * (x * PI).sin() + 40.0 * (x / 3.0 * PI).sin()) * 2.0 / 3.0
+        + (150.0 * (x / 12.0 * PI).sin() + 300.0 * (x / 30.0 * PI).sin()) * 2.0 / 3.0;
+    let rad_lat = lat / 180.0 * PI;
+    let mut magic = rad_lat.sin();
+    magic = 1.0 - EE * magic * magic;
+    let sqrt_magic = magic.sqrt();
+    dlat = (dlat * 180.0) / ((A * (1.0 - EE)) / (magic * sqrt_magic) * PI);
+    dlon = (dlon * 180.0) / (A / sqrt_magic * rad_lat.cos() * PI);
+    (dlat, dlon)
+}
+
+/// Convert GCJ-02 (Mars) coordinates back to WGS-84 via fixed-point iteration (< 0.01 m error).
+pub fn gcj02_to_wgs84(lat: f64, lon: f64) -> (f64, f64) {
+    if !is_in_china_bbox(lat, lon) {
+        return (lat, lon);
+    }
+    let (mut w_lat, mut w_lon) = (lat, lon);
+    for _ in 0..5 {
+        let (dlat, dlon) = wgs84_to_gcj02_delta(w_lat, w_lon);
+        w_lat = lat - dlat;
+        w_lon = lon - dlon;
+    }
+    (w_lat, w_lon)
+}
+
+/// Apply the driver's configured `CarPlayGpsMode` to a fresh vehicle GPS fix.
+pub fn apply_gps_mode(mut fix: GpsFix, mode: CarPlayGpsMode) -> Option<GpsFix> {
+    match mode {
+        CarPlayGpsMode::Off => None,
+        CarPlayGpsMode::Auto | CarPlayGpsMode::Wgs84 => Some(fix),
+        CarPlayGpsMode::Gcj02 => {
+            let (lat, lon) = gcj02_to_wgs84(fix.lat_deg, fix.lon_deg);
+            fix.lat_deg = lat;
+            fix.lon_deg = lon;
+            Some(fix)
+        }
+    }
+}
+
+/// Stateful parser for Apple CarPlay iAP2 `NowPlayingUpdates (0x5001)`.
+/// Merges delta MediaItemAttributes (group 0) and PlaybackAttributes (group 1) into a
+/// clean `NowPlayingSnapshot` for the headunit control page & EvuiOS status bar.
+#[derive(Clone, Debug, Default)]
+pub struct NowPlayingTracker {
+    title: Option<String>,
+    artist: Option<String>,
+    album: Option<String>,
+    app_name: Option<String>,
+    playback_status: Option<u8>,
+    duration_ms: Option<u32>,
+    elapsed_ms: Option<u32>,
+}
+
+impl NowPlayingTracker {
+    pub fn reset(&mut self) {
+        *self = Self::default();
+    }
+
+    pub fn update(&mut self, body: &[u8], now_ms: u64) -> Option<Option<NowPlayingSnapshot>> {
+        let params = parse_csm_params_strict(body)?;
+        let mut saw_any = false;
+        for (pid, payload) in params {
+            match pid {
+                // MediaItemAttributes group (param 0)
+                0 => {
+                    let sub = parse_csm_params_strict(payload)?;
+                    for (sub_id, val) in sub {
+                        match sub_id {
+                            1 => {
+                                self.title = parse_cstr_clean(val, 160);
+                                saw_any = true;
+                            }
+                            4 if val.len() == 4 => {
+                                let ms = u32::from_be_bytes([val[0], val[1], val[2], val[3]]);
+                                self.duration_ms = (ms > 0).then_some(ms);
+                                saw_any = true;
+                            }
+                            6 => {
+                                self.album = parse_cstr_clean(val, 160);
+                                saw_any = true;
+                            }
+                            12 => {
+                                self.artist = parse_cstr_clean(val, 160);
+                                saw_any = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                // PlaybackAttributes group (param 1)
+                1 => {
+                    let sub = parse_csm_params_strict(payload)?;
+                    for (sub_id, val) in sub {
+                        match sub_id {
+                            0 if val.len() == 1 => {
+                                self.playback_status = Some(val[0]);
+                                saw_any = true;
+                            }
+                            1 if val.len() == 4 => {
+                                self.elapsed_ms = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
+                                saw_any = true;
+                            }
+                            6 => {
+                                self.app_name = parse_cstr_clean(val, 80);
+                                saw_any = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !saw_any {
+            return None;
+        }
+        // PlaybackStatus: 0 = Stopped, 1 = Playing, 2 = Paused, 3/4 = Seek
+        if self.playback_status == Some(0) && self.title.is_none() {
+            self.reset();
+            return Some(None);
+        }
+        let has_metadata = self.title.is_some() || self.artist.is_some() || self.app_name.is_some();
+        if !has_metadata {
+            return Some(None);
+        }
+        Some(Some(NowPlayingSnapshot {
+            active: self.playback_status != Some(0),
+            title: self.title.clone(),
+            artist: self.artist.clone(),
+            album: self.album.clone(),
+            app_name: self.app_name.clone(),
+            playing: self.playback_status == Some(1),
+            duration_ms: self.duration_ms,
+            elapsed_ms: self.elapsed_ms,
+            updated_at_ms: now_ms,
+        }))
+    }
+}
+
+fn parse_cstr_clean(raw: &[u8], max_chars: usize) -> Option<String> {
+    let trimmed = raw.strip_suffix(&[0]).unwrap_or(raw);
+    let s: String = std::str::from_utf8(trimmed)
+        .ok()?
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(max_chars)
+        .collect();
+    let s = s.trim();
+    (!s.is_empty()).then(|| s.to_owned())
+}
 
 /// Privacy-safe iAP2 `CallStateUpdate (0x4155)` tracker.
 /// Parses only call status (param 2), direction (param 3), and opaque call UUID (param 4);
@@ -863,11 +1081,13 @@ pub fn build_telemetry_identification(name: &str) -> Vec<u8> {
     str_param(&mut out, 5, "1.0.0");
 
     // Messages sent by accessory (ascending order required by iOS):
-    // Start/Stop CallStateUpdates (0x4154/0x4156), Start/Stop RouteGuidance (0x5200/0x5203),
-    // VehicleStatusUpdate (0xA101), Auth (0xAA01/0xAA03), LocationInfo (0xFFFB)
+    // Start/Stop CallStateUpdates (0x4154/0x4156), Start/Stop NowPlayingUpdates (0x5000/0x5002),
+    // Start/Stop RouteGuidance (0x5200/0x5203), VehicleStatusUpdate (0xA101), Auth (0xAA01/0xAA03), LocationInfo (0xFFFB)
     let mut sent_ids = [
         MSG_START_CALL_STATE_UPDATES,
         MSG_STOP_CALL_STATE_UPDATES,
+        MSG_START_NOW_PLAYING_UPDATES,
+        MSG_STOP_NOW_PLAYING_UPDATES,
         MSG_START_ROUTE_GUIDANCE,
         MSG_STOP_ROUTE_GUIDANCE,
         MSG_VEHICLE_STATUS_UPDATE,
@@ -885,6 +1105,7 @@ pub fn build_telemetry_identification(name: &str) -> Vec<u8> {
     // Messages received from device (ascending order required by iOS):
     let mut recv_ids = [
         MSG_CALL_STATE_UPDATE,
+        MSG_NOW_PLAYING_UPDATE,
         MSG_ROUTE_GUIDANCE_UPDATE,
         MSG_ROUTE_GUIDANCE_MANEUVER,
         MSG_ROUTE_GUIDANCE_LANES,
@@ -966,7 +1187,8 @@ fn now_utc_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Run one encrypted CarPlay `type=130` iAP2 vehicle telemetry + GNSS + call-state tunnel.
+/// Run one encrypted CarPlay `type=130` iAP2 vehicle telemetry + GNSS + call-state + now-playing tunnel.
+#[allow(clippy::too_many_arguments)]
 pub async fn run_iap2_projection_tunnel(
     listener: TcpListener,
     shared_secret: [u8; 32],
@@ -974,6 +1196,7 @@ pub async fn run_iap2_projection_tunnel(
     accessory_name: String,
     mfi: Option<Arc<dyn MfiAuthenticator>>,
     telemetry_rx: watch::Receiver<VehicleTelemetry>,
+    gps_mode_rx: watch::Receiver<CarPlayGpsMode>,
     sink: Arc<dyn ProjectionSink>,
     stop: Arc<AtomicBool>,
 ) {
@@ -990,10 +1213,12 @@ pub async fn run_iap2_projection_tunnel(
     let mut authenticated = false;
     let mut calls_subscribed = false;
     let mut guidance_subscribed = false;
+    let mut now_playing_subscribed = false;
     struct TunnelCleanupGuard {
         sink: Arc<dyn ProjectionSink>,
         had_call: bool,
         had_guidance: bool,
+        had_now_playing: bool,
     }
     impl Drop for TunnelCleanupGuard {
         fn drop(&mut self) {
@@ -1003,6 +1228,9 @@ pub async fn run_iap2_projection_tunnel(
             if self.had_guidance {
                 self.sink.on_route_guidance(ProtocolKind::CarPlay, None);
             }
+            if self.had_now_playing {
+                self.sink.on_now_playing(ProtocolKind::CarPlay, None);
+            }
         }
     }
 
@@ -1010,10 +1238,13 @@ pub async fn run_iap2_projection_tunnel(
     let mut last_call_state = PhoneCallState::None;
     let mut guidance = RouteGuidanceTracker::default();
     let mut last_guidance: Option<RouteGuidanceSnapshot> = None;
+    let mut now_playing = NowPlayingTracker::default();
+    let mut last_now_playing: Option<NowPlayingSnapshot> = None;
     let mut cleanup = TunnelCleanupGuard {
         sink: sink.clone(),
         had_call: false,
         had_guidance: false,
+        had_now_playing: false,
     };
     let mut status_mask: u32 = 0;
     let mut loc_sub = LocationSubscription::default();
@@ -1063,7 +1294,12 @@ pub async fn run_iap2_projection_tunnel(
                 if loc_sub.gga || loc_sub.rmc || loc_sub.pascd {
                     let mut nmea_batch = String::new();
                     let utc_ms = now_utc_ms();
-                    if let Some(fix) = t.gps.filter(|f| is_fresh_gps_fix(f, utc_ms)) {
+                    let gps_mode = *gps_mode_rx.borrow();
+                    if let Some(fix) = t
+                        .gps
+                        .filter(|f| is_fresh_gps_fix(f, utc_ms))
+                        .and_then(|f| apply_gps_mode(f, gps_mode))
+                    {
                         if loc_sub.gga && now >= next_gga && fix.utc_ms > last_gga_utc_ms
                             && let Some(line) = format_gpgga_sentence(&fix)
                         {
@@ -1187,6 +1423,7 @@ pub async fn run_iap2_projection_tunnel(
                                     identified = true;
                                     calls_subscribed = false;
                                     guidance_subscribed = false;
+                                    now_playing_subscribed = false;
                                     if last_call_state != PhoneCallState::None {
                                         last_call_state = calls.reset();
                                         cleanup.had_call = false;
@@ -1196,6 +1433,11 @@ pub async fn run_iap2_projection_tunnel(
                                     if last_guidance.take().is_some() {
                                         cleanup.had_guidance = false;
                                         sink.on_route_guidance(ProtocolKind::CarPlay, None);
+                                    }
+                                    now_playing.reset();
+                                    if last_now_playing.take().is_some() {
+                                        cleanup.had_now_playing = false;
+                                        sink.on_now_playing(ProtocolKind::CarPlay, None);
                                     }
                                     let p = build_telemetry_identification(&accessory_name);
                                     reply_csm = Some(build_csm_frame(MSG_IDENTIFICATION_INFO, &p));
@@ -1211,6 +1453,16 @@ pub async fn run_iap2_projection_tunnel(
                                             cleanup.had_call = next != PhoneCallState::None;
                                             sink.on_phone_call_state(ProtocolKind::CarPlay, next);
                                         }
+                                    }
+                                }
+                                MSG_NOW_PLAYING_UPDATE => {
+                                    if now_playing_subscribed
+                                        && let Some(next) = now_playing.update(body, now_utc_ms())
+                                        && next != last_now_playing
+                                    {
+                                        last_now_playing = next.clone();
+                                        cleanup.had_now_playing = last_now_playing.is_some();
+                                        sink.on_now_playing(ProtocolKind::CarPlay, next);
                                     }
                                 }
                                 MSG_ROUTE_GUIDANCE_UPDATE
@@ -1289,6 +1541,28 @@ pub async fn run_iap2_projection_tunnel(
                                     return;
                                 }
                                 guidance_subscribed = true;
+                            }
+                            if identified && authenticated && !now_playing_subscribed {
+                                // Request MediaItemAttributes (group 0: title=1, duration=4, album=6, artist=12)
+                                // and PlaybackAttributes (group 1: status=0, elapsed=1, app_name=6).
+                                let mut media = Vec::new();
+                                for id in [1u16, 4, 6, 12] {
+                                    push_param(&mut media, id, &[]);
+                                }
+                                let mut playback = Vec::new();
+                                for id in [0u16, 1, 6] {
+                                    push_param(&mut playback, id, &[]);
+                                }
+                                let mut p = Vec::new();
+                                push_param(&mut p, 0, &media);
+                                push_param(&mut p, 1, &playback);
+                                let csm = build_csm_frame(MSG_START_NOW_PLAYING_UPDATES, &p);
+                                let pkt = encode_iap2_link_packet(IAP2_CTRL_ACK, tx_seq, rx_ack, SESSION_CTRL, &csm);
+                                tx_seq = tx_seq.wrapping_add(1);
+                                if sock.write_all(&cipher.encrypt_bytes(&pkt)).await.is_err() {
+                                    return;
+                                }
+                                now_playing_subscribed = true;
                             }
                         }
                     }
@@ -1574,5 +1848,78 @@ mod tests {
         assert_eq!(snap2.destination.as_deref(), Some("虹桥机场"));
         assert_eq!(snap2.current_road, None);
         assert_eq!(snap2.source_app, None);
+    }
+
+    #[test]
+    fn gcj02_to_wgs84_calibrates_china_coords_and_preserves_overseas() {
+        // Shanghai People's Square WGS-84 ~(31.2304, 121.4737) -> GCJ-02 forward then inverse returns within 1e-6 deg.
+        let (orig_lat, orig_lon) = (31.230416, 121.473701);
+        let (dlat, dlon) = wgs84_to_gcj02_delta(orig_lat, orig_lon);
+        let (gcj_lat, gcj_lon) = (orig_lat + dlat, orig_lon + dlon);
+        assert!((gcj_lat - orig_lat).abs() > 0.001 || (gcj_lon - orig_lon).abs() > 0.001);
+        let (restored_lat, restored_lon) = gcj02_to_wgs84(gcj_lat, gcj_lon);
+        assert!((restored_lat - orig_lat).abs() < 1e-6, "lat err {}", (restored_lat - orig_lat).abs());
+        assert!((restored_lon - orig_lon).abs() < 1e-6, "lon err {}", (restored_lon - orig_lon).abs());
+
+        // Overseas coordinate (San Francisco) is left untouched.
+        let (sf_lat, sf_lon) = gcj02_to_wgs84(37.7749, -122.4194);
+        assert_eq!((sf_lat, sf_lon), (37.7749, -122.4194));
+
+        // GPS mode `Off` suppresses fix; `Gcj02` applies conversion.
+        let fix = GpsFix {
+            utc_ms: 1_773_584_736_500,
+            lat_deg: gcj_lat,
+            lon_deg: gcj_lon,
+            altitude_m: None,
+            hdop: None,
+            satellites: None,
+            speed_mps: None,
+            course_deg: None,
+        };
+        assert!(apply_gps_mode(fix, CarPlayGpsMode::Off).is_none());
+        let fixed = apply_gps_mode(fix, CarPlayGpsMode::Gcj02).unwrap();
+        assert!((fixed.lat_deg - orig_lat).abs() < 1e-6);
+    }
+
+    #[test]
+    fn now_playing_tracker_parses_metadata_deltas_and_clears_when_stopped() {
+        let cstr = |s: &str| {
+            let mut b = s.as_bytes().to_vec();
+            b.push(0);
+            b
+        };
+        let mut tracker = NowPlayingTracker::default();
+        let mut media = Vec::new();
+        push_param(&mut media, 1, &cstr("稻香"));
+        push_param(&mut media, 4, &223_000u32.to_be_bytes());
+        push_param(&mut media, 6, &cstr("魔杰座"));
+        push_param(&mut media, 12, &cstr("周杰伦"));
+        let mut pb = Vec::new();
+        push_param(&mut pb, 0, &[1]); // Playing
+        push_param(&mut pb, 1, &45_000u32.to_be_bytes());
+        push_param(&mut pb, 6, &cstr("QQ音乐"));
+        let mut msg = Vec::new();
+        push_param(&mut msg, 0, &media);
+        push_param(&mut msg, 1, &pb);
+
+        let snap = tracker.update(&msg, 1_000).flatten().expect("now playing snapshot");
+        assert!(snap.active && snap.playing);
+        assert_eq!(snap.title.as_deref(), Some("稻香"));
+        assert_eq!(snap.artist.as_deref(), Some("周杰伦"));
+        assert_eq!(snap.album.as_deref(), Some("魔杰座"));
+        assert_eq!(snap.app_name.as_deref(), Some("QQ音乐"));
+        assert_eq!(snap.duration_ms, Some(223_000));
+        assert_eq!(snap.elapsed_ms, Some(45_000));
+
+        // Delta pause update preserves existing title/artist
+        let mut pb2 = Vec::new();
+        push_param(&mut pb2, 0, &[2]); // Paused
+        push_param(&mut pb2, 1, &60_000u32.to_be_bytes());
+        let mut msg2 = Vec::new();
+        push_param(&mut msg2, 1, &pb2);
+        let snap2 = tracker.update(&msg2, 2_000).flatten().expect("paused snapshot");
+        assert!(!snap2.playing);
+        assert_eq!(snap2.title.as_deref(), Some("稻香"));
+        assert_eq!(snap2.elapsed_ms, Some(60_000));
     }
 }

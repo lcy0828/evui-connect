@@ -23,6 +23,7 @@
 #include <dlfcn.h>
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/stat.h>
 #include <sys/un.h>
 #include <unistd.h>
 #include <utility>
@@ -36,10 +37,26 @@ extern "C" {
 #include <libavcodec/avcodec.h>
 #include <libavutil/hwcontext.h>
 #include <libavutil/hwcontext_vaapi.h>
+#include <libavutil/log.h>
 #include <va/va_x11.h>
 }
 
 namespace {
+
+/// Appends a rare presenter error line to stderr AND a bounded (<= 8 KB) runtime file in
+/// `$EVUIOS_RUNTIME_DIR/presenter-errors.log` so diagnostics & crash uploads include renderer faults.
+void log_presenter_error(const char* msg) {
+    std::fputs(msg, stderr);
+    const char* run_dir = std::getenv("EVUIOS_RUNTIME_DIR");
+    if (!run_dir || !run_dir[0]) return;
+    std::string path = std::string(run_dir) + "/presenter-errors.log";
+    struct stat st{};
+    const char* mode = (::stat(path.c_str(), &st) == 0 && st.st_size >= 8192) ? "wb" : "ab";
+    if (FILE* f = std::fopen(path.c_str(), mode)) {
+        std::fputs(msg, f);
+        std::fclose(f);
+    }
+}
 
 constexpr uint32_t kIpcMagic = 0x45565549U; // "EVUI"
 constexpr size_t kHeaderBytes = 12;
@@ -192,7 +209,7 @@ public:
         const uint8_t* p = in_.data() + consumed_;
         len = read_be32(p + 8);
         if (read_be32(p) != kIpcMagic || len > kMaxPayload) {
-            std::fputs("[evui-presenter] corrupt IPC stream; reconnecting\n", stderr);
+            log_presenter_error("[evui-presenter] corrupt IPC stream; reconnecting\n");
             close();
             return nullptr;
         }
@@ -324,7 +341,7 @@ public:
                 }
             }
         }
-        if (!hw_dev_) std::fputs("[evui-presenter] VA-API unavailable; decoding on the CPU\n", stderr);
+        if (!hw_dev_) log_presenter_error("[evui-presenter] VA-API unavailable; decoding on the CPU\n");
         pkt_ = av_packet_alloc();
         frame_ = av_frame_alloc();
         last_ = av_frame_alloc();
@@ -743,8 +760,12 @@ private:
         const int screen = DefaultScreen(dpy_);
         Window w = XCreateSimpleWindow(dpy_, RootWindow(dpy_, screen), r.x, r.y, unsigned(r.width), unsigned(r.height), 0,
                                        BlackPixel(dpy_, screen), BlackPixel(dpy_, screen));
-        XStoreName(dpy_, w, "EVUIView");
-        // QtCar has its own window manager, which puts ordinary windows it does not know behind the car's UI.
+        // Tesla Infoz `QtCar` runs `SystemWindowManager` (`SubstructureRedirectMask`), which strips
+        // `override_redirect` and banishes any top-level window whose `WM_NAME` is not in `isSpecialWindow`
+        // (such as `"TeslaTest"`) off-screen to `(0, -height)` underneath `QtCar`.
+        // Use `"TeslaTest"` as `WM_NAME` (with empty `WM_CLASS`, matching native diagnostic overlays)
+        // so `SystemWindowManager` honors our on-screen geometry & Z-order above `QtCar`.
+        XStoreName(dpy_, w, "TeslaTest");
         XSetWindowAttributes attrs{};
         attrs.override_redirect = True;
         XChangeWindowAttributes(dpy_, w, CWOverrideRedirect, &attrs);
@@ -811,7 +832,7 @@ private:
             switch (kind) {
                 case kMsgVideoConfig:
                     if (len >= 4 && !decoder_.configure(flags == 1, read_be16(body), read_be16(body + 2), len >= 8 && read_be16(body + 6) == 1)) {
-                        std::fputs("[evui-presenter] no decoder for this video format\n", stderr);
+                        log_presenter_error("[evui-presenter] no decoder for this video format\n");
                     }
                     break;
                 case kMsgVideoFrame:
@@ -890,11 +911,17 @@ private:
     void on_ui_surface(uint8_t surface, int w, int h, const uint8_t* px, size_t bytes) {
         if (bytes != size_t(w) * size_t(h) * 4) return;
         if (surface == kSurfaceFull) {
+            const bool was_visible = full_.visible();
             full_.update(w, h, px, bytes);
             if (full_.visible()) slim_ = false;
             shape_window();
             if (full_.visible()) full_.draw(tab_ ? 0 : video_rect_.x, tab_ ? 0 : video_rect_.y);
-            else redraw();
+            else {
+                if (was_visible && shown_ && !tab_ && !no_raise_) {
+                    raise_below_evuios_overlays();
+                }
+                redraw();
+            }
             // The tab is one single button; it may change its looks under the finger.
             if (press_.on == kSurfaceFull && !tab_) press_.active = false;
         } else if (surface == kSurfaceOverlay || surface == kSurfaceEdge) {
@@ -1059,12 +1086,12 @@ private:
         shaped_ = tab;
     }
 
-    /// Ensures `win_` sits strictly above `QtCar` (and any other non-EvuiOS windows) while remaining strictly
-    /// below all mapped `EvuiOS` overlays (`WM_NAME` starting with `"EvuiOs"`).
+    /// Ensures `win_` sits strictly above `QtCar` while remaining strictly below all mapped statusbar/HUD
+    /// overlays (`WM_NAME` starting with `"EvuiOs"`, `WM_CLASS` starting with `"evuios"`, or compact `"TeslaTest"`
+    /// statusbar/panel windows).
     ///
-    /// Performs zero X11 stack changes when the invariant already holds (preventing 1 Hz re-raise traffic
-    /// while an `EvuiOsHudWidget` or `EvuiOsQuickPanel` partially overlaps `EVUIView`), and never stacks `win_`
-    /// relative to an `EvuiOs*` window that `QtCar` temporarily jumped above.
+    /// Performs zero X11 stack changes when the invariant already holds (eliminating 1 Hz `ConfigureRequest`
+    /// traffic in `QtCar` `SystemWindowManager` logs).
     void raise_below_evuios_overlays() {
         XSync(dpy_, False);
         auto prev_handler = XSetErrorHandler([](Display*, XErrorEvent*) -> int { return 0; });
@@ -1073,10 +1100,10 @@ private:
         Window root_ret = None, parent_ret = None;
         Window* children = nullptr;
         unsigned int nchildren = 0;
-        std::vector<Window> mapped_evuios;
+        std::vector<Window> mapped_overlays;
         int my_idx = -1;
-        bool foreign_above_us = false;
-        bool evuios_below_us = false;
+        int qtcar_idx = -1;
+        bool overlay_below_us = false;
 
         if (XQueryTree(dpy_, root, &root_ret, &parent_ret, &children, &nchildren) && children) {
             for (unsigned int i = 0; i < nchildren; ++i) {
@@ -1093,28 +1120,44 @@ private:
                     continue;
                 }
                 char* wm_name = nullptr;
-                const bool is_evuios =
-                    (XFetchName(dpy_, cand, &wm_name) && wm_name && std::strncmp(wm_name, "EvuiOs", 6) == 0);
+                const bool has_name = (XFetchName(dpy_, cand, &wm_name) && wm_name != nullptr);
+                const bool is_qtcar = has_name && std::strcmp(wm_name, "QtCar") == 0;
+                bool is_overlay = has_name && (std::strncmp(wm_name, "EvuiOs", 6) == 0
+                    || (std::strcmp(wm_name, "TeslaTest") == 0 && attr.height < 900));
                 if (wm_name) XFree(wm_name);
-                if (is_evuios) {
-                    mapped_evuios.push_back(cand);
-                    if (my_idx >= 0 && int(i) < my_idx) {
-                        evuios_below_us = true;
+
+                if (!is_overlay) {
+                    XClassHint ch{};
+                    if (XGetClassHint(dpy_, cand, &ch)) {
+                        if ((ch.res_name && std::strncmp(ch.res_name, "evuios", 6) == 0)
+                            || (ch.res_class && std::strncmp(ch.res_class, "EvuiOs", 6) == 0)) {
+                            is_overlay = true;
+                        }
+                        if (ch.res_name) XFree(ch.res_name);
+                        if (ch.res_class) XFree(ch.res_class);
                     }
-                } else if (my_idx < 0 || int(i) > my_idx) {
-                    foreign_above_us = true;
+                }
+
+                if (is_qtcar) {
+                    qtcar_idx = int(i);
+                } else if (is_overlay) {
+                    mapped_overlays.push_back(cand);
+                    if (my_idx >= 0 && int(i) < my_idx) {
+                        overlay_below_us = true;
+                    }
                 }
             }
             XFree(children);
         } else {
-            foreign_above_us = true;
+            qtcar_idx = 0;
         }
 
-        if (foreign_above_us || evuios_below_us) {
-            if (foreign_above_us) {
+        const bool qtcar_above_us = (my_idx < 0) || (qtcar_idx >= 0 && qtcar_idx > my_idx);
+        if (qtcar_above_us || overlay_below_us) {
+            if (qtcar_above_us) {
                 XRaiseWindow(dpy_, win_);
             }
-            for (Window ew : mapped_evuios) {
+            for (Window ew : mapped_overlays) {
                 XRaiseWindow(dpy_, ew);
             }
         }
@@ -1189,11 +1232,19 @@ private:
         } else if (moved) {
             place_children();
         }
-        if (tab_ != (mode == kTab)) {
-            tab_ = mode == kTab;
+        const bool was_tab = tab_;
+        const bool next_tab = (mode == kTab);
+        if (tab_ != next_tab) {
+            tab_ = next_tab;
             shape_window();
         }
+        const bool was_shown = shown_;
         show(true);
+        // If `win_` was already mapped (e.g. as a minimized `ThinTab` while QtCar raised above it),
+        // `show(true)` is a no-op; explicitly ensure active projection raises above QtCar immediately.
+        if (was_shown && !next_tab && !no_raise_ && (was_tab || size_changed || cluster_changed)) {
+            raise_below_evuios_overlays();
+        }
     }
 
     void resized(int w, int h, int prev_video_w = -1) {
@@ -1416,7 +1467,7 @@ int check_vaapi(Display* dpy) {
     VADisplay va_dpy = vaGetDisplay(dpy);
     int major = 0, minor = 0;
     if (!va_dpy || vaInitialize(va_dpy, &major, &minor) != VA_STATUS_SUCCESS) {
-        std::fputs("[evui-presenter] vaInitialize failed\n", stderr);
+        log_presenter_error("[evui-presenter] vaInitialize failed\n");
         return 2;
     }
     const char* vendor = vaQueryVendorString(va_dpy);
@@ -1438,7 +1489,7 @@ int main(int argc, char** argv) {
     bool check_mic = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--version") || !std::strcmp(argv[i], "-V")) {
-            std::puts("0.10.1 (x11-vaapi-pipewire)");
+            std::puts("0.11.1 (x11-vaapi-pipewire)");
             return 0;
         } else if (!std::strcmp(argv[i], "--check-vaapi")) {
             check_only = true;
@@ -1455,6 +1506,9 @@ int main(int argc, char** argv) {
     if (check_audio) return evui::tesla::TeslaAudioEngine::self_test();
     if (check_mic) return evui::tesla::TeslaMicCapture::self_test();
 
+    // Suppress noisy FFmpeg AV_LOG_INFO frame-drop chatter so EvuiOS's 1 MiB log ring retains real faults.
+    av_log_set_level(AV_LOG_ERROR);
+
     struct sigaction sa{};
     sa.sa_handler = [](int) { g_stop = 1; };
     ::sigaction(SIGTERM, &sa, nullptr);
@@ -1463,7 +1517,7 @@ int main(int argc, char** argv) {
     XInitThreads();
     Display* dpy = XOpenDisplay(nullptr);
     if (!dpy) {
-        std::fputs("[evui-presenter] failed to open X11 DISPLAY\n", stderr);
+        log_presenter_error("[evui-presenter] failed to open X11 DISPLAY\n");
         return 1;
     }
     if (check_only) {

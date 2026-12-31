@@ -4,13 +4,14 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use evui_android_auto::AndroidAutoCommand;
 use evui_carlife::CarLifeInputCommand;
 use evui_carplay::rtsp::CarPlaySessionCommand;
 use evui_media_bus::{
     AudioChannelRole, AudioFrame, AudioStreamConfig, EncodedVideoFrame, HeadunitViewportLayout,
-    LinkHealth, MicCaptureRequest, MicFrame, NormalizedTouch, PhoneCallState, Playback,
-    ProjectionSink, ProtocolKind, RouteGuidanceSnapshot, SemanticKey, SessionLifecycle, Speech,
-    TextEditor, TouchPhase, VideoStreamConfig,
+    LinkHealth, MicCaptureRequest, MicFrame, NormalizedTouch, NowPlayingSnapshot, PhoneCallState,
+    Playback, ProjectionSink, ProtocolKind, RouteGuidanceSnapshot, SemanticKey, SessionLifecycle,
+    Speech, TextEditor, TouchPhase, VideoStreamConfig,
 };
 use evui_proto::{EvuiClientCommand, ImeCommand};
 use tokio::sync::mpsc;
@@ -27,6 +28,7 @@ pub enum SessionCommands {
     Evui(mpsc::Sender<EvuiClientCommand>),
     CarLife(mpsc::Sender<CarLifeInputCommand>),
     CarPlay(mpsc::Sender<CarPlaySessionCommand>),
+    AndroidAuto(mpsc::Sender<AndroidAutoCommand>),
 }
 
 #[derive(Default)]
@@ -67,6 +69,7 @@ impl Router {
             Some(SessionCommands::Evui(tx)) => drop(tx.try_send(EvuiClientCommand::Touch(t))),
             Some(SessionCommands::CarLife(tx)) => drop(tx.try_send(CarLifeInputCommand::NormalizedTouch(t))),
             Some(SessionCommands::CarPlay(tx)) => drop(tx.try_send(CarPlaySessionCommand::Touch(t))),
+            Some(SessionCommands::AndroidAuto(tx)) => drop(tx.try_send(AndroidAutoCommand::Touch(t))),
             None => {}
         }
     }
@@ -90,6 +93,7 @@ impl Router {
             }
             Some(SessionCommands::CarLife(tx)) => drop(tx.try_send(CarLifeInputCommand::SemanticKey(key))),
             Some(SessionCommands::CarPlay(tx)) => drop(tx.try_send(CarPlaySessionCommand::Key(key))),
+            Some(SessionCommands::AndroidAuto(tx)) => drop(tx.try_send(AndroidAutoCommand::Key(key))),
             None => {}
         }
     }
@@ -109,6 +113,7 @@ impl Router {
                 }
             }
             Some(SessionCommands::CarPlay(tx)) => drop(tx.try_send(CarPlaySessionCommand::SetLayout(layout))),
+            Some(SessionCommands::AndroidAuto(tx)) => drop(tx.try_send(AndroidAutoCommand::SetLayout(layout))),
             Some(SessionCommands::CarLife(_)) | None => {}
         }
     }
@@ -116,21 +121,31 @@ impl Router {
     pub fn dark_mode(&self, dark: bool) {
         match self.commands() {
             Some(SessionCommands::CarPlay(tx)) => drop(tx.try_send(CarPlaySessionCommand::SetDarkMode(dark))),
+            Some(SessionCommands::AndroidAuto(tx)) => drop(tx.try_send(AndroidAutoCommand::SetDarkMode(dark))),
             Some(SessionCommands::Evui(tx)) => drop(tx.try_send(EvuiClientCommand::SetDarkMode(dark))),
             Some(SessionCommands::CarLife(_)) | None => {}
         }
     }
 
     pub fn mic_frame(&self, frame: MicFrame) {
-        if let Some(SessionCommands::CarPlay(tx)) = self.commands() {
-            let _ = tx.try_send(CarPlaySessionCommand::MicFrame(frame));
+        match self.commands() {
+            Some(SessionCommands::CarPlay(tx)) => {
+                let _ = tx.try_send(CarPlaySessionCommand::MicFrame(frame));
+            }
+            Some(SessionCommands::AndroidAuto(tx)) => {
+                let _ = tx.try_send(AndroidAutoCommand::MicFrame(frame));
+            }
+            _ => {}
         }
     }
 
     /// Encoding a keyframe costs the phone a bitrate spike, so bursts of requests collapse into one.
     pub fn request_keyframe(&self) {
         let Some(cmd) = self.commands() else { return };
-        if !matches!(cmd, SessionCommands::Evui(_) | SessionCommands::CarPlay(_)) {
+        if !matches!(
+            cmd,
+            SessionCommands::Evui(_) | SessionCommands::CarPlay(_) | SessionCommands::AndroidAuto(_)
+        ) {
             return;
         }
         let mut last = self.last_keyframe_request.lock().unwrap();
@@ -139,6 +154,7 @@ impl Router {
             match cmd {
                 SessionCommands::Evui(tx) => drop(tx.try_send(EvuiClientCommand::RequestKeyFrame)),
                 SessionCommands::CarPlay(tx) => drop(tx.try_send(CarPlaySessionCommand::RequestKeyFrame)),
+                SessionCommands::AndroidAuto(tx) => drop(tx.try_send(AndroidAutoCommand::RequestKeyFrame)),
                 SessionCommands::CarLife(_) => {}
             }
         }
@@ -149,6 +165,7 @@ impl Router {
             Some(SessionCommands::Evui(tx)) => drop(tx.try_send(EvuiClientCommand::Disconnect)),
             Some(SessionCommands::CarLife(tx)) => drop(tx.try_send(CarLifeInputCommand::Disconnect)),
             Some(SessionCommands::CarPlay(tx)) => drop(tx.try_send(CarPlaySessionCommand::Disconnect)),
+            Some(SessionCommands::AndroidAuto(tx)) => drop(tx.try_send(AndroidAutoCommand::Disconnect)),
             None => {}
         }
     }
@@ -200,6 +217,8 @@ pub enum SessionEvent {
     PeerName(String),
     /// Live CarPlay iAP2 Route Guidance turn-by-turn navigation snapshot (`None` when idle).
     RouteGuidance(Option<RouteGuidanceSnapshot>),
+    /// Live CarPlay iAP2 Now Playing media metadata snapshot (`None` when stopped).
+    NowPlaying(Option<NowPlayingSnapshot>),
     Ended(SessionEnd),
 }
 
@@ -289,6 +308,12 @@ impl ProjectionSink for SessionSink {
         }
     }
 
+    fn on_now_playing(&self, _protocol: ProtocolKind, now_playing: Option<NowPlayingSnapshot>) {
+        if self.router.is_active(self.id) {
+            let _ = self.events.send((self.id, SessionEvent::NowPlaying(now_playing)));
+        }
+    }
+
     fn on_audio_duck(&self, _protocol: ProtocolKind, gain_pct: u8, ramp_ms: u16) {
         if self.router.is_active(self.id) && self.cabin_audio_live.load(Ordering::Acquire) {
             let _ = self.events.send((self.id, SessionEvent::AudioDuck { gain_pct, ramp_ms }));
@@ -304,7 +329,10 @@ impl ProjectionSink for SessionSink {
     fn on_video_config(&self, config: VideoStreamConfig) {
         tracing::info!(id = self.id, codec = %config.rfc6381_codec, w = config.width, h = config.height, fps = config.fps, "video format");
         if self.router.is_active(self.id) {
-            self.fanout.can_ask_for_pictures(matches!(config.protocol, ProtocolKind::Evui | ProtocolKind::CarPlay));
+            self.fanout.can_ask_for_pictures(matches!(
+                config.protocol,
+                ProtocolKind::Evui | ProtocolKind::CarPlay | ProtocolKind::AndroidAuto
+            ));
             self.fanout.publish(PacketKind::Config, encode_video_config_ipc(&config));
         }
     }

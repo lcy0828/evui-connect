@@ -10,19 +10,21 @@ mod views;
 use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::ops::RangeInclusive;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
-use evui_carlife::{CarLifeError, CarLifeFormat, run_wireless_carlife_session};
+use evui_android_auto::{AndroidAutoError, AndroidAutoSessionConfig, run_android_auto_session};
+use evui_carlife::{CarLifeError, CarLifeFormat, run_wireless_carlife_session_with_cmd};
 use evui_carplay::airplay_info::EnhancedCarPlayDisplaySpec;
 use evui_carplay::crypto::AccessoryIdentity;
-use evui_carplay::mfi::MfiAuthenticator;
 use evui_carplay::pairing::PairingStore;
 use evui_carplay::rtsp::{CarPlayRtspOptions, CarPlaySessionCommand, run_carplay_rtsp_session_with_options};
+use evui_carplay::vehicle_telemetry::CarPlayGpsMode;
 use evui_media_bus::{
-    HeadunitViewportLayout, LinkHealth, PhoneCallState, ProtocolKind, RouteGuidanceSnapshot,
-    SessionLifecycle, VehicleGear, VehicleStateSnapshot, VehicleTelemetry,
+    HeadunitViewportLayout, LinkHealth, NowPlayingSnapshot, PhoneCallState, ProtocolKind,
+    RouteGuidanceSnapshot, SessionLifecycle, VehicleGear, VehicleStateSnapshot, VehicleTelemetry,
 };
 use evui_proto::{
     EvuiClientCommand, EvuiProtoError, EvuiSessionConfig, EvuiSessionEnd, now_epoch_ms,
@@ -34,11 +36,15 @@ use tokio::task::AbortHandle;
 use tokio::time::Instant;
 
 use crate::AudioRoutingPolicy;
-use crate::carplay_bt::{CarPlayBtControl, CarPlayBtStatus};
+use crate::carplay_bt::{AaBtStatus, CarPlayBtControl, CarPlayBtStatus};
+use crate::diagnostics::LogRingBuffer;
+use crate::error_report::ErrorReporter;
 use crate::evuios_feed::WheelControlState;
 use crate::fanout::{ClientEvent, Fanout};
 use crate::keyboard::{Key, Keyboard, KeyboardView, Stage};
 use crate::link_scan::{FoundPhone, Scan};
+use crate::mfi_manager::SharedMfi;
+use crate::mfi_upload::MfiUploadHandle;
 use crate::session::{Router, SessionCommands, SessionEnd, SessionEvent, SessionId, SessionSink};
 use crate::softap::{HotspotControl, HotspotStatus};
 use crate::status::{Request, RequestFile, StatusFile};
@@ -111,17 +117,31 @@ pub struct HubConfig {
     pub pause_native_media: Option<mpsc::UnboundedSender<()>>,
     pub carplay_identity: AccessoryIdentity,
     pub carplay_pairings: PairingStore,
-    pub carplay_mfi: Option<Arc<dyn MfiAuthenticator>>,
+    pub carplay_mfi: SharedMfi,
     pub carplay_bt_mac: watch::Receiver<Option<String>>,
     pub carplay_bt_status: watch::Receiver<CarPlayBtStatus>,
+    pub aa_bt_status: watch::Receiver<AaBtStatus>,
     pub carplay_bt_control: mpsc::UnboundedSender<CarPlayBtControl>,
     pub carplay_enabled: watch::Sender<bool>,
+    pub android_auto_enabled: watch::Sender<bool>,
+    pub carplay_no_auto_macs: watch::Sender<HashSet<String>>,
     pub carplay_airplay_active: Arc<AtomicBool>,
+    pub android_auto_active: Arc<AtomicBool>,
+    pub android_auto_port: u16,
+    pub android_auto_cert_dir: Option<PathBuf>,
     pub carplay_port_range: Option<RangeInclusive<u16>>,
     pub audio_policy: AudioRoutingPolicy,
     pub status_file: Option<StatusFile>,
     /// Taps on the EvuiOS page; without it there is no page.
     pub requests: Option<RequestFile>,
+    /// Directory where `files.write` / `files.read` live (`diagnostics.txt` export target).
+    pub upload_dir: PathBuf,
+    /// Runtime directory (`$EVUIOS_RUNTIME_DIR`) for reading bounded `presenter-errors.log`.
+    pub runtime_dir: Option<PathBuf>,
+    /// Bounded in-memory tracing log ring buffer for one-click sanitized diagnostics export.
+    pub diagnostics_ring: LogRingBuffer,
+    /// Automatic & on-demand sanitized crash/error reporter to the EVUI backend.
+    pub error_reporter: ErrorReporter,
     /// Optional steering-wheel state sync to EvuiOS (voice capture, call state, nav prompt volume).
     pub wheel_state: Option<watch::Sender<WheelControlState>>,
 }
@@ -199,8 +219,12 @@ pub struct Hub {
 
     vehicle: VehicleStateSnapshot,
     telemetry_tx: watch::Sender<VehicleTelemetry>,
+    carplay_gps_mode: watch::Sender<CarPlayGpsMode>,
     phone_state: PhoneCallState,
     guidance: Option<RouteGuidanceSnapshot>,
+    now_playing: Option<NowPlayingSnapshot>,
+    diagnostics_exported_ms: Option<u64>,
+    diagnostics_error: Option<String>,
     prompt_until: Option<Instant>,
     cabin_audio_live: Arc<AtomicBool>,
     last_native_pause_at: Option<Instant>,
@@ -241,6 +265,7 @@ pub struct Hub {
     overlay_hits: Vec<(tiny_skia::Rect, UiAction)>,
     edge_hits: Vec<(tiny_skia::Rect, UiAction)>,
     keyboard_hits: Vec<(tiny_skia::Rect, UiAction)>,
+    mfi_upload: Option<MfiUploadHandle>,
 }
 
 impl Hub {
@@ -253,8 +278,12 @@ impl Hub {
     ) -> Self {
         let (session_tx, session_rx) = mpsc::unbounded_channel();
         let (telemetry_tx, _) = watch::channel(VehicleTelemetry::default());
+        let (carplay_gps_mode, _) = watch::channel(store.carplay_gps_mode());
         let has_page = cfg.requests.is_some();
         cfg.carplay_enabled.send_replace(store.projection_mode().allows_carplay());
+        cfg.android_auto_enabled
+            .send_replace(store.projection_mode().allows_android_auto());
+        cfg.carplay_no_auto_macs.send_replace(store.carplay_no_auto_macs());
         if store.auto_hotspot()
             && let Some(tx) = &cfg.hotspot_control
         {
@@ -283,8 +312,12 @@ impl Hub {
             failure: None,
             vehicle: decide(None, HeadunitViewportLayout::FullWidth),
             telemetry_tx,
+            carplay_gps_mode,
             phone_state: PhoneCallState::None,
             guidance: None,
+            now_playing: None,
+            diagnostics_exported_ms: None,
+            diagnostics_error: None,
             prompt_until: None,
             cabin_audio_live: Arc::new(AtomicBool::new(initial_cabin)),
             last_native_pause_at: None,
@@ -316,6 +349,7 @@ impl Hub {
             overlay_hits: Vec::new(),
             edge_hits: Vec::new(),
             keyboard_hits: Vec::new(),
+            mfi_upload: None,
         }
     }
 
@@ -324,11 +358,15 @@ impl Hub {
         mut phones: mpsc::Receiver<Scan>,
         mut clients: mpsc::UnboundedReceiver<ClientEvent>,
         mut carplay: mpsc::Receiver<(TcpStream, SocketAddr)>,
+        mut android_auto: mpsc::Receiver<(TcpStream, SocketAddr)>,
     ) {
         let mut sessions = self.session_rx.take().expect("run is called once");
         let mut hotspot = self.cfg.hotspot.clone();
         let mut hotspot_share = self.cfg.hotspot_share_cellular.clone();
         let mut bt_status = self.cfg.carplay_bt_status.clone();
+        let mut aa_bt_status = self.cfg.aa_bt_status.clone();
+        let mut mfi_status = self.cfg.carplay_mfi.subscribe();
+        let mut error_status = self.cfg.error_reporter.subscribe();
         let mut car = self.cfg.car.clone();
         let (mut req_rx, mut page_open_rx) = match self.cfg.requests.take() {
             Some(rf) => {
@@ -356,6 +394,7 @@ impl Hub {
                 Some((id, ev)) = sessions.recv() => self.on_session(id, ev),
                 Some(found) = phones.recv() => self.on_phones(found),
                 Some((sock, peer)) = carplay.recv() => self.on_carplay(sock, peer),
+                Some((sock, peer)) = android_auto.recv() => self.on_android_auto(sock, peer),
                 Some(req) = async {
                     match &mut req_rx {
                         Some(rx) => rx.recv().await,
@@ -375,6 +414,21 @@ impl Hub {
                 Ok(()) = hotspot.changed() => {}
                 Ok(()) = hotspot_share.changed() => {}
                 Ok(()) = bt_status.changed() => {}
+                Ok(()) = aa_bt_status.changed() => {}
+                Ok(()) = mfi_status.changed() => {
+                    let mfi_now = mfi_status.borrow_and_update().clone();
+                    if !mfi_now.notice_error && mfi_now.custom_installed {
+                        if self.mfi_upload.as_ref().is_some_and(MfiUploadHandle::is_finished) {
+                            self.mfi_upload = None;
+                        }
+                        if !mfi_now.chip_available {
+                            let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectNow);
+                        }
+                    }
+                }
+                Ok(()) = error_status.changed() => {
+                    let _ = error_status.borrow_and_update();
+                }
                 Ok(()) = car.changed() => self.apply_car(),
                 _ = tick.tick() => self.on_tick(),
                 () = tokio::time::sleep_until(typing_due.unwrap_or_else(Instant::now)), if typing_due.is_some() => self.on_typing_due(),
@@ -426,6 +480,9 @@ impl Hub {
         if self.prompt_until.take_if(|t| now >= *t).is_some() {
             self.sync_wheel_state();
         }
+        if self.mfi_upload.as_ref().is_some_and(MfiUploadHandle::is_expired_or_finished) {
+            self.mfi_upload = None;
+        }
         if self.active.is_none() {
             let last_seen = &self.last_seen;
             let gone = |id: &String| last_seen.get(id).is_none_or(|t| now - *t > PHONE_LEFT_AFTER);
@@ -476,6 +533,8 @@ impl Hub {
         self.next_id += 1;
         self.failure = None;
         self.held_back.remove(&phone.device_id);
+        let cabin_audio = self.effective_audio_policy() == AudioRoutingPolicy::CabinPipeWire;
+        self.cabin_audio_live.store(cabin_audio, Ordering::Release);
         let sink = Arc::new(SessionSink {
             id,
             router: self.router.clone(),
@@ -500,9 +559,10 @@ impl Hub {
             ProtocolKind::CarLife => {
                 let (tx, rx) = mpsc::channel(256);
                 self.router.activate(id, SessionCommands::CarLife(tx));
+                let preconnected = phone.take_preconnected_cmd();
                 tokio::spawn(async move {
-                    let fmt = CarLifeFormat { width: viewport.0, height: viewport.1, fps: 60 };
-                    let end = match run_wireless_carlife_session(IpAddr::V4(ip), fmt, sink, rx).await {
+                    let fmt = CarLifeFormat::for_headunit_viewport(viewport.0, viewport.1, 60);
+                    let end = match run_wireless_carlife_session_with_cmd(IpAddr::V4(ip), fmt, sink, rx, preconnected).await {
                         Ok(()) => SessionEnd::LocalRequest,
                         Err(CarLifeError::Incompatible(why)) => SessionEnd::Unsupported(why.to_owned()),
                         Err(e) => SessionEnd::LinkLost(e.to_string()),
@@ -568,7 +628,7 @@ impl Hub {
         self.failure = None;
         self.cfg.carplay_airplay_active.store(true, Ordering::Release);
         let (tx, rx) = mpsc::channel(256);
-        let _ = tx.try_send(CarPlaySessionCommand::SetDarkMode(self.vehicle.dark_mode));
+        let _ = tx.try_send(CarPlaySessionCommand::SetDarkMode(self.effective_dark_mode()));
         self.router.activate(id, SessionCommands::CarPlay(tx));
         let audio_policy = self.effective_audio_policy();
         let cabin_audio = audio_policy == AudioRoutingPolicy::CabinPipeWire;
@@ -592,6 +652,8 @@ impl Hub {
             bt_mac: self.cfg.carplay_bt_mac.borrow().clone(),
             width_mm,
             height_mm,
+            fps: self.store.carplay_fps(),
+            supports_hevc: self.store.carplay_hevc(),
             bluetooth_audio_passthrough: !cabin_audio,
             supports_microphone: cabin_audio,
             right_hand_drive,
@@ -601,10 +663,11 @@ impl Hub {
         };
         let options = CarPlayRtspOptions {
             pairings: self.cfg.carplay_pairings.clone(),
-            mfi: self.cfg.carplay_mfi.clone(),
+            mfi: self.cfg.carplay_mfi.current(),
             port_range: self.cfg.carplay_port_range.clone(),
             require_paired_controller: true,
             telemetry: Some(self.telemetry_tx.subscribe()),
+            gps_mode: Some(self.carplay_gps_mode.subscribe()),
         };
         let identity = self.cfg.carplay_identity.clone();
         let local = sock.local_addr().map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |a| a.ip());
@@ -637,6 +700,93 @@ impl Hub {
             signal_port: 0,
             casting_enabled: true,
             clock_offset_ms: 0,
+            preconnected_cmd: Default::default(),
+        };
+        self.active = Some(Active {
+            id,
+            phone,
+            phase: Phase::Connecting,
+            since: Instant::now(),
+            trouble: None,
+            picture_since_ms: None,
+            task: task.abort_handle(),
+            was_playing: false,
+            muted: false,
+            link: LinkHealth::Good,
+        });
+        let _ = self.busy.send(true);
+        self.sync_wheel_state();
+    }
+
+    fn on_android_auto(&mut self, sock: TcpStream, peer: SocketAddr) {
+        if !self.store.projection_mode().allows_android_auto() {
+            tracing::info!(%peer, mode = self.store.projection_mode().as_str(), "Android Auto paused by selected projection mode");
+            return;
+        }
+        if self.active.is_some() {
+            tracing::warn!(%peer, "another session is running; Android Auto connection refused");
+            return;
+        }
+        let id = self.next_id;
+        self.next_id += 1;
+        self.failure = None;
+        self.cfg.android_auto_active.store(true, Ordering::Release);
+        let (tx, rx) = mpsc::channel(256);
+        self.router.activate(id, SessionCommands::AndroidAuto(tx));
+        let cabin_audio = self.effective_audio_policy() == AudioRoutingPolicy::CabinPipeWire;
+        self.cabin_audio_live.store(cabin_audio, Ordering::Release);
+        let sink = Arc::new(SessionSink {
+            id,
+            router: self.router.clone(),
+            fanout: self.fanout.clone(),
+            events: self.session_tx.clone(),
+            cabin_audio_live: self.cabin_audio_live.clone(),
+            showed_picture: AtomicBool::new(false),
+            last_prompt_notify_ms: AtomicU64::new(0),
+            last_media_notify_ms: AtomicU64::new(0),
+        });
+        let right_hand_drive = self.cfg.car.borrow().as_ref().is_some_and(|r| r.right_hand_drive);
+        let aa_cfg = AndroidAutoSessionConfig {
+            head_unit_name: "EVUI Tesla".to_owned(),
+            serial: self.store.client_id().to_owned(),
+            right_hand_drive,
+            initial_dark_mode: self.vehicle.dark_mode,
+            cabin_audio,
+            bt_mac: self.cfg.carplay_bt_mac.borrow().clone(),
+            cert_dir: self.cfg.android_auto_cert_dir.clone(),
+            telemetry: Some(self.telemetry_tx.subscribe()),
+        };
+        let events = self.session_tx.clone();
+        let aa_flag = self.cfg.android_auto_active.clone();
+        let task = tokio::spawn(async move {
+            let end = match run_android_auto_session(sock, aa_cfg, sink, rx).await {
+                Ok(()) => SessionEnd::LocalRequest,
+                Err(AndroidAutoError::ShutdownByPhone) => SessionEnd::EndedByPhone,
+                Err(e) => SessionEnd::LinkLost(e.to_string()),
+            };
+            aa_flag.store(false, Ordering::Release);
+            let _ = events.send((id, SessionEvent::Ended(end)));
+        });
+        let initial_name = self
+            .cfg
+            .aa_bt_status
+            .borrow()
+            .connected_phone
+            .clone()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Android Auto".to_owned());
+        let phone = FoundPhone {
+            ip: match peer.ip() {
+                IpAddr::V4(ip) => ip,
+                IpAddr::V6(_) => Ipv4Addr::UNSPECIFIED,
+            },
+            protocol: ProtocolKind::AndroidAuto,
+            device_id: format!("aa-{}", peer.ip()),
+            name: initial_name,
+            signal_port: 0,
+            casting_enabled: true,
+            clock_offset_ms: 0,
+            preconnected_cmd: Default::default(),
         };
         self.active = Some(Active {
             id,
@@ -757,6 +907,9 @@ impl Hub {
             SessionEvent::RouteGuidance(guidance) => {
                 self.guidance = guidance;
             }
+            SessionEvent::NowPlaying(now_playing) => {
+                self.now_playing = now_playing;
+            }
             SessionEvent::Ended(end) => self.on_ended(end),
         }
     }
@@ -787,8 +940,19 @@ impl Hub {
                 }
                 give_up(self, if trust_revoked { Trouble::Forgotten } else { Trouble::from_phone(&reason) });
             }
-            SessionEnd::Unsupported(_) => give_up(self, Trouble::CarLifeUnsupported),
-            SessionEnd::LinkLost(_) => {
+            SessionEnd::Unsupported(why) => {
+                let status_snap = self.app_status();
+                self.cfg.error_reporter.report_runtime_error(
+                    "session_unsupported",
+                    "carlife",
+                    "unsupported",
+                    "carlife",
+                    &why,
+                    Some(&status_snap),
+                );
+                give_up(self, Trouble::CarLifeUnsupported);
+            }
+            SessionEnd::LinkLost(why) => {
                 if let Some(trouble) = active.trouble.filter(Trouble::ended_casting) {
                     // Started again on the phone, it connects by itself: that is what the driver wants then. The last
                     // scan is older than this and still lists it as ready.
@@ -808,20 +972,56 @@ impl Hub {
                     .get(&device_id)
                     .map_or((0, false), |r| (r.attempts, r.had_picture));
                 let had_picture = had_picture || active.was_playing;
+                let proto = match active.phone.protocol {
+                    ProtocolKind::CarPlay => "carplay",
+                    ProtocolKind::AndroidAuto => "android_auto",
+                    ProtocolKind::Evui => "evui",
+                    ProtocolKind::CarLife => "carlife",
+                };
+                // Inbound protocols (CarPlay / Android Auto) are re-initiated by the phone rather than
+                // `self.retries`, so report handshake failures before first picture right away (15-min deduped).
+                if !had_picture
+                    && matches!(active.phone.protocol, ProtocolKind::CarPlay | ProtocolKind::AndroidAuto)
+                {
+                    let status_snap = self.app_status();
+                    self.cfg.error_reporter.report_runtime_error(
+                        "session_handshake_failed",
+                        proto,
+                        "handshake_failed",
+                        proto,
+                        &why,
+                        Some(&status_snap),
+                    );
+                }
                 match RETRY_DELAYS.get(attempts) {
                     Some(delay) => {
                         let at = Instant::now() + *delay;
                         self.retries.insert(device_id, Retry { attempts: attempts + 1, had_picture, at });
                     }
-                    None if had_picture => give_up(self, Trouble::Lost),
-                    None => give_up(
-                        self,
-                        Trouble::Silent(match active.phone.protocol {
-                            ProtocolKind::Evui => Some("EVUI"),
-                            ProtocolKind::CarLife => Some("CarLife"),
-                            ProtocolKind::CarPlay => None,
-                        }),
-                    ),
+                    None => {
+                        let status_snap = self.app_status();
+                        self.cfg.error_reporter.report_runtime_error(
+                            "session_link_lost",
+                            proto,
+                            if had_picture { "dropped_after_stream" } else { "handshake_failed" },
+                            proto,
+                            &why,
+                            Some(&status_snap),
+                        );
+                        if had_picture {
+                            give_up(self, Trouble::Lost);
+                        } else {
+                            give_up(
+                                self,
+                                Trouble::Silent(match active.phone.protocol {
+                                    ProtocolKind::Evui => Some("EVUI"),
+                                    ProtocolKind::CarLife => Some("CarLife"),
+                                    ProtocolKind::AndroidAuto => Some("Android Auto"),
+                                    ProtocolKind::CarPlay => None,
+                                }),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -844,6 +1044,7 @@ impl Hub {
 
     fn release_session(&mut self) {
         self.cfg.carplay_airplay_active.store(false, Ordering::Release);
+        self.cfg.android_auto_active.store(false, Ordering::Release);
         self.router.deactivate();
         self.fanout.stop_audio();
         self.fanout.clear_video();
@@ -852,6 +1053,7 @@ impl Hub {
         self.hint_until = None;
         self.phone_state = PhoneCallState::None;
         self.guidance = None;
+        self.now_playing = None;
         self.prompt_until = None;
         self.close_keyboard();
         let _ = self.busy.send(false);
@@ -860,10 +1062,7 @@ impl Hub {
 
     /// Ends the session now, even if the phone no longer answers.
     fn disconnect(&mut self) {
-        let was_carplay = self
-            .active
-            .as_ref()
-            .is_some_and(|a| a.phone.protocol == ProtocolKind::CarPlay);
+        let active_proto = self.active.as_ref().map(|a| a.phone.protocol);
         self.router.disconnect();
         if let Some(active) = &self.active {
             let task = active.task.clone();
@@ -873,8 +1072,10 @@ impl Hub {
             });
             self.on_ended(SessionEnd::LocalRequest);
         }
-        if was_carplay {
+        if active_proto == Some(ProtocolKind::CarPlay) {
             let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::HoldBack);
+        } else if active_proto == Some(ProtocolKind::AndroidAuto) {
+            let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::HoldBackAndroidAuto);
         }
     }
 }

@@ -17,6 +17,7 @@ pub enum ProtocolKind {
     Evui,
     CarPlay,
     CarLife,
+    AndroidAuto,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -203,6 +204,20 @@ pub struct GuidanceLane {
     pub angles: Vec<i16>,
     /// `0` = not recommended, `1` = usable, `2` = preferred.
     pub status: u8,
+}
+
+/// Live media playback metadata reported by CarPlay iAP2 `NowPlayingUpdates (0x5001)` (or other protocols).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NowPlayingSnapshot {
+    pub active: bool,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    pub album: Option<String>,
+    pub app_name: Option<String>,
+    pub playing: bool,
+    pub duration_ms: Option<u32>,
+    pub elapsed_ms: Option<u32>,
+    pub updated_at_ms: u64,
 }
 
 /// Live turn-by-turn navigation guidance reported by Apple Maps / AMap / Baidu Maps over CarPlay iAP2 (`0x5201..0x5204`).
@@ -403,6 +418,8 @@ pub trait ProjectionSink: Send + Sync {
     fn on_peer_name(&self, _protocol: ProtocolKind, _name: String) {}
     /// CarPlay iAP2 Route Guidance turn-by-turn update (`0x5201..0x5204`); `None` clears active guidance.
     fn on_route_guidance(&self, _protocol: ProtocolKind, _guidance: Option<RouteGuidanceSnapshot>) {}
+    /// CarPlay iAP2 Now Playing media metadata update (`0x5001`); `None` clears active playback info.
+    fn on_now_playing(&self, _protocol: ProtocolKind, _now_playing: Option<NowPlayingSnapshot>) {}
     /// CarPlay `duckAudio` / `unduckAudio` media gain attenuation (`gain_pct` in `5..=100`, ramp in ms).
     fn on_audio_duck(&self, _protocol: ProtocolKind, _gain_pct: u8, _ramp_ms: u16) {}
     /// RTSP `FLUSH` — clear queued media audio buffers immediately (e.g. track seek/skip).

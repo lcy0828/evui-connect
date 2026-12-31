@@ -23,6 +23,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
+pub const PORT_DISCOVERY_UDP: u16 = 7999;
 pub const PORT_COMMAND: u16 = 7240;
 pub const PORT_VIDEO: u16 = 8240;
 pub const PORT_TOUCH: u16 = 9340;
@@ -36,11 +37,19 @@ pub const MAX_CARLIFE_AUDIO_BYTES: usize = 512 * 1024;
 
 const MSG_VERSION: u32 = 0x0001_8001;
 const MSG_VERSION_MATCH: u32 = 0x0001_0002;
+const MSG_HU_INFO: u32 = 0x0001_8003;
+const MSG_MD_INFO: u32 = 0x0001_0004;
 const MSG_VIDEO_INIT: u32 = 0x0001_8007;
 const MSG_VIDEO_READY: u32 = 0x0001_0008;
 const MSG_VIDEO_START: u32 = 0x0001_8009;
+const MSG_GO_TO_FOREGROUND: u32 = 0x0001_8025;
+const MSG_MD_AUTHEN_RESPONSE: u32 = 0x0001_0049;
+const MSG_HU_AUTHEN_RESULT: u32 = 0x0001_804A;
 const MSG_AUTH_RESULT: u32 = 0x0001_004B;
+const MSG_FEATURE_CONFIG_REQUEST: u32 = 0x0001_0051;
+const MSG_FEATURE_CONFIG_RESPONSE: u32 = 0x0001_8052;
 const MSG_VIDEO_FRAME: u32 = 0x0002_0001;
+const MSG_VIDEO_HEARTBEAT: u32 = 0x0002_0002;
 const MSG_MEDIA_INIT: u32 = 0x0003_0001;
 const MSG_MEDIA_DATA: u32 = 0x0003_0006;
 const MSG_TTS_INIT: u32 = 0x0004_0001;
@@ -48,11 +57,34 @@ const MSG_TTS_DATA: u32 = 0x0004_0003;
 const MSG_TOUCH_ACTION: u32 = 0x0006_8001;
 const MSG_HARD_KEY: u32 = 0x0006_8008;
 
+/// Returns true if a UDP `:7999` broadcast packet is a Wireless CarLife / CarWith discovery beacon
+/// (standard payload is ASCII `"CarlifeHost"`).
+pub fn is_carlife_discovery_beacon(packet: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"carlife";
+    packet.len() >= NEEDLE.len()
+        && packet.len() <= 512
+        && packet.windows(NEEDLE.len()).any(|w| w.eq_ignore_ascii_case(NEEDLE))
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CarLifeFormat {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+}
+
+impl CarLifeFormat {
+    /// Selects a 16-macroblock-aligned 16:9 H.264 encoder resolution safe for Android hardware
+    /// `MediaCodec` (`c2.qti.avc.encoder`) in both Baidu CarLife and Xiaomi `com.baidu.carlife.xiaomi`.
+    /// Non-16-aligned widths such as `1180` (`RightSplit`) or `1730` (`SideCluster`) cause Qualcomm
+    /// AVC encoders inside CarLife to fail silently after `VIDEO_READY`.
+    pub const fn for_headunit_viewport(viewport_w: u32, _viewport_h: u32, fps: u32) -> Self {
+        if viewport_w <= 1360 {
+            Self { width: 1280, height: 720, fps }
+        } else {
+            Self { width: 1920, height: 1080, fps }
+        }
+    }
 }
 
 #[derive(Debug, Error)]
@@ -114,6 +146,147 @@ pub fn encode_varint_message(msg_type: u32, fields: &[u32]) -> Bytes {
     out.put_u32(msg_type);
     out.put_slice(&body);
     out.freeze()
+}
+
+fn put_pb_varint(buf: &mut BytesMut, mut n: u64) {
+    while n >= 128 {
+        buf.put_u8(((n & 0x7F) as u8) | 0x80);
+        n >>= 7;
+    }
+    buf.put_u8(n as u8);
+}
+
+fn put_pb_string(buf: &mut BytesMut, field_num: u32, val: &str) {
+    if val.is_empty() {
+        return;
+    }
+    put_pb_varint(buf, u64::from((field_num << 3) | 2));
+    put_pb_varint(buf, val.len() as u64);
+    buf.put_slice(val.as_bytes());
+}
+
+/// Encode `MSG_CMD_HU_INFO` (`0x00018003`, `CarlifeDeviceInfo`) expected by wireless CarLife / CarWith clients.
+pub fn encode_hu_info_message(display: &str) -> Bytes {
+    let mut body = BytesMut::with_capacity(160);
+    put_pb_string(&mut body, 1, "Linux");          // os
+    put_pb_string(&mut body, 2, "Tesla");          // board
+    put_pb_string(&mut body, 3, "1.0");            // bootloader
+    put_pb_string(&mut body, 4, "EVUI");           // brand
+    put_pb_string(&mut body, 5, "x86_64");         // cpu_abi
+    put_pb_string(&mut body, 7, "EvuiOS");         // device
+    put_pb_string(&mut body, 8, display);          // display
+    put_pb_string(&mut body, 10, "amd");           // hardware
+    put_pb_string(&mut body, 13, "EVUI");          // manufacturer
+    put_pb_string(&mut body, 14, "EVUI Connect");  // model
+    put_pb_string(&mut body, 15, "evui_connect");  // product
+    put_pb_string(&mut body, 19, "12");            // release
+    put_pb_string(&mut body, 20, "31");            // sdk
+    put_pb_varint(&mut body, 21 << 3);             // sdk_int = 31
+    put_pb_varint(&mut body, 31);
+
+    let mut out = BytesMut::with_capacity(8 + body.len());
+    out.put_u16(body.len() as u16);
+    out.put_u16(0);
+    out.put_u32(MSG_HU_INFO);
+    out.put_slice(&body);
+    out.freeze()
+}
+
+/// Extract human-readable phone display name (`btname`, or `brand + model`) from `MSG_CMD_MD_INFO` (`0x00010004`).
+pub fn decode_md_peer_name(bytes: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    let read_varint = |pos: &mut usize| -> Option<u64> {
+        let mut val = 0u64;
+        for shift in (0..=63).step_by(7) {
+            let b = *bytes.get(*pos)?;
+            *pos += 1;
+            if shift == 63 && b > 1 {
+                return None;
+            }
+            val |= u64::from(b & 0x7F) << shift;
+            if b < 0x80 {
+                return Some(val);
+            }
+        }
+        None
+    };
+
+    let mut brand = String::new();
+    let mut manufacturer = String::new();
+    let mut model = String::new();
+    let mut btname = String::new();
+
+    while pos < bytes.len() {
+        let tag = read_varint(&mut pos)?;
+        let field_num = (tag >> 3) as u32;
+        match tag & 7 {
+            0 => {
+                read_varint(&mut pos)?;
+            }
+            1 => {
+                pos = pos.checked_add(8)?;
+                if pos > bytes.len() {
+                    return None;
+                }
+            }
+            2 => {
+                let len = usize::try_from(read_varint(&mut pos)?).ok()?;
+                let end = pos.checked_add(len)?;
+                let slice = bytes.get(pos..end)?;
+                pos = end;
+                if matches!(field_num, 4 | 13 | 14 | 24)
+                    && let Ok(s) = std::str::from_utf8(slice)
+                {
+                    let clean: String = s.chars().filter(|c| !c.is_control()).take(40).collect();
+                    let trimmed = clean.trim();
+                    if !trimmed.is_empty() {
+                        match field_num {
+                            4 => brand = trimmed.to_owned(),
+                            13 => manufacturer = trimmed.to_owned(),
+                            14 => model = trimmed.to_owned(),
+                            24 => btname = trimmed.to_owned(),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            5 => {
+                pos = pos.checked_add(4)?;
+                if pos > bytes.len() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+
+    if !btname.is_empty() {
+        return Some(btname);
+    }
+    let maker = if !brand.is_empty() { brand } else { manufacturer };
+    match (maker.is_empty(), model.is_empty()) {
+        (true, true) => None,
+        (false, true) => Some(maker),
+        (true, false) => Some(model),
+        (false, false) => {
+            if model.to_ascii_lowercase().starts_with(&maker.to_ascii_lowercase()) {
+                Some(model)
+            } else {
+                Some(format!("{maker} {model}"))
+            }
+        }
+    }
+}
+
+/// Generates automatic HU replies for wireless CarLife control packets (`MD_AUTHEN_RESPONSE`,
+/// `FEATURE_CONFIG_REQUEST`, `VIDEO_HEARTBEAT`).
+fn auto_command_reply(msg_type: u32) -> Option<Bytes> {
+    match msg_type {
+        MSG_MD_AUTHEN_RESPONSE => Some(encode_varint_message(MSG_HU_AUTHEN_RESULT, &[1])),
+        MSG_FEATURE_CONFIG_REQUEST => Some(encode_varint_message(MSG_FEATURE_CONFIG_RESPONSE, &[])),
+        MSG_VIDEO_HEARTBEAT => Some(encode_varint_message(MSG_VIDEO_HEARTBEAT, &[])),
+        _ => None,
+    }
 }
 
 /// Parse the first three protobuf varint fields with bounded skips for unknown fields.
@@ -205,10 +378,24 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    let (fmt, _) = negotiate_carlife_2_0_with_peer(reader, writer, requested).await?;
+    Ok(fmt)
+}
+
+pub async fn negotiate_carlife_2_0_with_peer<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    requested: CarLifeFormat,
+) -> Result<(CarLifeFormat, Option<String>), CarLifeError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     writer.write_all(&encode_varint_message(MSG_VERSION, &[2, 0])).await?;
     writer.flush().await?;
 
     let mut matched = false;
+    let mut peer_name: Option<String> = None;
     loop {
         let (msg_type, payload) = read_command_packet(reader).await?;
         match msg_type {
@@ -217,6 +404,8 @@ where
                     return Err(CarLifeError::Incompatible("phone rejected CarLife 2.0 version"));
                 }
                 if !matched {
+                    let display = format!("{}x{}", requested.width, requested.height);
+                    writer.write_all(&encode_hu_info_message(&display)).await?;
                     let init = encode_varint_message(
                         MSG_VIDEO_INIT,
                         &[requested.width, requested.height, requested.fps],
@@ -224,6 +413,11 @@ where
                     writer.write_all(&init).await?;
                     writer.flush().await?;
                     matched = true;
+                }
+            }
+            MSG_MD_INFO => {
+                if let Some(name) = decode_md_peer_name(&payload) {
+                    peer_name = Some(name);
                 }
             }
             MSG_VIDEO_READY => {
@@ -239,9 +433,14 @@ where
                 {
                     return Err(CarLifeError::Incompatible("invalid negotiated video format"));
                 }
-                return Ok(CarLifeFormat { width, height, fps });
+                return Ok((CarLifeFormat { width, height, fps }, peer_name));
             }
-            _ => {}
+            other => {
+                if let Some(reply) = auto_command_reply(other) {
+                    writer.write_all(&reply).await?;
+                    writer.flush().await?;
+                }
+            }
         }
     }
 }
@@ -391,43 +590,89 @@ pub async fn run_wireless_carlife_session(
     phone_ip: IpAddr,
     requested: CarLifeFormat,
     sink: Arc<dyn ProjectionSink>,
+    input_rx: mpsc::Receiver<CarLifeInputCommand>,
+) -> Result<(), CarLifeError> {
+    run_wireless_carlife_session_with_cmd(phone_ip, requested, sink, input_rx, None).await
+}
+
+/// Same as [`run_wireless_carlife_session`], optionally reusing a pre-connected `:7240` command socket
+/// so TCP fallback discovery never opens-and-drops `:7240` before the real handshake begins.
+pub async fn run_wireless_carlife_session_with_cmd(
+    phone_ip: IpAddr,
+    requested: CarLifeFormat,
+    sink: Arc<dyn ProjectionSink>,
     mut input_rx: mpsc::Receiver<CarLifeInputCommand>,
+    preconnected_cmd: Option<TcpStream>,
 ) -> Result<(), CarLifeError> {
     sink.on_lifecycle(ProtocolKind::CarLife, SessionLifecycle::Connecting);
-    let deadline = Instant::now() + Duration::from_secs(8);
+    let deadline = Instant::now() + Duration::from_secs(10);
 
-    let cmd_stream = connect_channel_with_retry(phone_ip, PORT_COMMAND, deadline).await?;
-    let mut video_stream = connect_channel_with_retry(phone_ip, PORT_VIDEO, deadline).await?;
-    let mut touch_stream = connect_channel_with_retry(phone_ip, PORT_TOUCH, deadline).await?;
-
-    let started = Instant::now();
-    // Aborted on drop, so every early return also closes the phone's sockets and lets it accept a reconnect.
-    let mut aux_tasks = tokio::task::JoinSet::new();
-    for (port, role) in [
-        (PORT_AUDIO_MEDIA, AudioChannelRole::Media),
-        (PORT_AUDIO_TTS, AudioChannelRole::NavigationTts),
-    ] {
-        let stream = connect_channel_with_retry(phone_ip, port, deadline).await?;
-        let sink_a = sink.clone();
-        aux_tasks.spawn(pump_carlife_audio_channel(stream, role, sink_a, started));
-    }
-    for port in PORTS_DRAIN_ONLY {
-        let mut aux = connect_channel_with_retry(phone_ip, port, deadline).await?;
-        aux_tasks.spawn(async move {
-            let mut trash = [0u8; 8192];
-            while let Ok(n) = aux.read(&mut trash).await {
-                if n == 0 {
-                    break;
-                }
-            }
-        });
-    }
-
+    let cmd_stream = match preconnected_cmd {
+        Some(s) => {
+            let _ = s.set_nodelay(true);
+            s
+        }
+        None => connect_channel_with_retry(phone_ip, PORT_COMMAND, deadline).await?,
+    };
     let (mut cmd_rd, mut cmd_wr) = cmd_stream.into_split();
-    let format = negotiate_carlife_2_0(&mut cmd_rd, &mut cmd_wr, requested).await?;
 
-    // Send VIDEO_START before draining frames
+    // Connect secondary channels (`:8240..:9440`) concurrently with `:7240` protocol negotiation:
+    // some wireless CarLife / CarWith builds only bind `:8240..:9440` after `:7240` receives `MSG_VERSION`,
+    // while others require all 7 sockets connected before answering `VIDEO_READY`.
+    let started = Instant::now();
+    let sink_for_aux = sink.clone();
+    let connect_secondary = async move {
+        let video_stream = connect_channel_with_retry(phone_ip, PORT_VIDEO, deadline).await?;
+        let touch_stream = connect_channel_with_retry(phone_ip, PORT_TOUCH, deadline).await?;
+        let mut aux_tasks = tokio::task::JoinSet::new();
+        for (port, role) in [
+            (PORT_AUDIO_MEDIA, AudioChannelRole::Media),
+            (PORT_AUDIO_TTS, AudioChannelRole::NavigationTts),
+        ] {
+            let stream = connect_channel_with_retry(phone_ip, port, deadline).await?;
+            let sink_a = sink_for_aux.clone();
+            aux_tasks.spawn(pump_carlife_audio_channel(stream, role, sink_a, started));
+        }
+        for port in PORTS_DRAIN_ONLY {
+            let mut aux = connect_channel_with_retry(phone_ip, port, deadline).await?;
+            aux_tasks.spawn(async move {
+                let mut trash = [0u8; 8192];
+                while let Ok(n) = aux.read(&mut trash).await {
+                    if n == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+        Ok::<_, CarLifeError>((video_stream, touch_stream, aux_tasks))
+    };
+
+    let ((mut video_stream, mut touch_stream, mut aux_tasks), (format, initial_peer)) = tokio::try_join!(
+        connect_secondary,
+        async {
+            match tokio::time::timeout(
+                Duration::from_secs(10),
+                negotiate_carlife_2_0_with_peer(&mut cmd_rd, &mut cmd_wr, requested),
+            )
+            .await
+            {
+                Ok(res) => res,
+                Err(_) => Err(CarLifeError::Io(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "CarLife 2.0 handshake timed out",
+                ))),
+            }
+        },
+    )?;
+
+    if let Some(name) = initial_peer {
+        sink.on_peer_name(ProtocolKind::CarLife, name);
+    }
+
+    // Send VIDEO_START + GO_TO_FOREGROUND before draining frames so both Baidu CarLife and
+    // Xiaomi `com.baidu.carlife.xiaomi` transition their virtual display encoder into active output.
     cmd_wr.write_all(&encode_varint_message(MSG_VIDEO_START, &[])).await?;
+    cmd_wr.write_all(&encode_varint_message(MSG_GO_TO_FOREGROUND, &[])).await?;
     cmd_wr.flush().await?;
 
     sink.on_lifecycle(ProtocolKind::CarLife, SessionLifecycle::Streaming);
@@ -437,13 +682,35 @@ pub async fn run_wireless_carlife_session(
     let mut sequence: u32 = 0;
 
     // `read_exact` loses already-consumed bytes when a `select!` branch cancels it, which desynchronizes the
-    // stream on the first touch that lands mid-frame. Each reader therefore owns its socket in its own task.
+    // stream on the first touch that lands mid-frame. Keep `:7240` reader + auto-responder in its own task
+    // so late `MD_AUTHEN_RESPONSE`, `FEATURE_CONFIG_REQUEST`, `MD_INFO`, and heartbeats are answered promptly.
     let (cmd_end_tx, mut cmd_end_rx) = mpsc::channel::<CarLifeError>(1);
+    let sink_cmd = sink.clone();
     aux_tasks.spawn(async move {
         loop {
-            if let Err(e) = read_command_packet(&mut cmd_rd).await {
-                let _ = cmd_end_tx.send(e).await;
-                break;
+            match read_command_packet(&mut cmd_rd).await {
+                Ok((MSG_MD_INFO, payload)) => {
+                    if let Some(name) = decode_md_peer_name(&payload) {
+                        sink_cmd.on_peer_name(ProtocolKind::CarLife, name);
+                    }
+                }
+                Ok((msg_type, _)) => {
+                    if let Some(reply) = auto_command_reply(msg_type)
+                        && (cmd_wr.write_all(&reply).await.is_err() || cmd_wr.flush().await.is_err())
+                    {
+                        let _ = cmd_end_tx
+                            .send(CarLifeError::Io(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "CarLife command write closed",
+                            )))
+                            .await;
+                        break;
+                    }
+                }
+                Err(e) => {
+                    let _ = cmd_end_tx.send(e).await;
+                    break;
+                }
             }
         }
     });
@@ -555,25 +822,53 @@ mod tests {
             // Reply VERSION_MATCH = 1
             phone.write_all(&encode_varint_message(MSG_VERSION_MATCH, &[1])).await.unwrap();
 
-            // Read VIDEO_INIT
+            // Read HU_INFO + VIDEO_INIT
+            let (t_info, p_info) = read_command_packet(&mut phone).await.unwrap();
+            assert_eq!(t_info, MSG_HU_INFO);
+            assert_eq!(decode_md_peer_name(&p_info).as_deref(), Some("EVUI Connect"));
+
             let (t2, p2) = read_command_packet(&mut phone).await.unwrap();
             assert_eq!(t2, MSG_VIDEO_INIT);
-            assert_eq!(decode_first_three_varints(&p2).unwrap(), [1920, 1040, 60]);
+            assert_eq!(decode_first_three_varints(&p2).unwrap(), [1920, 1080, 60]);
 
-            // Reply VIDEO_READY (1920x1040@60)
-            phone.write_all(&encode_varint_message(MSG_VIDEO_READY, &[1920, 1040, 60])).await.unwrap();
+            // Send wireless MD_INFO + MD_AUTHEN_RESPONSE + FEATURE_CONFIG_REQUEST before VIDEO_READY
+            let mut md_info = BytesMut::new();
+            put_pb_string(&mut md_info, 4, "Xiaomi");
+            put_pb_string(&mut md_info, 14, "2509FPN0BC");
+            let mut md_pkt = BytesMut::with_capacity(8 + md_info.len());
+            md_pkt.put_u16(md_info.len() as u16);
+            md_pkt.put_u16(0);
+            md_pkt.put_u32(MSG_MD_INFO);
+            md_pkt.put_slice(&md_info);
+            phone.write_all(&md_pkt).await.unwrap();
+
+            phone.write_all(&encode_varint_message(MSG_MD_AUTHEN_RESPONSE, &[1])).await.unwrap();
+            let (t_auth, p_auth) = read_command_packet(&mut phone).await.unwrap();
+            assert_eq!(t_auth, MSG_HU_AUTHEN_RESULT);
+            assert_eq!(decode_first_three_varints(&p_auth).unwrap()[0], 1);
+
+            phone.write_all(&encode_varint_message(MSG_FEATURE_CONFIG_REQUEST, &[])).await.unwrap();
+            let (t_feat, _) = read_command_packet(&mut phone).await.unwrap();
+            assert_eq!(t_feat, MSG_FEATURE_CONFIG_RESPONSE);
+
+            // Reply VIDEO_READY (1280x720@60, typical Xiaomi CarWith negotiated size)
+            phone.write_all(&encode_varint_message(MSG_VIDEO_READY, &[1280, 720, 60])).await.unwrap();
         });
 
         let (mut rd, mut wr) = tokio::io::split(&mut client);
-        let fmt = negotiate_carlife_2_0(
-            &mut rd,
-            &mut wr,
-            CarLifeFormat { width: 1920, height: 1040, fps: 60 },
-        )
-        .await
-        .unwrap();
+        let req = CarLifeFormat::for_headunit_viewport(1730, 1040, 60);
+        assert_eq!(req, CarLifeFormat { width: 1920, height: 1080, fps: 60 });
+        assert_eq!(
+            CarLifeFormat::for_headunit_viewport(1180, 1040, 60),
+            CarLifeFormat { width: 1280, height: 720, fps: 60 }
+        );
+        let (fmt, peer) = negotiate_carlife_2_0_with_peer(&mut rd, &mut wr, req).await.unwrap();
         phone_task.await.unwrap();
-        assert_eq!(fmt, CarLifeFormat { width: 1920, height: 1040, fps: 60 });
+        assert_eq!(fmt, CarLifeFormat { width: 1280, height: 720, fps: 60 });
+        assert_eq!(peer.as_deref(), Some("Xiaomi 2509FPN0BC"));
+        assert!(is_carlife_discovery_beacon(b"CarlifeHost"));
+        assert!(is_carlife_discovery_beacon(b"CarlifeHost\0"));
+        assert!(!is_carlife_discovery_beacon(b"hello"));
     }
 
     #[test]

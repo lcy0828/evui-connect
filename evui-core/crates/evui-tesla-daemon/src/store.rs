@@ -3,6 +3,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use evui_carplay::vehicle_telemetry::CarPlayGpsMode;
 use evui_media_bus::{HeadunitViewportLayout, ProtocolKind};
 use serde::{Deserialize, Serialize};
 
@@ -18,6 +19,7 @@ pub enum ProjectionMode {
     #[default]
     Auto,
     CarPlay,
+    AndroidAuto,
     Evui,
     CarLife,
 }
@@ -27,6 +29,7 @@ impl ProjectionMode {
         match self {
             Self::Auto => "auto",
             Self::CarPlay => "carplay",
+            Self::AndroidAuto => "android_auto",
             Self::Evui => "evui",
             Self::CarLife => "carlife",
         }
@@ -36,6 +39,7 @@ impl ProjectionMode {
         match raw.trim().to_ascii_lowercase().as_str() {
             "auto" => Some(Self::Auto),
             "carplay" => Some(Self::CarPlay),
+            "android_auto" | "android-auto" | "androidauto" | "aa" => Some(Self::AndroidAuto),
             "evui" => Some(Self::Evui),
             "carlife" | "carwith" => Some(Self::CarLife),
             _ => None,
@@ -46,10 +50,15 @@ impl ProjectionMode {
         matches!(self, Self::Auto | Self::CarPlay)
     }
 
+    pub fn allows_android_auto(self) -> bool {
+        matches!(self, Self::Auto | Self::AndroidAuto)
+    }
+
     pub fn allows_phone(self, protocol: ProtocolKind) -> bool {
         match (self, protocol) {
             (Self::Auto, _) => true,
             (Self::CarPlay, ProtocolKind::CarPlay) => true,
+            (Self::AndroidAuto, ProtocolKind::AndroidAuto) => true,
             (Self::Evui, ProtocolKind::Evui) => true,
             (Self::CarLife, ProtocolKind::CarLife) => true,
             _ => false,
@@ -61,8 +70,10 @@ impl ProjectionMode {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UiStyle {
-    /// Scheme A: Tesla V12 OEM Minimalist (Left Device Stage + Right Visual Control Pod).
+    /// Scheme HyperOS (Default): Airy HyperOS Split Stage matching EvuiOS Remote aesthetics.
     #[default]
+    HyperOs,
+    /// Scheme A: Tesla V12 OEM Minimalist (Left Device Stage + Right Visual Control Pod).
     Oem,
     /// Scheme B: Studio Dual-Card Stage + Floating Control Dock.
     Studio,
@@ -73,6 +84,7 @@ pub enum UiStyle {
 impl UiStyle {
     pub fn as_str(self) -> &'static str {
         match self {
+            Self::HyperOs => "hyperos",
             Self::Oem => "oem",
             Self::Studio => "studio",
             Self::Tactile => "tactile",
@@ -81,9 +93,67 @@ impl UiStyle {
 
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
+            "hyperos" | "hyper" | "d" => Some(Self::HyperOs),
             "oem" | "a" | "tesla" => Some(Self::Oem),
             "studio" | "b" | "stage" => Some(Self::Studio),
             "tactile" | "c" | "instrument" | "bento" => Some(Self::Tactile),
+            _ => None,
+        }
+    }
+}
+
+/// CarPlay day/night appearance strategy.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CarPlayNightMode {
+    #[default]
+    Auto,
+    Light,
+    Dark,
+}
+
+impl CarPlayNightMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Light => "light",
+            Self::Dark => "dark",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "car" | "follow" => Some(Self::Auto),
+            "light" | "day" => Some(Self::Light),
+            "dark" | "night" => Some(Self::Dark),
+            _ => None,
+        }
+    }
+}
+
+/// CarPlay MFi authentication priority between Tesla onboard hardware chip and imported software certificates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MfiPolicy {
+    /// Prefer Tesla onboard Apple Auth 3.0 chip; fall back to imported `identity.pk8` + `certificate.p7b`.
+    #[default]
+    Auto,
+    /// Prefer imported software MFi certificate; fall back to onboard hardware chip when absent.
+    CustomFirst,
+}
+
+impl MfiPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::CustomFirst => "custom_first",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "chip" | "chip_first" => Some(Self::Auto),
+            "custom_first" | "custom" | "files" | "software" => Some(Self::CustomFirst),
             _ => None,
         }
     }
@@ -209,8 +279,22 @@ struct StoredState {
     driving_layout: Option<DrivingLayoutMode>,
     /// CarPlay display scaling preset (maps to AirPlay `widthPhysical`/`heightPhysical`).
     carplay_scale: CarPlayScale,
+    /// Preferred CarPlay frame rate (`30` or `60`; `0` in legacy files defaults to `60`).
+    carplay_fps: u32,
+    /// Whether CarPlay advertises H.265/HEVC (`None` defaults to `true`; `Some(false)` forces H.264).
+    carplay_hevc: Option<bool>,
+    /// CarPlay night mode policy (`auto` = follow car, `light`, `dark`).
+    carplay_night_mode: CarPlayNightMode,
+    /// CarPlay roof GPS forwarding & China GCJ-02 calibration policy.
+    carplay_gps_mode: CarPlayGpsMode,
+    /// Uppercase Bluetooth MACs of paired iPhones excluded from automatic CarPlay pull-up.
+    carplay_no_auto_macs: Vec<String>,
+    /// CarPlay MFi source preference (`auto` = chip first, `custom_first` = imported files first).
+    mfi_policy: MfiPolicy,
     /// User-selected control page UI layout theme (`oem`, `studio`, or `tactile`).
     ui_style: UiStyle,
+    /// Whether anonymized crash/error reports upload automatically to the EVUI backend (`None` defaults to `true`).
+    auto_error_upload: Option<bool>,
 }
 
 pub struct DeviceStore {
@@ -353,6 +437,98 @@ impl DeviceStore {
         }
     }
 
+    pub fn carplay_fps(&self) -> u32 {
+        match self.state.carplay_fps {
+            30 => 30,
+            _ => 60,
+        }
+    }
+
+    pub fn set_carplay_fps(&mut self, fps: u32) {
+        let clamped = if fps <= 30 { 30 } else { 60 };
+        if self.carplay_fps() != clamped || self.state.carplay_fps != clamped {
+            self.state.carplay_fps = clamped;
+            self.save();
+        }
+    }
+
+    pub fn carplay_hevc(&self) -> bool {
+        self.state.carplay_hevc.unwrap_or(true)
+    }
+
+    pub fn set_carplay_hevc(&mut self, hevc: bool) {
+        if self.state.carplay_hevc != Some(hevc) {
+            self.state.carplay_hevc = Some(hevc);
+            self.save();
+        }
+    }
+
+    pub fn carplay_night_mode(&self) -> CarPlayNightMode {
+        self.state.carplay_night_mode
+    }
+
+    pub fn set_carplay_night_mode(&mut self, mode: CarPlayNightMode) {
+        if self.state.carplay_night_mode != mode {
+            self.state.carplay_night_mode = mode;
+            self.save();
+        }
+    }
+
+    pub fn carplay_gps_mode(&self) -> CarPlayGpsMode {
+        self.state.carplay_gps_mode
+    }
+
+    pub fn set_carplay_gps_mode(&mut self, mode: CarPlayGpsMode) {
+        if self.state.carplay_gps_mode != mode {
+            self.state.carplay_gps_mode = mode;
+            self.save();
+        }
+    }
+
+    pub fn carplay_no_auto_macs(&self) -> std::collections::HashSet<String> {
+        self.state
+            .carplay_no_auto_macs
+            .iter()
+            .map(|m| m.to_ascii_uppercase())
+            .collect()
+    }
+
+    pub fn set_carplay_phone_auto(&mut self, mac: &str, allow_auto: bool) {
+        let norm = mac.trim().to_ascii_uppercase();
+        if norm.is_empty() {
+            return;
+        }
+        let had = self.state.carplay_no_auto_macs.iter().any(|m| m.eq_ignore_ascii_case(&norm));
+        if allow_auto {
+            if had {
+                self.state.carplay_no_auto_macs.retain(|m| !m.eq_ignore_ascii_case(&norm));
+                self.save();
+            }
+        } else if !had {
+            self.state.carplay_no_auto_macs.push(norm);
+            self.save();
+        }
+    }
+
+    pub fn remove_carplay_phone_pref(&mut self, mac: &str) {
+        let before = self.state.carplay_no_auto_macs.len();
+        self.state.carplay_no_auto_macs.retain(|m| !m.eq_ignore_ascii_case(mac.trim()));
+        if self.state.carplay_no_auto_macs.len() != before {
+            self.save();
+        }
+    }
+
+    pub fn mfi_policy(&self) -> MfiPolicy {
+        self.state.mfi_policy
+    }
+
+    pub fn set_mfi_policy(&mut self, policy: MfiPolicy) {
+        if self.state.mfi_policy != policy {
+            self.state.mfi_policy = policy;
+            self.save();
+        }
+    }
+
     pub fn ui_style(&self) -> UiStyle {
         self.state.ui_style
     }
@@ -372,6 +548,17 @@ impl DeviceStore {
     pub fn set_knows_controls(&mut self) {
         if !self.state.knows_controls {
             self.state.knows_controls = true;
+            self.save();
+        }
+    }
+
+    pub fn auto_error_upload(&self) -> bool {
+        self.state.auto_error_upload.unwrap_or(true)
+    }
+
+    pub fn set_auto_error_upload(&mut self, enabled: bool) {
+        if self.state.auto_error_upload != Some(enabled) {
+            self.state.auto_error_upload = Some(enabled);
             self.save();
         }
     }
@@ -555,6 +742,11 @@ mod tests {
         assert!(ProjectionMode::Evui.allows_phone(ProtocolKind::Evui));
         assert!(!ProjectionMode::Evui.allows_phone(ProtocolKind::CarLife));
         assert!(ProjectionMode::CarLife.allows_phone(ProtocolKind::CarLife));
+        assert!(ProjectionMode::Auto.allows_android_auto());
+        assert!(ProjectionMode::AndroidAuto.allows_android_auto());
+        assert!(!ProjectionMode::CarPlay.allows_android_auto());
+        assert_eq!(ProjectionMode::parse("android_auto"), Some(ProjectionMode::AndroidAuto));
+        assert_eq!(ProjectionMode::parse("aa"), Some(ProjectionMode::AndroidAuto));
         assert_eq!(ProjectionMode::parse("carwith"), Some(ProjectionMode::CarLife));
 
         a.set_projection_mode(ProjectionMode::CarPlay);
@@ -568,6 +760,8 @@ mod tests {
         assert_eq!(b.carplay_scale(), CarPlayScale::Large);
         assert_eq!(b.driving_layout(), DrivingLayoutMode::SideCluster);
         assert_eq!(b.ui_style(), UiStyle::Tactile);
+        assert_eq!(UiStyle::default(), UiStyle::HyperOs);
+        assert_eq!(UiStyle::parse("hyperos"), Some(UiStyle::HyperOs));
         assert_eq!(UiStyle::parse("studio"), Some(UiStyle::Studio));
         assert_eq!(UiStyle::parse("oem"), Some(UiStyle::Oem));
         assert!(!b.prefers_split());

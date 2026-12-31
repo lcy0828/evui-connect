@@ -5,12 +5,13 @@ members = [
     "crates/evui-proto",
     "crates/evui-carlife",
     "crates/evui-carplay",
+    "crates/evui-android-auto",
     "crates/evui-tesla-daemon",
     "crates/evui-ui-preview",
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.11.1"
 edition = "2024"
 authors = ["EVUI Team"]
 publish = false
@@ -39,6 +40,8 @@ num-bigint = "0.4"
 tiny-skia = "0.12"
 fontdue = "0.9"
 qrcodegen = "1.8"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.11"
 
 [workspace.lints.rust]
 unsafe_op_in_unsafe_fn = "deny"

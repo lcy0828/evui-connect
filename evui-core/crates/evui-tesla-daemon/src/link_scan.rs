@@ -4,15 +4,16 @@
 //! Probing repeats for as long as the phone stays reachable, because people usually join the Wi-Fi first and open
 //! the EVUI app later.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use evui_carlife::PORT_COMMAND;
+use evui_carlife::{PORT_COMMAND, PORT_DISCOVERY_UDP, is_carlife_discovery_beacon};
 use evui_media_bus::ProtocolKind;
 use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpStream;
+use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
 use tokio::time::Instant;
 
@@ -25,6 +26,38 @@ const EAGER_FOR: Duration = Duration::from_secs(30);
 const ADDRESS_SETTLES: Duration = Duration::from_millis(300);
 const PROBE_TIMEOUT: Duration = Duration::from_millis(900);
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024;
+/// How long a passive UDP `:7999` `"CarlifeHost"` beacon keeps a CarLife peer fresh without touching TCP `:7240`.
+const CARLIFE_BEACON_TTL: Duration = Duration::from_secs(12);
+
+/// Holds a fallback-probed CarLife `:7240` `TcpStream` so `Hub::start` can adopt it directly
+/// instead of closing `:7240` (which tears down single-accept CarLife listeners on the phone).
+#[derive(Clone, Default)]
+pub struct PreconnectedSocket(Arc<Mutex<Option<TcpStream>>>);
+
+impl PreconnectedSocket {
+    pub fn new(stream: TcpStream) -> Self {
+        Self(Arc::new(Mutex::new(Some(stream))))
+    }
+
+    pub fn take(&self) -> Option<TcpStream> {
+        self.0.lock().ok().and_then(|mut g| g.take())
+    }
+}
+
+impl std::fmt::Debug for PreconnectedSocket {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let has = self.0.lock().ok().is_some_and(|g| g.is_some());
+        f.debug_tuple("PreconnectedSocket").field(&has).finish()
+    }
+}
+
+impl PartialEq for PreconnectedSocket {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+
+impl Eq for PreconnectedSocket {}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FoundPhone {
@@ -36,6 +69,13 @@ pub struct FoundPhone {
     /// `false` while the phone has not switched casting on; connecting would only be refused.
     pub casting_enabled: bool,
     pub clock_offset_ms: i64,
+    pub preconnected_cmd: PreconnectedSocket,
+}
+
+impl FoundPhone {
+    pub fn take_preconnected_cmd(&self) -> Option<TcpStream> {
+        self.preconnected_cmd.take()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -61,6 +101,10 @@ pub async fn run_link_scan(
     busy: watch::Receiver<bool>,
     found: mpsc::Sender<Scan>,
 ) {
+    let (beacon_tx, mut beacon_rx) = mpsc::unbounded_channel::<Ipv4Addr>();
+    tokio::spawn(listen_carlife_beacons(beacon_tx));
+
+    let mut carlife_beacons: HashMap<Ipv4Addr, Instant> = HashMap::new();
     let mut eager_until = Instant::now() + EAGER_FOR;
     let mut next = Instant::now();
     loop {
@@ -70,17 +114,39 @@ pub async fn run_link_scan(
                 eager_until = Instant::now() + EAGER_FOR;
                 tokio::time::sleep(ADDRESS_SETTLES).await;
             }
+            Some(ip) = beacon_rx.recv() => {
+                let is_new = !carlife_beacons.contains_key(&ip);
+                carlife_beacons.insert(ip, Instant::now());
+                while let Ok(more_ip) = beacon_rx.try_recv() {
+                    carlife_beacons.insert(more_ip, Instant::now());
+                }
+                if !is_new && Instant::now() < next {
+                    continue;
+                }
+                eager_until = Instant::now() + EAGER_FOR;
+            }
         }
-        next = Instant::now() + if Instant::now() < eager_until { EAGER_INTERVAL } else { PROBE_INTERVAL };
+        while let Ok(ip) = beacon_rx.try_recv() {
+            carlife_beacons.insert(ip, Instant::now());
+        }
+        let now = Instant::now();
+        carlife_beacons.retain(|_, seen| now.duration_since(*seen) <= CARLIFE_BEACON_TTL);
+
+        next = now + if now < eager_until { EAGER_INTERVAL } else { PROBE_INTERVAL };
         if *busy.borrow() {
             continue;
         }
         let leased = leases.borrow().clone();
         let mut candidates = leased.clone();
         candidates.extend(wifi_gateways());
+        candidates.extend(carlife_beacons.keys().copied());
         let probes: Vec<_> = candidates
             .into_iter()
-            .map(|ip| tokio::spawn(probe_phone(ip, leased.contains(&ip))))
+            .map(|ip| {
+                let has_beacon = carlife_beacons.contains_key(&ip);
+                let on_hotspot = leased.contains(&ip);
+                tokio::spawn(probe_phone(ip, on_hotspot, has_beacon))
+            })
             .collect();
         let mut phones = Vec::new();
         for p in probes {
@@ -90,28 +156,71 @@ pub async fn run_link_scan(
         }
         // Leases stay after a phone has left. Probing just made the kernel look for each one, so its table is current.
         let neighbours = std::fs::read_to_string("/proc/net/arp").unwrap_or_default();
-        let joined = parse_neighbours(&neighbours).iter().any(|ip| leased.contains(ip));
+        let joined = parse_neighbours(&neighbours).iter().any(|ip| leased.contains(ip))
+            || !carlife_beacons.is_empty();
         if found.send(Scan { phones, joined }).await.is_err() {
             return;
         }
     }
 }
 
-async fn probe_phone(ip: Ipv4Addr, on_hotspot: bool) -> Option<FoundPhone> {
+async fn listen_carlife_beacons(out: mpsc::UnboundedSender<Ipv4Addr>) {
+    let Ok(sock) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, PORT_DISCOVERY_UDP)).await else {
+        tracing::debug!(port = PORT_DISCOVERY_UDP, "CarLife UDP discovery port unavailable; relying on TCP fallback");
+        return;
+    };
+    let mut buf = [0u8; 512];
+    loop {
+        match sock.recv_from(&mut buf).await {
+            Ok((n, SocketAddr::V4(peer))) => {
+                let ip = *peer.ip();
+                if (ip.is_private() || ip.is_link_local())
+                    && !ip.is_loopback()
+                    && is_carlife_discovery_beacon(&buf[..n])
+                    && out.send(ip).is_err()
+                {
+                    return;
+                }
+            }
+            Ok(_) => {}
+            Err(_) => tokio::time::sleep(Duration::from_millis(250)).await,
+        }
+    }
+}
+
+async fn probe_phone(ip: Ipv4Addr, on_hotspot: bool, has_carlife_beacon: bool) -> Option<FoundPhone> {
     if let Some(phone) = probe_evui(ip, EVUI_DISCOVERY_PORT).await {
         return Some(phone);
     }
-    // Only a phone that joined our own hotspot is asked for CarLife; a Wi-Fi gateway may be someone's router.
-    let addr = SocketAddr::new(IpAddr::V4(ip), PORT_COMMAND);
-    if on_hotspot && matches!(tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(addr)).await, Ok(Ok(_))) {
+    // Prefer passive UDP `:7999` `"CarlifeHost"` discovery so we never open-and-drop `:7240` before
+    // `run_wireless_carlife_session` connects.
+    if has_carlife_beacon {
         return Some(FoundPhone {
             ip,
             protocol: ProtocolKind::CarLife,
             device_id: format!("carlife-{ip}"),
-            name: "CarLife 手机".to_owned(),
+            name: "CarLife / CarWith 手机".to_owned(),
             signal_port: PORT_COMMAND,
             casting_enabled: true,
             clock_offset_ms: 0,
+            preconnected_cmd: PreconnectedSocket::default(),
+        });
+    }
+    // Fallback for hotspot clients that suppress UDP broadcasts: keep the connected `:7240` socket alive
+    // inside `PreconnectedSocket` so `Hub::start` adopts it without triggering a premature EOF teardown.
+    let addr = SocketAddr::new(IpAddr::V4(ip), PORT_COMMAND);
+    if on_hotspot
+        && let Ok(Ok(stream)) = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(addr)).await
+    {
+        return Some(FoundPhone {
+            ip,
+            protocol: ProtocolKind::CarLife,
+            device_id: format!("carlife-{ip}"),
+            name: "CarLife / CarWith 手机".to_owned(),
+            signal_port: PORT_COMMAND,
+            casting_enabled: true,
+            clock_offset_ms: 0,
+            preconnected_cmd: PreconnectedSocket::new(stream),
         });
     }
     None
@@ -167,6 +276,7 @@ fn parse_discovery(ip: Ipv4Addr, raw: &[u8], car_now_ms: u64) -> Option<FoundPho
         signal_port,
         casting_enabled: manifest.casting_enabled.unwrap_or(true),
         clock_offset_ms,
+        preconnected_cmd: PreconnectedSocket::default(),
     })
 }
 

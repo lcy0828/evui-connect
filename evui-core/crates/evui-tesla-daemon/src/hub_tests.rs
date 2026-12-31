@@ -16,7 +16,7 @@ use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 
 use crate::AudioRoutingPolicy;
-use crate::carplay_bt::{CarPlayBtControl, CarPlayBtStatus};
+use crate::carplay_bt::{AaBtStatus, CarPlayBtControl, CarPlayBtStatus};
 use crate::fake_phone::{Clip, Decision, FakePhone, PhoneCommand};
 use crate::fanout::{ClientEvent, Fanout};
 use crate::hub::{Hub, HubConfig};
@@ -53,9 +53,12 @@ struct Bench {
     carplay_bt_ctrl_rx: mpsc::UnboundedReceiver<CarPlayBtControl>,
     carplay_pairings: PairingStore,
     carplay_enabled_rx: watch::Receiver<bool>,
+    android_auto_enabled_rx: watch::Receiver<bool>,
+    aa_bt_status_tx: watch::Sender<AaBtStatus>,
     /// Requests to play the phone, for the car.
     switches: mpsc::UnboundedReceiver<()>,
     _carplay: mpsc::Sender<(tokio::net::TcpStream, std::net::SocketAddr)>,
+    _android_auto: mpsc::Sender<(tokio::net::TcpStream, std::net::SocketAddr)>,
     _busy: watch::Receiver<bool>,
 }
 
@@ -94,14 +97,18 @@ impl Bench {
         let (phones, phones_rx) = mpsc::channel(4);
         let (clients, clients_rx) = mpsc::unbounded_channel();
         let (carplay, carplay_rx) = mpsc::channel(1);
+        let (android_auto, android_auto_rx) = mpsc::channel(1);
         let (car_tx, car) = watch::channel(Some(PARKED));
         let (car_poll_tx, car_poll_rx) = watch::channel(false);
         let (hotspot_tx, hotspot) = watch::channel(HotspotStatus::Off);
         let (hotspot_share_tx, hotspot_share_cellular) = watch::channel(Some(false));
         let (hotspot_ctrl_tx, hotspot_ctrl_rx) = mpsc::unbounded_channel();
         let (carplay_bt_status_tx, carplay_bt_status) = watch::channel(CarPlayBtStatus::default());
+        let (aa_bt_status_tx, aa_bt_status) = watch::channel(AaBtStatus::default());
         let (carplay_bt_ctrl_tx, carplay_bt_ctrl_rx) = mpsc::unbounded_channel::<CarPlayBtControl>();
         let (carplay_enabled_tx, carplay_enabled_rx) = watch::channel(true);
+        let (android_auto_enabled_tx, android_auto_enabled_rx) = watch::channel(true);
+        let (carplay_no_auto_tx, _) = watch::channel(std::collections::HashSet::new());
         let carplay_pairings = PairingStore::in_memory();
         let (switch_to_phone, switches) = mpsc::unbounded_channel();
         let cfg = HubConfig {
@@ -117,14 +124,33 @@ impl Bench {
             requests: with_page.then(|| RequestFile::new(dir.join("request.json"))),
             carplay_identity: AccessoryIdentity::generate("58:55:CA:1A:EE:01").unwrap(),
             carplay_pairings: carplay_pairings.clone(),
-            carplay_mfi: None,
+            carplay_mfi: crate::mfi_manager::SharedMfi::from_parts(
+                None,
+                dir.join("mfi"),
+                vec![dir.join("mfi")],
+                dir.clone(),
+                crate::store::MfiPolicy::Auto,
+            ),
             carplay_bt_mac: watch::channel(None).1,
             carplay_bt_status,
+            aa_bt_status,
             carplay_bt_control: carplay_bt_ctrl_tx,
             carplay_enabled: carplay_enabled_tx,
+            android_auto_enabled: android_auto_enabled_tx,
+            carplay_no_auto_macs: carplay_no_auto_tx,
             carplay_airplay_active: Arc::new(AtomicBool::new(false)),
+            android_auto_active: Arc::new(AtomicBool::new(false)),
+            android_auto_port: 7019,
+            android_auto_cert_dir: None,
             carplay_port_range: None,
             audio_policy: AudioRoutingPolicy::BluetoothSafe,
+            upload_dir: dir.clone(),
+            runtime_dir: None,
+            diagnostics_ring: crate::diagnostics::LogRingBuffer::default(),
+            error_reporter: crate::error_report::ErrorReporter::disabled_for_test(
+                dir.clone(),
+                crate::diagnostics::LogRingBuffer::default(),
+            ),
             wheel_state: None,
         };
         let mut store = DeviceStore::open(&dir);
@@ -133,7 +159,7 @@ impl Bench {
             store.set_knows_tab();
         }
         let hub = Hub::new(cfg, store, fanout.clone(), Arc::new(Router::default()), busy_tx);
-        tokio::spawn(hub.run(phones_rx, clients_rx, carplay_rx));
+        tokio::spawn(hub.run(phones_rx, clients_rx, carplay_rx, android_auto_rx));
         clients.send(ClientEvent::Connected).unwrap();
         let seen = FoundPhone {
             ip: Ipv4Addr::LOCALHOST,
@@ -143,6 +169,7 @@ impl Bench {
             signal_port,
             casting_enabled: true,
             clock_offset_ms: 0,
+            preconnected_cmd: Default::default(),
         };
         let bench = Self {
             phone,
@@ -161,8 +188,11 @@ impl Bench {
             carplay_bt_ctrl_rx,
             carplay_pairings,
             carplay_enabled_rx,
+            android_auto_enabled_rx,
+            aa_bt_status_tx,
             switches,
             _carplay: carplay,
+            _android_auto: android_auto,
             _busy: busy,
         };
         let tab = if knows_controls {
@@ -1318,6 +1348,7 @@ async fn projection_mode_hotspot_control_and_truthful_carplay_status() {
         held_back: false,
         active_stage: "ready".into(),
         detail: "蓝牙与 MFi 就绪".into(),
+        iphones: Vec::new(),
     });
     let st = wait_status(Box::new(|v| v["carplay"]["stage"] == "need_hotspot")).await;
     assert_eq!(st["carplay"]["ready"], false);
@@ -1327,7 +1358,7 @@ async fn projection_mode_hotspot_control_and_truthful_carplay_status() {
     assert_eq!(st["projection_mode"], "auto");
     assert_eq!(st["default_layout"], "full_width");
     assert_eq!(st["carplay_scale"], "standard");
-    assert_eq!(st["ui_style"], "oem");
+    assert_eq!(st["ui_style"], "hyperos");
     assert_eq!(st["hotspot"]["can_toggle"], true);
     assert_eq!(st["hotspot"]["share_cellular"], false);
 
@@ -1493,4 +1524,378 @@ async fn driving_side_cluster_and_pure_fullscreen_enforce_speed_fail_safe() {
     b.phone_gets("fail-safe split 1180 width", |v| v["type"] == "display-preference" && v["pixelWidth"] == 1180).await;
     let st_fail = wait_status(Box::new(|v| v["active_layout"] == "right_split" && v["layout_note"].is_string())).await;
     assert!(st_fail["layout_note"].as_str().unwrap().contains("车速心跳"));
+}
+
+#[tokio::test]
+async fn unminimized_projection_clears_no_raise_even_while_evuios_page_is_open() {
+    let b = Bench::start_as(true, true).await;
+    // Simulate `evui.connect`'s own web page open inside EvuiOS (`os_overlay = true`).
+    b.car.send_replace(Some(CarReading { os_overlay: true, ..PARKED }));
+
+    b.phone_appears().await;
+    b.plays().await;
+    b.window_becomes(FULL).await;
+
+    // While unminimized and playing, `kNoRaise` (`0x04` in byte 5) MUST be 0 so `EVUIView` raises above `QtCar`.
+    let layout_pkt = b.fanout.presenter_layout.borrow().clone().expect("active layout packet");
+    assert_eq!(layout_pkt[5] & 0x04, 0, "unminimized projection must not suppress X11 raise");
+
+    // Minimizing back to the edge tab while `os_overlay` is true sets `kNoRaise` (`0x04`) so the tab yields cleanly.
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"hide"}"#).unwrap();
+    for _ in 0..80 {
+        if let Some(pkt) = b.fanout.presenter_layout.borrow().clone()
+            && pkt.get(12) == Some(&3)
+        {
+            assert_eq!(pkt[5] & 0x04, 0x04, "minimized tab should set kNoRaise while os_overlay is true");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("minimized tab layout packet never observed");
+}
+
+#[tokio::test]
+async fn status_json_reports_live_hotspot_join_discovered_devices_and_session_phase() {
+    let b = Bench::start_as(true, true).await;
+    let status_path = b.dir.join("status.json");
+    let wait_status = |pred: Box<dyn Fn(&Value) -> bool>| {
+        let path = status_path.clone();
+        async move {
+            for _ in 0..100 {
+                if let Ok(raw) = std::fs::read(&path)
+                    && let Ok(v) = serde_json::from_slice::<Value>(&raw)
+                    && pred(&v)
+                {
+                    return v;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("status.json never matched predicate; latest={:?}", std::fs::read_to_string(&path));
+        }
+    };
+
+    // 1. Phone joins hotspot Wi-Fi before opening EVUI / CarWith: `hotspot.joined` turns true while `phone.phase == "idle"`.
+    b.phones.send(Scan { phones: vec![], joined: true }).await.unwrap();
+    let st_joined = wait_status(Box::new(|v| v["hotspot"]["joined"] == true && v["phone"]["phase"] == "idle")).await;
+    assert_eq!(st_joined["devices"].as_array().unwrap().len(), 0);
+
+    // 2. Phone opens EVUI but hasn't tapped "开始投屏" yet: appears in `devices[]` with `casting_enabled == false`.
+    let standby = FoundPhone { casting_enabled: false, ..b.seen.clone() };
+    b.phones.send(Scan { phones: vec![standby], joined: true }).await.unwrap();
+    let st_seen = wait_status(Box::new(|v| {
+        v["devices"].as_array().is_some_and(|arr| {
+            arr.len() == 1
+                && arr[0]["protocol"] == "evui"
+                && arr[0]["present"] == true
+                && arr[0]["casting_enabled"] == false
+        })
+    }))
+    .await;
+    assert_eq!(st_seen["phone"]["phase"], "idle");
+
+    // 3. Phone enables casting -> connects -> starts playing (`phone.phase == "playing"`, `minimized == false`).
+    b.phone_appears().await;
+    b.plays().await;
+    let st_play = wait_status(Box::new(|v| {
+        v["state"] == "projecting"
+            && v["phone"]["phase"] == "playing"
+            && v["phone"]["protocol"] == "evui"
+            && v["phone"]["minimized"] == false
+    }))
+    .await;
+    assert_eq!(st_play["phone"]["name"], NAME);
+
+    // 4. Hiding window reports `phone.minimized == true` while staying in `playing` phase.
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"hide"}"#).unwrap();
+    wait_status(Box::new(|v| v["phone"]["phase"] == "playing" && v["phone"]["minimized"] == true)).await;
+}
+
+#[tokio::test]
+async fn android_auto_status_tracks_hotspot_bluez_mode_and_reconnect() {
+    let mut b = Bench::start_as(true, true).await;
+    let status_path = b.dir.join("status.json");
+    let wait_status = |pred: Box<dyn Fn(&Value) -> bool>| {
+        let path = status_path.clone();
+        async move {
+            for _ in 0..100 {
+                if let Ok(raw) = std::fs::read(&path)
+                    && let Ok(v) = serde_json::from_slice::<Value>(&raw)
+                    && pred(&v)
+                {
+                    return v;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("status.json never matched predicate; latest={:?}", std::fs::read_to_string(&path));
+        }
+    };
+
+    // Enable BlueZ + hotspot -> Android Auto becomes ready even without MFi chip!
+    b.carplay_bt_status_tx.send_replace(CarPlayBtStatus {
+        bt_type: "bluez-qca".into(),
+        bluez_ready: true,
+        can_switch_bluez: true,
+        bt_overridden: true,
+        bt_mac: Some("02:00:00:AA:BB:CC".into()),
+        mfi_source: "none".into(),
+        mfi_ready: false,
+        connected_phone: None,
+        held_back: false,
+        active_stage: "ready".into(),
+        detail: "ready".into(),
+        iphones: Vec::new(),
+    });
+    b.aa_bt_status_tx.send_replace(AaBtStatus {
+        connected_phone: Some("Pixel 9 Pro".into()),
+        held_back: false,
+        active_stage: "ready".into(),
+        detail: "蓝牙就绪".into(),
+        ap_bssid: Some("02:00:00:DD:EE:FF".into()),
+    });
+    b.hotspot_tx.send_replace(HotspotStatus::Ready {
+        ssid: "EVUI-AA".into(),
+        passphrase: "1234567890".into(),
+        channel: 149,
+    });
+
+    let st = wait_status(Box::new(|v| {
+        v["android_auto"]["ready"] == true
+            && v["android_auto"]["connected_phone"] == "Pixel 9 Pro"
+            && v["android_auto"]["tcp_port"] == 7019
+    }))
+    .await;
+    assert_eq!(st["android_auto"]["ap_bssid"], "02:00:00:DD:EE:FF");
+
+    // Lock to `android_auto` -> carplay_enabled becomes false while android_auto_enabled stays true
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"set_projection_mode","phone":"android_auto"}"#).unwrap();
+    wait_status(Box::new(|v| v["projection_mode"] == "android_auto")).await;
+    assert!(!*b.carplay_enabled_rx.borrow());
+    assert!(*b.android_auto_enabled_rx.borrow());
+
+    // Reconnect Android Auto request reaches bt control channel
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"reconnect_android_auto"}"#).unwrap();
+    let ctrl = tokio::time::timeout(Duration::from_secs(2), b.carplay_bt_ctrl_rx.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ctrl, CarPlayBtControl::ReconnectAndroidAuto);
+}
+
+#[tokio::test]
+async fn mfi_certificate_import_policy_and_clear_via_request_file() {
+    use p256::ecdsa::SigningKey;
+    use p256::pkcs8::EncodePrivateKey;
+    use serde_json::Value;
+
+    let b = Bench::start_as(true, true).await;
+    let status_path = b.dir.join("status.json");
+    let wait_status = |pred: Box<dyn Fn(&Value) -> bool>| {
+        let path = status_path.clone();
+        async move {
+            for _ in 0..80 {
+                if let Ok(raw) = std::fs::read(&path)
+                    && let Ok(v) = serde_json::from_slice::<Value>(&raw)
+                    && pred(&v)
+                {
+                    return v;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("status.json never matched predicate; latest={:?}", std::fs::read_to_string(&path));
+        }
+    };
+
+    // BlueZ + hotspot ready, but NO onboard MFi chip -> CarPlay stage is `need_mfi`.
+    b.carplay_bt_status_tx.send_replace(CarPlayBtStatus {
+        bt_type: "bluez-qca".into(),
+        bluez_ready: true,
+        can_switch_bluez: true,
+        bt_overridden: true,
+        bt_mac: Some("02:00:00:AA:BB:CC".into()),
+        mfi_source: "none".into(),
+        mfi_ready: false,
+        connected_phone: None,
+        held_back: false,
+        active_stage: "ready".into(),
+        detail: "missing mfi".into(),
+        iphones: Vec::new(),
+    });
+    b.hotspot_tx.send_replace(HotspotStatus::Ready {
+        ssid: "EVUI-MFI".into(),
+        passphrase: "1234567890".into(),
+        channel: 149,
+    });
+    let st = wait_status(Box::new(|v| v["carplay"]["stage"] == "need_mfi")).await;
+    assert_eq!(st["carplay"]["mfi_ready"], false);
+    assert_eq!(st["carplay"]["mfi_custom_installed"], false);
+
+    // Stage valid P-256 key + synthetic cert matching the key, then trigger `import_mfi_cert`.
+    let sk = SigningKey::from_bytes(&[0x33u8; 32].into()).unwrap();
+    let vk_point = sk.verifying_key().to_encoded_point(false);
+    let mut cert_der = Vec::new();
+    cert_der.extend_from_slice(&[0x30, 0x59, 0x30, 0x13, 0x06, 0x07, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x02, 0x01]);
+    cert_der.extend_from_slice(&[0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07]);
+    cert_der.extend_from_slice(&[0x03, 0x42, 0x00]);
+    cert_der.extend_from_slice(vk_point.as_bytes());
+    std::fs::write(
+        b.dir.join(crate::mfi_manager::STAGED_KEY_FILENAME),
+        sk.to_pkcs8_der().unwrap().as_bytes(),
+    )
+    .unwrap();
+    std::fs::write(b.dir.join(crate::mfi_manager::STAGED_CERT_FILENAME), &cert_der).unwrap();
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"import_mfi_cert"}"#).unwrap();
+
+    let st = wait_status(Box::new(|v| {
+        v["carplay"]["mfi_ready"] == true
+            && v["carplay"]["mfi_source"] == "files"
+            && v["carplay"]["mfi_custom_installed"] == true
+            && v["carplay"]["ready"] == true
+    }))
+    .await;
+    assert_eq!(st["carplay"]["mfi_notice_error"], false);
+    assert!(st["carplay"]["mfi_cert_sha256"].as_str().unwrap().len() >= 12);
+
+    // Switch MFi policy to `custom_first` and verify status reflects it.
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"set_mfi_policy","phone":"custom_first"}"#).unwrap();
+    wait_status(Box::new(|v| v["carplay"]["mfi_policy"] == "custom_first")).await;
+
+    // Clear custom cert -> immediately returns to `need_mfi` with `mfi_ready == false`.
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"clear_mfi_cert"}"#).unwrap();
+    let st = wait_status(Box::new(|v| {
+        v["carplay"]["mfi_ready"] == false
+            && v["carplay"]["mfi_custom_installed"] == false
+            && v["carplay"]["stage"] == "need_mfi"
+    }))
+    .await;
+    assert_eq!(st["carplay"]["mfi_source"], "none");
+
+    // Start on-demand phone QR upload server -> status.json exposes `url`, `qr`, and `expires_at_ms`.
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"start_mfi_upload"}"#).unwrap();
+    let st = wait_status(Box::new(|v| v["carplay"]["mfi_upload"].is_object())).await;
+    assert!(st["carplay"]["mfi_upload"]["url"].as_str().unwrap().contains("/?t="));
+    assert!(!st["carplay"]["mfi_upload"]["qr"].as_str().unwrap().is_empty());
+
+    // Stop QR upload server -> `mfi_upload` disappears from status.json.
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"stop_mfi_upload"}"#).unwrap();
+    wait_status(Box::new(|v| v["carplay"]["mfi_upload"].is_null())).await;
+}
+
+#[tokio::test]
+async fn carplay_advanced_settings_multi_iphone_and_diagnostics_export() {
+    use crate::carplay_bt::CarPlayBtPhone;
+    use serde_json::Value;
+
+    let mut b = Bench::start_as(true, true).await;
+    let status_path = b.dir.join("status.json");
+    let wait_status = |pred: Box<dyn Fn(&Value) -> bool>| {
+        let path = status_path.clone();
+        async move {
+            for _ in 0..80 {
+                if let Ok(raw) = std::fs::read(&path)
+                    && let Ok(v) = serde_json::from_slice::<Value>(&raw)
+                    && pred(&v)
+                {
+                    return v;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("status.json never matched predicate; latest={:?}", std::fs::read_to_string(&path));
+        }
+    };
+
+    b.carplay_bt_status_tx.send_replace(CarPlayBtStatus {
+        bt_type: "bluez-qca".into(),
+        bluez_ready: true,
+        can_switch_bluez: true,
+        bt_overridden: true,
+        bt_mac: Some("02:00:00:AA:BB:CC".into()),
+        mfi_source: "chip".into(),
+        mfi_ready: true,
+        connected_phone: Some("我的 iPhone 16".into()),
+        held_back: false,
+        active_stage: "ready".into(),
+        detail: "ready".into(),
+        iphones: vec![
+            CarPlayBtPhone {
+                path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_01".into(),
+                mac: "AA:BB:CC:DD:EE:01".into(),
+                name: "我的 iPhone 16".into(),
+                connected: true,
+                held_back: false,
+            },
+            CarPlayBtPhone {
+                path: "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_02".into(),
+                mac: "AA:BB:CC:DD:EE:02".into(),
+                name: "副驾的 iPhone 15".into(),
+                connected: true,
+                held_back: false,
+            },
+        ],
+    });
+    b.hotspot_tx.send_replace(HotspotStatus::Ready {
+        ssid: "EVUI-DIAG".into(),
+        passphrase: "9876543210".into(),
+        channel: 149,
+    });
+
+    // 1. Advanced CarPlay tuning switches persist and appear in status.json
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"set_carplay_fps","phone":"30"}"#).unwrap();
+    wait_status(Box::new(|v| v["carplay"]["fps"] == 30)).await;
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"set_carplay_codec","phone":"h264"}"#).unwrap();
+    wait_status(Box::new(|v| v["carplay"]["hevc"] == false)).await;
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"set_carplay_night_mode","phone":"dark"}"#).unwrap();
+    wait_status(Box::new(|v| v["carplay"]["night_mode"] == "dark")).await;
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"set_carplay_gps_mode","phone":"gcj02"}"#).unwrap();
+    wait_status(Box::new(|v| v["carplay"]["gps_mode"] == "gcj02")).await;
+
+    // 2. Multi-iPhone: mark phone 2 manual-only, select phone 2, and forget phone 1
+    std::fs::write(
+        b.dir.join("request.json"),
+        r#"{"do":"set_carplay_phone_auto","phone":"AA:BB:CC:DD:EE:02:off"}"#,
+    )
+    .unwrap();
+    let st = wait_status(Box::new(|v| {
+        v["carplay"]["iphones"]
+            .as_array()
+            .is_some_and(|arr| arr.len() == 2 && arr[1]["auto_connect"] == false)
+    }))
+    .await;
+    assert_eq!(st["carplay"]["iphones"][0]["auto_connect"], true);
+
+    std::fs::write(
+        b.dir.join("request.json"),
+        r#"{"do":"select_carplay_phone","phone":"AA:BB:CC:DD:EE:02"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), b.carplay_bt_ctrl_rx.recv()).await.unwrap(),
+        Some(CarPlayBtControl::ConnectPhone("AA:BB:CC:DD:EE:02".into()))
+    );
+
+    std::fs::write(
+        b.dir.join("request.json"),
+        r#"{"do":"forget_carplay_phone","phone":"AA:BB:CC:DD:EE:01"}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), b.carplay_bt_ctrl_rx.recv()).await.unwrap(),
+        Some(CarPlayBtControl::ForgetPhone("AA:BB:CC:DD:EE:01".into()))
+    );
+
+    // 3. One-click sanitized diagnostics export writes redacted `diagnostics.txt`
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"export_diagnostics"}"#).unwrap();
+    wait_status(Box::new(|v| v["diagnostics_exported_ms"].is_u64())).await;
+    let diag = std::fs::read_to_string(b.dir.join(crate::diagnostics::DIAGNOSTICS_FILENAME)).unwrap();
+    assert!(diag.contains("EVUI Connect 脱敏诊断报告"));
+    assert!(!diag.contains("9876543210"), "hotspot passphrase leaked!");
+
+    // 4. Auto error upload toggle persists and updates status.json
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"set_auto_error_upload","phone":"on"}"#).unwrap();
+    wait_status(Box::new(|v| v["error_report"]["enabled"] == true)).await;
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"set_auto_error_upload","phone":"off"}"#).unwrap();
+    wait_status(Box::new(|v| v["error_report"]["enabled"] == false)).await;
+    assert!(!diag.contains("EVUI-DIAG"), "hotspot SSID leaked!");
+    assert!(!diag.contains("02:00:00:AA:BB:CC"), "full BT MAC leaked!");
+    assert!(diag.contains("XX:XX:XX:XX:BB:CC"));
+    assert!(!diag.contains("AA:BB:CC:DD:EE:02"), "iPhone MAC leaked!");
 }

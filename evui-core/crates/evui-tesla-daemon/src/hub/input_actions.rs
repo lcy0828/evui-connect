@@ -2,7 +2,9 @@
 
 use std::sync::atomic::Ordering;
 
+use evui_carplay::vehicle_telemetry::CarPlayGpsMode;
 use evui_media_bus::{HeadunitViewportLayout, TouchPhase, VehicleGear, VehicleStateSnapshot};
+use evui_proto::now_epoch_ms;
 use tokio::time::Instant;
 
 use crate::AudioRoutingPolicy;
@@ -11,7 +13,7 @@ use crate::fanout::ClientEvent;
 use crate::ipc::{PresenterInboundEvent, SURFACE_EDGE, SURFACE_OVERLAY};
 use crate::softap::{HotspotControl, HotspotStatus};
 use crate::status::Request;
-use crate::store::{CarPlayScale, DrivingLayoutMode, ProjectionMode, UiStyle};
+use crate::store::{CarPlayNightMode, CarPlayScale, DrivingLayoutMode, MfiPolicy, ProjectionMode, UiStyle};
 use crate::ui::{self, Silence, Switch, UiAction, Width};
 use crate::vehicle::decide;
 
@@ -116,7 +118,16 @@ impl Hub {
         self.on_vehicle(wanted);
     }
 
+    pub(super) fn effective_dark_mode(&self) -> bool {
+        match self.store.carplay_night_mode() {
+            CarPlayNightMode::Auto => self.vehicle.dark_mode,
+            CarPlayNightMode::Light => false,
+            CarPlayNightMode::Dark => true,
+        }
+    }
+
     pub(super) fn on_vehicle(&mut self, v: VehicleStateSnapshot) {
+        let prev_effective_dark = self.effective_dark_mode();
         let prev = std::mem::replace(&mut self.vehicle, v);
         if v.layout != prev.layout {
             if v.layout == HeadunitViewportLayout::Hidden {
@@ -127,8 +138,9 @@ impl Hub {
             }
             self.router.layout(v.layout);
         }
-        if v.dark_mode != prev.dark_mode {
-            self.router.dark_mode(v.dark_mode);
+        let next_effective_dark = self.effective_dark_mode();
+        if next_effective_dark != prev_effective_dark {
+            self.router.dark_mode(next_effective_dark);
         }
     }
 
@@ -152,6 +164,10 @@ impl Hub {
                 let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectNow);
                 return;
             }
+            Request::ReconnectAndroidAuto => {
+                let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectAndroidAuto);
+                return;
+            }
             Request::ClearCarplayPairings => {
                 let removed = self.cfg.carplay_pairings.clear();
                 tracing::info!(removed, "cleared persisted CarPlay controller pairings");
@@ -170,17 +186,26 @@ impl Hub {
                     if !cabin {
                         self.fanout.stop_audio();
                     }
-                    // CarPlay negotiates AirPlay `audioFormats` & microphone at `/info` connect time;
-                    // cleanly bounce the active CarPlay session and immediately re-trigger so the new audio route takes effect.
+                    // CarPlay & Android Auto negotiate audio sinks at connect time;
+                    // cleanly bounce the active session and re-trigger so the new audio route takes effect.
                     if prev_cabin != cabin
-                        && self.active.as_ref().is_some_and(|a| a.phone.protocol == evui_media_bus::ProtocolKind::CarPlay)
+                        && let Some(proto) = self.active.as_ref().map(|a| a.phone.protocol)
+                        && matches!(
+                            proto,
+                            evui_media_bus::ProtocolKind::CarPlay | evui_media_bus::ProtocolKind::AndroidAuto
+                        )
                     {
                         self.router.disconnect();
                         if let Some(active) = self.active.take() {
                             active.task.abort();
                             self.release_session();
                         }
-                        let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectNow);
+                        let ctrl = if proto == evui_media_bus::ProtocolKind::CarPlay {
+                            CarPlayBtControl::ReconnectNow
+                        } else {
+                            CarPlayBtControl::ReconnectAndroidAuto
+                        };
+                        let _ = self.cfg.carplay_bt_control.send(ctrl);
                     }
                 }
                 return;
@@ -189,6 +214,9 @@ impl Hub {
                 if let Some(parsed) = ProjectionMode::parse(&mode) {
                     self.store.set_projection_mode(parsed);
                     self.cfg.carplay_enabled.send_replace(parsed.allows_carplay());
+                    self.cfg
+                        .android_auto_enabled
+                        .send_replace(parsed.allows_android_auto());
                     if self.active.is_none() {
                         self.connect_automatically();
                     }
@@ -253,10 +281,174 @@ impl Hub {
                 }
                 return;
             }
+            Request::SetCarplayFps(val) => {
+                if let Ok(fps) = val.trim().parse::<u32>() {
+                    self.store.set_carplay_fps(fps);
+                }
+                return;
+            }
+            Request::SetCarplayCodec(val) => {
+                let hevc = match val.trim().to_ascii_lowercase().as_str() {
+                    "hevc" | "h265" | "h.265" | "auto" => Some(true),
+                    "h264" | "h.264" | "avc" => Some(false),
+                    _ => None,
+                };
+                if let Some(hevc) = hevc {
+                    self.store.set_carplay_hevc(hevc);
+                }
+                return;
+            }
+            Request::SetCarplayNightMode(val) => {
+                if let Some(mode) = CarPlayNightMode::parse(&val) {
+                    let prev_dark = self.effective_dark_mode();
+                    self.store.set_carplay_night_mode(mode);
+                    let next_dark = self.effective_dark_mode();
+                    if next_dark != prev_dark {
+                        self.router.dark_mode(next_dark);
+                    }
+                }
+                return;
+            }
+            Request::SetCarplayGpsMode(val) => {
+                if let Some(mode) = CarPlayGpsMode::parse(&val) {
+                    self.store.set_carplay_gps_mode(mode);
+                    self.carplay_gps_mode.send_replace(mode);
+                }
+                return;
+            }
+            Request::SelectCarplayPhone(mac) => {
+                let mac = mac.trim().to_ascii_uppercase();
+                if !mac.is_empty() {
+                    // Disconnect active CarPlay/other session cleanly before pulling up the selected iPhone.
+                    if self.active.is_some() {
+                        self.router.disconnect();
+                        if let Some(active) = self.active.take() {
+                            active.task.abort();
+                            self.release_session();
+                        }
+                    }
+                    let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ConnectPhone(mac));
+                }
+                return;
+            }
+            Request::SetCarplayPhoneAuto(val) => {
+                if let Some((mac, flag)) = val.rsplit_once(':') {
+                    let allow = matches!(flag.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1");
+                    self.store.set_carplay_phone_auto(mac, allow);
+                    self.cfg.carplay_no_auto_macs.send_replace(self.store.carplay_no_auto_macs());
+                }
+                return;
+            }
+            Request::ForgetCarplayPhone(mac) => {
+                let mac = mac.trim().to_ascii_uppercase();
+                if !mac.is_empty() {
+                    self.store.remove_carplay_phone_pref(&mac);
+                    self.cfg.carplay_no_auto_macs.send_replace(self.store.carplay_no_auto_macs());
+                    let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ForgetPhone(mac));
+                }
+                return;
+            }
+            Request::ExportDiagnostics => {
+                let status_snap = self.app_status();
+                let logs = self.cfg.diagnostics_ring.snapshot();
+                match crate::diagnostics::export_sanitized_bundle(
+                    &self.cfg.upload_dir,
+                    self.cfg.runtime_dir.as_deref(),
+                    &status_snap,
+                    &logs,
+                    env!("CARGO_PKG_VERSION"),
+                ) {
+                    Ok((_, bytes)) => {
+                        tracing::info!(bytes, "exported sanitized diagnostic bundle");
+                        self.diagnostics_exported_ms = Some(now_epoch_ms());
+                        self.diagnostics_error = None;
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to export sanitized diagnostics");
+                        self.diagnostics_error = Some(e);
+                    }
+                }
+                return;
+            }
+            Request::SetAutoErrorUpload(val) => {
+                let on = matches!(val.trim().to_ascii_lowercase().as_str(), "on" | "true" | "1");
+                self.store.set_auto_error_upload(on);
+                self.cfg.error_reporter.set_enabled(on);
+                return;
+            }
+            Request::UploadDiagnostics => {
+                let status_snap = self.app_status();
+                self.cfg.error_reporter.trigger_manual_upload(&status_snap);
+                return;
+            }
             Request::SetUiStyle(val) => {
                 if let Some(style) = UiStyle::parse(&val) {
                     self.store.set_ui_style(style);
                 }
+                return;
+            }
+            Request::SetMfiPolicy(val) => {
+                if let Some(policy) = MfiPolicy::parse(&val) {
+                    self.store.set_mfi_policy(policy);
+                    self.cfg.carplay_mfi.set_policy(policy);
+                }
+                return;
+            }
+            Request::ImportMfiCert => {
+                let summary = self.cfg.carplay_mfi.import_staged_files();
+                if !summary.notice_error {
+                    self.mfi_upload = None;
+                    if !summary.chip_available && summary.custom_installed {
+                        let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectNow);
+                    }
+                }
+                return;
+            }
+            Request::ImportMfiUsb => {
+                let summary = self.cfg.carplay_mfi.import_from_usb();
+                if !summary.notice_error {
+                    self.mfi_upload = None;
+                    if !summary.chip_available && summary.custom_installed {
+                        let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectNow);
+                    }
+                }
+                return;
+            }
+            Request::StartMfiUpload => {
+                // Close any stale session first, ensure hotspot is turning on if currently off, then bind :7018.
+                self.mfi_upload = None;
+                let hs = self.cfg.hotspot.borrow().clone();
+                let ssid = match &hs {
+                    HotspotStatus::Ready { ssid, .. } => Some(ssid.clone()),
+                    HotspotStatus::Off => {
+                        if let Some(tx) = &self.cfg.hotspot_control {
+                            let _ = tx.send(HotspotControl::SetEnabled(true));
+                        }
+                        None
+                    }
+                    _ => None,
+                };
+                let using_car_hotspot = self.cfg.external_hotspot && cfg!(target_os = "linux");
+                match crate::mfi_upload::start_upload_session(self.cfg.carplay_mfi.clone(), using_car_hotspot, ssid) {
+                    Ok(handle) => {
+                        tracing::info!(url = %handle.url, "started on-demand CarPlay MFi QR upload session");
+                        self.mfi_upload = Some(handle);
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, "failed to start CarPlay MFi QR upload session");
+                        self.cfg
+                            .carplay_mfi
+                            .set_notice(format!("无法启动扫码上传服务：{e}"), true);
+                    }
+                }
+                return;
+            }
+            Request::StopMfiUpload => {
+                self.mfi_upload = None;
+                return;
+            }
+            Request::ClearMfiCert => {
+                self.cfg.carplay_mfi.clear_custom_files();
                 return;
             }
             Request::Key(k) => {

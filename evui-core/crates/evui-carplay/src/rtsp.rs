@@ -43,7 +43,7 @@ use crate::hid_events::{
 };
 use crate::mfi::MfiAuthenticator;
 use crate::pairing::{PairSetupState, PairVerifyState, PairingStore};
-use crate::vehicle_telemetry::{IAP2_PROJECTION_CLIENT_UUID, run_iap2_projection_tunnel};
+use crate::vehicle_telemetry::{CarPlayGpsMode, IAP2_PROJECTION_CLIENT_UUID, run_iap2_projection_tunnel};
 use crate::video_stream::run_airplay_screen_stream;
 
 pub const DEFAULT_AIRPLAY_RTSP_PORT: u16 = 7000;
@@ -79,6 +79,8 @@ pub struct CarPlayRtspOptions {
     pub require_paired_controller: bool,
     /// Optional live vehicle telemetry channel for CarPlay `type=130` iAP2 projection tunnel.
     pub telemetry: Option<watch::Receiver<VehicleTelemetry>>,
+    /// Live configurable CarPlay GPS forwarding / China GCJ-02 calibration mode.
+    pub gps_mode: Option<watch::Receiver<CarPlayGpsMode>>,
 }
 
 impl Default for CarPlayRtspOptions {
@@ -89,6 +91,7 @@ impl Default for CarPlayRtspOptions {
             port_range: None,
             require_paired_controller: false,
             telemetry: None,
+            gps_mode: None,
         }
     }
 }
@@ -1039,6 +1042,10 @@ pub async fn run_carplay_rtsp_session_with_options(
                                         && let Ok(t_listener) = bind_tcp_in_range(bind_ip, options.port_range.as_ref()).await
                                         && let Ok(t_addr) = t_listener.local_addr()
                                     {
+                                        let gps_rx = options
+                                            .gps_mode
+                                            .clone()
+                                            .unwrap_or_else(|| watch::channel(CarPlayGpsMode::Auto).1);
                                         let handle = tokio::spawn(run_iap2_projection_tunnel(
                                             t_listener,
                                             sec,
@@ -1046,6 +1053,7 @@ pub async fn run_carplay_rtsp_session_with_options(
                                             display_spec.name.clone(),
                                             options.mfi.clone(),
                                             telem_rx.clone(),
+                                            gps_rx,
                                             sink.clone(),
                                             stop_flag.clone(),
                                         ));

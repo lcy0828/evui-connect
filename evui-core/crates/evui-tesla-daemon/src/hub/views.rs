@@ -12,7 +12,8 @@ use crate::ipc::{
 use crate::link_scan::FoundPhone;
 use crate::softap::HotspotStatus;
 use crate::status::{
-    AppState, AppStatus, CarPlayInfo, HotspotInfo, Page, PageButton, PhoneInfo, Request,
+    AndroidAutoInfo, AppState, AppStatus, CarPlayInfo, DeviceInfo, HotspotInfo, Page, PageButton,
+    PhoneInfo, Request,
 };
 use crate::store::DrivingLayoutMode;
 use crate::trouble::Trouble;
@@ -331,12 +332,17 @@ impl Hub {
         } else {
             self.vehicle.layout
         };
-        let (rhd, no_raise) = self
+        let (rhd, os_overlay) = self
             .cfg
             .car
             .borrow()
             .as_ref()
             .map_or((false, false), |r| (r.right_hand_drive, r.os_overlay));
+        // Only suppress X11 raising for the minimized edge tab when an EvuiOS web window/panel is open.
+        // While unminimized, active projection must raise above QtCar (even if our own `evui.connect`
+        // page is open inside QtCar); `raise_below_evuios_overlays()` already keeps `EVUIView` strictly
+        // below all `EvuiOs*` X11 overlays (`EvuiOsTopBar`, `EvuiOsQuickPanel`, `EvuiOsHudWidget`).
+        let no_raise = os_overlay && self.minimized;
         let place = encode_window_ipc_rhd(
             layout,
             ui::tab_size(&view),
@@ -474,22 +480,42 @@ impl Hub {
         let hotspot_ready = matches!(hotspot_now, HotspotStatus::Ready { .. });
         let mode = self.store.projection_mode();
         let mode_allows_carplay = mode.allows_carplay();
+        let mode_allows_aa = mode.allows_android_auto();
         let bt = self.cfg.carplay_bt_status.borrow();
+        let aa_bt = self.cfg.aa_bt_status.borrow();
         let paired_count = self.cfg.carplay_pairings.count();
+        let mfi_now = self.cfg.carplay_mfi.status();
         let carplay = (!bt.bt_type.is_empty()).then(|| {
-            let ready = bt.bluez_ready && bt.mfi_ready && hotspot_ready && mode_allows_carplay && !bt.held_back;
+            // Live MFi manager is authoritative; allow mock `bt.mfi_ready` in unit tests before any MFi action.
+            let mfi_ready = mfi_now.ready || (mfi_now.notice.is_none() && bt.mfi_ready);
+            let mfi_source = if mfi_now.ready || mfi_now.notice.is_some() {
+                mfi_now.source.clone()
+            } else {
+                bt.mfi_source.clone()
+            };
+            let mfi_label = if mfi_source == "files" {
+                "自定义 MFi 证书"
+            } else {
+                "MFi 芯片"
+            };
+            let ready = bt.bluez_ready && mfi_ready && hotspot_ready && mode_allows_carplay && !bt.held_back;
             let (stage, detail) = if !bt.bluez_ready
                 || bt.active_stage == "switching"
                 || bt.active_stage == "switch_error"
             {
                 (bt.active_stage.clone(), bt.detail.clone())
-            } else if !bt.mfi_ready {
-                ("need_mfi".to_owned(), bt.detail.clone())
+            } else if !mfi_ready {
+                (
+                    "need_mfi".to_owned(),
+                    "未检测到车载 MFi 认证芯片或有效软件证书；请在「设置 → CarPlay 认证证书」导入 identity.pk8 与 certificate.p7b".to_owned(),
+                )
             } else if !hotspot_ready {
                 let why = match &hotspot_now {
-                    HotspotStatus::Off => "蓝牙与 MFi 芯片已就绪；请先开启车机 5 GHz 热点，开启后用 iPhone 连原车蓝牙即可自动拉起无线 CarPlay（无需手机开热点或扫码）".to_owned(),
-                    HotspotStatus::Starting => "蓝牙与 MFi 芯片已就绪，正在等待车机 5 GHz 热点启动…".to_owned(),
-                    HotspotStatus::Waiting(w) => format!("蓝牙与 MFi 芯片已就绪，但车机 5 GHz 热点暂不可用：{w}"),
+                    HotspotStatus::Off => format!(
+                        "蓝牙与{mfi_label}已就绪；请先开启车机 5 GHz 热点，开启后用 iPhone 连原车蓝牙即可自动拉起无线 CarPlay（无需手机开热点或扫码）"
+                    ),
+                    HotspotStatus::Starting => format!("蓝牙与{mfi_label}已就绪，正在等待车机 5 GHz 热点启动…"),
+                    HotspotStatus::Waiting(w) => format!("蓝牙与{mfi_label}已就绪，但车机 5 GHz 热点暂不可用：{w}"),
                     HotspotStatus::Unsupported(w) => format!("无线 CarPlay 依赖车机 5 GHz 热点：{w}"),
                     HotspotStatus::Ready { .. } => unreachable!(),
                 };
@@ -507,14 +533,52 @@ impl Hub {
             } else {
                 (bt.active_stage.clone(), bt.detail.clone())
             };
+            let no_auto = self.store.carplay_no_auto_macs();
+            let active_cp_name = self
+                .active
+                .as_ref()
+                .filter(|a| a.phone.protocol == ProtocolKind::CarPlay)
+                .map(|a| a.phone.name.as_str());
+            let iphones = bt
+                .iphones
+                .iter()
+                .map(|p| crate::status::CarPlayIphoneInfo {
+                    mac: p.mac.clone(),
+                    name: p.name.clone(),
+                    connected: p.connected,
+                    active: p.connected
+                        && active_cp_name.is_some_and(|n| n == p.name || n == "无线 CarPlay"),
+                    auto_connect: !no_auto.contains(&p.mac.to_ascii_uppercase()),
+                    held_back: p.held_back,
+                })
+                .collect();
             CarPlayInfo {
                 bt_type: bt.bt_type.clone(),
                 bluez_ready: bt.bluez_ready,
                 can_switch_bluez: bt.can_switch_bluez,
                 bt_overridden: bt.bt_overridden,
                 bt_mac: bt.bt_mac.clone(),
-                mfi_source: bt.mfi_source.clone(),
-                mfi_ready: bt.mfi_ready,
+                mfi_source,
+                mfi_ready,
+                mfi_policy: mfi_now.policy.as_str(),
+                mfi_chip_available: mfi_now.chip_available || (bt.mfi_ready && bt.mfi_source == "chip"),
+                mfi_custom_installed: mfi_now.custom_installed,
+                mfi_cert_bytes: mfi_now.cert_bytes,
+                mfi_cert_sha256: mfi_now.cert_sha256.clone(),
+                mfi_notice: mfi_now.notice.clone(),
+                mfi_notice_error: mfi_now.notice_error,
+                mfi_upload: self.mfi_upload.as_ref().filter(|u| !u.is_expired_or_finished()).map(|u| {
+                    crate::status::MfiUploadSessionInfo {
+                        url: u.url.clone(),
+                        qr: u.qr.clone(),
+                        expires_at_ms: u.expires_at_ms,
+                    }
+                }),
+                fps: self.store.carplay_fps(),
+                hevc: self.store.carplay_hevc(),
+                night_mode: self.store.carplay_night_mode().as_str(),
+                gps_mode: self.store.carplay_gps_mode().as_str(),
+                iphones,
                 hotspot_ready,
                 ready,
                 connected_phone: bt.connected_phone.clone(),
@@ -522,6 +586,59 @@ impl Hub {
                 paired_count,
                 stage,
                 detail,
+            }
+        });
+        let android_auto = Some({
+            let ready = bt.bluez_ready && hotspot_ready && mode_allows_aa && !aa_bt.held_back;
+            let (stage, detail) = if !bt.bluez_ready
+                || bt.active_stage == "switching"
+                || bt.active_stage == "switch_error"
+            {
+                let d = if bt.active_stage == "switching" {
+                    bt.detail.clone()
+                } else if bt.can_switch_bluez {
+                    "启用兼容蓝牙栈即可支持无线 Android Auto 自动连接（无需 MFi 芯片）".to_owned()
+                } else {
+                    "原车蓝牙未就绪；可使用手机热点 / 开发者车机服务器直连".to_owned()
+                };
+                (bt.active_stage.clone(), d)
+            } else if !hotspot_ready {
+                let why = match &hotspot_now {
+                    HotspotStatus::Off => "蓝牙已就绪；请先开启车机 5 GHz 热点以接收无线 Android Auto 画面".to_owned(),
+                    HotspotStatus::Starting => "蓝牙已就绪，正在等待车机 5 GHz 热点启动…".to_owned(),
+                    HotspotStatus::Waiting(w) => format!("等待车机 5 GHz 热点就绪：{w}"),
+                    HotspotStatus::Unsupported(w) => format!("无线 Android Auto 依赖车机 5 GHz 热点：{w}"),
+                    HotspotStatus::Ready { .. } => unreachable!(),
+                };
+                ("need_hotspot".to_owned(), why)
+            } else if !mode_allows_aa {
+                (
+                    "paused_by_mode".to_owned(),
+                    "当前已锁定为其他协议；切回自动识别或仅 Android Auto 即可连接".to_owned(),
+                )
+            } else if aa_bt.held_back {
+                (
+                    "held_back".to_owned(),
+                    "已手动断开无线 Android Auto；点「重新拉起」可立刻重连".to_owned(),
+                )
+            } else if aa_bt.active_stage.is_empty() {
+                (
+                    "ready".to_owned(),
+                    "蓝牙与 5 GHz 热点已就绪，用安卓手机连接车机蓝牙即可自动拉起无线 Android Auto".to_owned(),
+                )
+            } else {
+                (aa_bt.active_stage.clone(), aa_bt.detail.clone())
+            };
+            AndroidAutoInfo {
+                bluez_ready: bt.bluez_ready,
+                can_switch_bluez: bt.can_switch_bluez,
+                hotspot_ready,
+                ready,
+                connected_phone: aa_bt.connected_phone.clone(),
+                stage,
+                detail,
+                tcp_port: self.cfg.android_auto_port,
+                ap_bssid: aa_bt.ap_bssid.clone(),
             }
         });
         let audio_mode = match self.effective_audio_policy() {
@@ -550,11 +667,51 @@ impl Hub {
         } else {
             None
         };
-        let active_protocol = self.active.as_ref().map_or("", |a| match a.phone.protocol {
+        let proto_str = |p: ProtocolKind| match p {
             ProtocolKind::CarPlay => "carplay",
+            ProtocolKind::AndroidAuto => "android_auto",
             ProtocolKind::Evui => "evui",
             ProtocolKind::CarLife => "carlife",
-        });
+        };
+        let (phone_name, phone_protocol, phone_phase) = if let Some(a) = &self.active {
+            let phase = match a.phase {
+                Phase::Connecting => "connecting",
+                Phase::Approval => "approval",
+                Phase::WaitingPicture => "waiting_picture",
+                Phase::Playing => "playing",
+            };
+            (a.phone.name.clone(), proto_str(a.phone.protocol), phase)
+        } else if let Some(f) = &self.failure {
+            (f.name.clone(), "", "failed")
+        } else if let Some(p) = self.retrying_phone() {
+            (p.name.clone(), proto_str(p.protocol), "retrying")
+        } else {
+            (String::new(), "", "idle")
+        };
+        let mut devices: Vec<DeviceInfo> = self
+            .phones
+            .iter()
+            .map(|p| DeviceInfo {
+                device_id: p.device_id.clone(),
+                name: p.name.clone(),
+                protocol: proto_str(p.protocol),
+                present: true,
+                casting_enabled: p.casting_enabled,
+                remembered: self.store.token_for(&p.device_id).is_some(),
+            })
+            .collect();
+        for k in self.store.phones() {
+            if !self.phones.iter().any(|p| p.device_id == k.device_id) {
+                devices.push(DeviceInfo {
+                    device_id: k.device_id.clone(),
+                    name: k.name.clone(),
+                    protocol: "evui",
+                    present: false,
+                    casting_enabled: false,
+                    remembered: true,
+                });
+            }
+        }
         AppStatus {
             state: match (blind, playing) {
                 (true, _) => AppState::Error,
@@ -575,15 +732,24 @@ impl Hub {
                 self.cfg.hotspot_control.is_some(),
                 self.cfg.external_hotspot,
                 *self.cfg.hotspot_share_cellular.borrow(),
+                self.joined,
             ),
             phone: PhoneInfo {
-                name: self.active.as_ref().map(|a| a.phone.name.clone()).unwrap_or_default(),
+                name: phone_name,
                 connected: self.active.is_some(),
-                protocol: active_protocol,
+                protocol: phone_protocol,
+                phase: phone_phase,
+                minimized: self.minimized,
             },
+            devices,
             page: self.status_page(blind),
             carplay,
+            android_auto,
             guidance: self.guidance.clone(),
+            now_playing: self.now_playing.clone(),
+            diagnostics_exported_ms: self.diagnostics_exported_ms,
+            diagnostics_error: self.diagnostics_error.clone(),
+            error_report: self.cfg.error_reporter.status(),
         }
     }
 }

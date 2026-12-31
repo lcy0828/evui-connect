@@ -18,8 +18,19 @@ use tokio::sync::{mpsc, watch};
 pub const DEFAULT_EXTERNAL_HOTSPOT: &str = "/run/evuios/hotspot/state.json";
 pub const SOFTAP_IFACE: &str = "ve-evui0";
 pub const SOFTAP_IPV4: Ipv4Addr = Ipv4Addr::new(192, 168, 49, 1);
-/// Dynamic port span above `carplay_port` (TCP + UDP) for AirPlay event/video/timing/keepalive/audio.
-pub const CARPLAY_PORT_SPAN: u16 = 19;
+/// Dynamic port span above `carplay_port` (7001..=7017) for AirPlay event/video/timing/keepalive/audio.
+pub const CARPLAY_PORT_SPAN: u16 = 17;
+/// On-demand local HTTP port inside `evui.hotspot`'s `EVUI_AP` (`7000:7019`) allowlist for phone QR MFi cert upload.
+pub const DEFAULT_TESLA_MFI_UPLOAD_PORT: u16 = 7018;
+/// TCP port inside `evui.hotspot`'s `EVUI_AP` (`7000:7019`) allowlist reserved for Wireless Android Auto.
+pub const DEFAULT_TESLA_ANDROID_AUTO_PORT: u16 = 7019;
+
+/// Reads the active SoftAP interface BSSID (`XX:XX:XX:XX:XX:XX`) from sysfs for Wireless Android Auto `WifiInfoResponse`.
+pub fn read_ap_bssid() -> Option<String> {
+    let raw = std::fs::read_to_string(format!("/sys/class/net/{SOFTAP_IFACE}/address")).ok()?;
+    let trimmed = raw.trim().to_ascii_uppercase();
+    (trimmed.len() == 17 && trimmed.split(':').count() == 6).then_some(trimmed)
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum HotspotStatus {

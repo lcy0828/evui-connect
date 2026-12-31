@@ -7,15 +7,40 @@
 <link rel="stylesheet" href="/sdk/v1/evuios.css">
 <style>
   :root {
-    --c-amber: #e09f3e;
-    --c-well: color-mix(in srgb, var(--evui-bg) 62%, var(--evui-card));
-    --c-line: color-mix(in srgb, var(--evui-text) 10%, transparent);
-    --c-line-strong: color-mix(in srgb, var(--evui-text) 24%, transparent);
-    --c-hi: color-mix(in srgb, var(--evui-text) 8%, transparent);
+    --line: color-mix(in srgb, var(--evui-text) 10%, transparent);
+    --line-strong: color-mix(in srgb, var(--evui-text) 20%, transparent);
+    --well: color-mix(in srgb, var(--evui-bg) 56%, var(--evui-card));
+    --active-bg: color-mix(in srgb, var(--accent) 8%, var(--evui-card));
+    --accent: var(--evui-primary);
+    --amber: #d99429;
+    --r-card: var(--evui-radius-card, 18px);
+    --r-well: 13px;
+    --r-btn: 11px;
   }
+
+  /* 4 selectable automotive layout/visual themes sharing one clear connection flow */
+  body[data-style="hyperos"] .card {
+    box-shadow: 0 6px 24px rgba(15, 23, 42, .05);
+  }
+  body[data-style="oem"] {
+    --accent: var(--evui-text);
+    --active-bg: color-mix(in srgb, var(--evui-text) 6%, var(--evui-card));
+    --r-card: 14px;
+    --r-well: 10px;
+    --r-btn: 10px;
+  }
+  body[data-style="tactile"] {
+    --accent: var(--amber);
+    --active-bg: color-mix(in srgb, var(--amber) 9%, var(--evui-card));
+    --r-card: 10px;
+    --r-well: 8px;
+    --r-btn: 8px;
+  }
+
   html, body { height: 100%; }
+
   .shell {
-    max-width: 1360px;
+    max-width: 1380px;
     min-height: 100vh;
     margin: 0 auto;
     padding: 18px 26px 24px;
@@ -24,7 +49,7 @@
     gap: 14px;
   }
 
-  /* Minimal Top Bar (Zero Card Clutter) */
+  /* Header: calm live status on left, contextual quick actions + settings on right */
   .topbar {
     display: flex;
     align-items: center;
@@ -33,63 +58,48 @@
     flex-wrap: wrap;
     min-height: 44px;
   }
-  .status-lead {
+  .lead {
     display: inline-flex;
     align-items: center;
     gap: 10px;
     font-size: 15px;
-    font-weight: 600;
     color: var(--evui-muted);
     min-width: 0;
   }
-  .status-lead b { color: var(--evui-text); font-weight: 650; }
-  .pip {
+  .lead b { color: var(--evui-text); font-weight: 650; }
+  .dot {
     width: 8px;
     height: 8px;
     border-radius: 50%;
     background: var(--evui-muted);
     flex: none;
   }
-  .pip.ok { background: var(--evui-success); box-shadow: 0 0 0 3px color-mix(in srgb, var(--evui-success) 20%, transparent); }
-  .pip.warn { background: var(--evui-warning); box-shadow: 0 0 0 3px color-mix(in srgb, var(--evui-warning) 20%, transparent); }
-  .pip.bad { background: var(--evui-danger); box-shadow: 0 0 0 3px color-mix(in srgb, var(--evui-danger) 22%, transparent); }
+  .dot.ok { background: var(--evui-success); }
+  .dot.warn { background: var(--evui-warning); }
+  .dot.bad { background: var(--evui-danger); }
+  body[data-style="tactile"] .dot { border-radius: 2px; width: 7px; height: 7px; }
 
-  .top-tools { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
-  .style-seg {
-    display: inline-flex;
-    align-items: center;
-    padding: 3px;
-    gap: 2px;
-    border-radius: 11px;
-    background: var(--evui-card);
-    border: 1px solid var(--c-line);
-  }
-  .style-seg button {
+  .top-actions { display: flex; align-items: center; gap: 9px; flex-wrap: wrap; }
+  .mode-chip {
     appearance: none;
-    border: 0;
-    background: transparent;
-    color: var(--evui-muted);
-    font-size: 14px;
-    font-weight: 600;
     min-height: 36px;
-    padding: 0 13px;
-    border-radius: 8px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 1px solid color-mix(in srgb, var(--evui-warning) 35%, var(--line));
+    background: color-mix(in srgb, var(--evui-warning) 10%, transparent);
+    color: var(--evui-warning);
+    font-size: 13px;
+    font-weight: 600;
     cursor: pointer;
-    transition: background .14s, color .14s;
-  }
-  .style-seg button[aria-pressed="true"] {
-    background: var(--evui-card-active);
-    color: var(--evui-text);
-    box-shadow: 0 1px 3px rgba(0,0,0,.16);
   }
   .icon-btn {
     appearance: none;
-    border: 1px solid var(--c-line);
+    border: 1px solid var(--line);
     background: var(--evui-card);
     color: var(--evui-text);
     min-height: 42px;
     padding: 0 15px;
-    border-radius: 11px;
+    border-radius: var(--r-btn);
     display: inline-flex;
     align-items: center;
     gap: 7px;
@@ -97,259 +107,708 @@
     font-weight: 600;
     cursor: pointer;
   }
-  .icon-btn:active, .act-btn:active, .tile-btn:active { transform: scale(.98); }
+  .icon-btn:active, .btn:active, .proto-tab:active, .tile-btn:active, .qr-trigger:active {
+    transform: scale(.98);
+  }
 
-  /* Shared Buttons & Surfaces */
+  /* Main Stage Grid */
   .stage-root { flex: 1; display: flex; flex-direction: column; min-height: 0; }
-  .panel {
+  .cockpit {
+    display: grid;
+    grid-template-columns: minmax(0, 7.6fr) minmax(310px, 4.1fr);
+    gap: 16px;
+    align-items: start;
+  }
+  body[data-style="studio"] .cockpit {
+    grid-template-columns: 1fr;
+    grid-template-rows: 1fr auto;
+  }
+  body[data-style="tactile"] .cockpit { gap: 12px; }
+
+  .card {
     background: var(--evui-card);
-    border: 1px solid var(--c-line);
-    border-radius: var(--evui-radius-card);
+    border: 1px solid var(--line);
+    border-radius: var(--r-card);
   }
-  .well {
-    background: var(--c-well);
-    border: 1px solid var(--c-line);
-    border-radius: 14px;
+  body[data-style="tactile"] .card { border-color: var(--line-strong); }
+
+  .main-pane {
+    padding: 22px 24px 24px;
+    display: flex;
+    flex-direction: column;
+    gap: 18px;
+    min-width: 0;
   }
-  .act-btn {
-    appearance: none;
-    min-height: 50px;
-    padding: 0 20px;
-    border-radius: 12px;
-    border: 1px solid var(--c-line);
-    background: var(--evui-card-active);
-    color: var(--evui-text);
-    font-size: 16px;
-    font-weight: 650;
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
+  .side-pane {
+    padding: 22px 22px;
+    display: flex;
+    flex-direction: column;
+    justify-content: flex-start;
+    gap: 20px;
+    min-width: 0;
+  }
+
+  /* 5-Way First-Class Protocol Selector */
+  .proto-tabs {
+    display: grid;
+    grid-template-columns: repeat(5, minmax(0, 1fr));
     gap: 8px;
-    white-space: nowrap;
-    cursor: pointer;
-    transition: transform .08s, opacity .12s, background .14s;
   }
-  .act-btn.sm { min-height: 40px; padding: 0 14px; font-size: 14px; border-radius: 10px; }
-  .act-btn.lg { min-height: 56px; padding: 0 24px; font-size: 17px; border-radius: 14px; }
-  .act-btn.solid {
+  .proto-tab {
+    appearance: none;
+    min-height: 70px;
+    padding: 10px 11px;
+    border-radius: var(--r-well);
+    border: 1.5px solid var(--line);
+    background: var(--well);
+    color: var(--evui-muted);
+    text-align: left;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 6px;
+    cursor: pointer;
+    transition: border-color .14s, background .14s, color .14s;
+  }
+  .proto-tab:hover { border-color: var(--line-strong); }
+  .proto-tab[aria-selected="true"] {
+    background: var(--active-bg);
+    border-color: var(--accent);
+    color: var(--evui-text);
+  }
+  body[data-style="oem"] .proto-tab[aria-selected="true"] {
     background: var(--evui-text);
     color: var(--evui-bg);
     border-color: transparent;
   }
-  .act-btn.brand {
-    background: var(--evui-primary);
+  body[data-style="oem"] .proto-tab[aria-selected="true"] small,
+  body[data-style="oem"] .proto-tab[aria-selected="true"] .proto-ico {
+    color: var(--evui-bg);
+    opacity: .84;
+  }
+  .proto-tab-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .proto-ico {
+    width: 20px;
+    height: 20px;
+    display: grid;
+    place-items: center;
+    color: var(--evui-muted);
+    flex: none;
+  }
+  .proto-tab[aria-selected="true"] .proto-ico { color: var(--accent); }
+  .proto-tab b {
+    display: block;
+    font-size: 14.5px;
+    font-weight: 700;
+    line-height: 1.2;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .proto-tab small {
+    display: block;
+    margin-top: 2px;
+    font-size: 11.5px;
+    color: var(--evui-muted);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Protocol Header Bar inside Guide */
+  .guide-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    padding-bottom: 2px;
+  }
+  .guide-head-left {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .guide-head h2 {
+    font-size: 19px;
+    font-weight: 720;
+    letter-spacing: -.15px;
+  }
+  .ready-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 3px 10px;
+    border-radius: 999px;
+    font-size: 12.5px;
+    font-weight: 650;
+    background: var(--well);
+    color: var(--evui-muted);
+  }
+  .ready-pill.ok {
+    color: var(--evui-success);
+    background: color-mix(in srgb, var(--evui-success) 13%, transparent);
+  }
+  .ready-pill.warn {
+    color: var(--evui-warning);
+    background: color-mix(in srgb, var(--evui-warning) 13%, transparent);
+  }
+
+  /* Sub-mode toggle (CarWith: EVUI vs System) */
+  .sub-seg {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px;
+    gap: 3px;
+    border-radius: var(--r-btn);
+    background: var(--well);
+    border: 1px solid var(--line);
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+  .sub-seg button {
+    appearance: none;
+    border: 0;
+    min-height: 34px;
+    padding: 0 12px;
+    border-radius: calc(var(--r-btn) - 2px);
+    background: transparent;
+    color: var(--evui-muted);
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .sub-seg button[aria-pressed="true"] {
+    background: var(--evui-card);
+    color: var(--evui-text);
+    box-shadow: 0 1px 3px rgba(0, 0, 0, .12);
+  }
+
+  /* Guide Split: Live Checklist + QR / Companion Panel */
+  .guide-body {
+    flex: 1;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 224px;
+    gap: 18px;
+    align-items: start;
+  }
+  .guide-body.single { grid-template-columns: 1fr; }
+
+  /* Live 3-Step Checklist with clear Active Focus */
+  .steps {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .step {
+    display: grid;
+    grid-template-columns: 28px minmax(0, 1fr);
+    gap: 12px;
+    padding: 10px 13px;
+    border-radius: var(--r-well);
+    border: 1px solid transparent;
+    transition: background .14s, border-color .14s;
+  }
+  .step.done {
+    padding: 7px 13px;
+  }
+  .step.now {
+    background: var(--active-bg);
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+    padding: 13px 15px;
+  }
+  .step.warn {
+    background: color-mix(in srgb, var(--evui-warning) 8%, var(--well));
+    border-color: color-mix(in srgb, var(--evui-warning) 36%, var(--line));
+    padding: 13px 15px;
+  }
+  .step-num {
+    width: 26px;
+    height: 26px;
+    margin-top: 1px;
+    border-radius: 50%;
+    display: grid;
+    place-items: center;
+    font-size: 12.5px;
+    font-weight: 700;
+    flex: none;
+    border: 1.5px solid var(--line-strong);
+    color: var(--evui-muted);
+    background: var(--well);
+  }
+  body[data-style="tactile"] .step-num { border-radius: 6px; }
+  .step.done .step-num {
+    background: var(--evui-success);
+    border-color: transparent;
+    color: #fff;
+  }
+  .step.now .step-num {
+    background: var(--accent);
+    border-color: transparent;
+    color: #fff;
+  }
+  body[data-style="oem"] .step.now .step-num {
+    background: var(--evui-text);
+    color: var(--evui-bg);
+  }
+  body[data-style="tactile"] .step.now .step-num {
+    color: #141517;
+  }
+  .step.warn .step-num {
+    background: var(--evui-warning);
+    border-color: transparent;
+    color: #141517;
+  }
+
+  .step-content {
+    min-width: 0;
+    display: grid;
+    gap: 4px;
+  }
+  .step-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .step-title {
+    font-size: 15.5px;
+    font-weight: 650;
+    color: var(--evui-text);
+    line-height: 1.3;
+  }
+  .step.done .step-title {
+    font-size: 14.5px;
+    font-weight: 600;
+    color: var(--evui-muted);
+  }
+  .step.todo .step-title {
+    font-size: 14.5px;
+    color: var(--evui-muted);
+    font-weight: 580;
+  }
+  .step-state {
+    font-size: 12px;
+    font-weight: 650;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--well);
+    color: var(--evui-muted);
+    white-space: nowrap;
+  }
+  .step.done .step-state {
+    color: var(--evui-success);
+    background: color-mix(in srgb, var(--evui-success) 13%, transparent);
+  }
+  .step.now .step-state {
+    color: var(--evui-text);
+    background: color-mix(in srgb, var(--evui-text) 9%, transparent);
+  }
+  .step.warn .step-state {
+    color: var(--evui-warning);
+    background: color-mix(in srgb, var(--evui-warning) 15%, transparent);
+  }
+  .step-desc {
+    font-size: 13.5px;
+    color: var(--evui-muted);
+    line-height: 1.5;
+  }
+  .step.now .step-desc { color: var(--evui-text); opacity: .88; }
+  .step-acts { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 6px; }
+
+  /* Right Companion Box inside Guide (Tap-to-zoom QR or Wireless Status) */
+  .companion {
+    background: var(--well);
+    border: 1px solid var(--line);
+    border-radius: var(--r-well);
+    padding: 15px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    text-align: center;
+    gap: 10px;
+  }
+  .companion.left-align {
+    align-items: stretch;
+    text-align: left;
+  }
+  .qr-trigger {
+    appearance: none;
+    border: 0;
+    padding: 0;
+    background: transparent;
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 6px;
+  }
+  .qr-frame {
+    width: 148px;
+    height: 148px;
+    background: #fff;
+    padding: 8px;
+    border-radius: 10px;
+    display: block;
+  }
+  .qr-frame.zoom {
+    width: 264px;
+    height: 264px;
+    padding: 12px;
+    border-radius: 14px;
+  }
+  .qr-frame svg { display: block; width: 100%; height: 100%; }
+  .qr-hint {
+    font-size: 11.5px;
+    color: var(--evui-muted);
+  }
+  .wifi-cred {
+    width: 100%;
+    display: grid;
+    gap: 2px;
+    font-size: 13px;
+    color: var(--evui-muted);
+  }
+  .wifi-cred strong {
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--evui-text);
+    word-break: break-all;
+  }
+  .wifi-joined {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    padding: 6px 8px;
+    border-radius: 8px;
+    font-size: 12.5px;
+    font-weight: 650;
+    color: var(--evui-success);
+    background: color-mix(in srgb, var(--evui-success) 13%, transparent);
+  }
+
+  .kv-list { display: grid; gap: 9px; }
+  .kv-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    font-size: 13px;
+  }
+  .kv-row span { color: var(--evui-muted); }
+  .kv-row b { font-weight: 650; color: var(--evui-text); text-align: right; }
+
+  /* Subtle Footnote & Warning Bars */
+  .footnote {
+    display: flex;
+    align-items: flex-start;
+    gap: 8px;
+    font-size: 13px;
+    color: var(--evui-muted);
+    line-height: 1.5;
+    padding: 2px 4px 0;
+  }
+  .footnote svg { flex: none; margin-top: 2px; opacity: .75; }
+  .notice-bar {
+    padding: 11px 14px;
+    border-radius: var(--r-well);
+    background: var(--well);
+    border: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+    font-size: 13.5px;
+    color: var(--evui-muted);
+    line-height: 1.48;
+  }
+  .notice-bar.warn {
+    border-color: color-mix(in srgb, var(--evui-warning) 35%, var(--line));
+    background: color-mix(in srgb, var(--evui-warning) 8%, var(--well));
+    color: var(--evui-text);
+  }
+
+  /* Remembered Device Strip */
+  .device-strip {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-top: 12px;
+    border-top: 1px solid var(--line);
+  }
+  .device-strip-label {
+    font-size: 12.5px;
+    font-weight: 600;
+    color: var(--evui-muted);
+  }
+  .device-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 9px 13px;
+    border-radius: var(--r-well);
+    background: var(--well);
+    border: 1px solid var(--line);
+  }
+  .device-item b { display: block; font-size: 14px; font-weight: 650; }
+  .device-item small { display: block; font-size: 12px; color: var(--evui-muted); }
+
+  /* Active Session / Handshake Stage */
+  .session-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .session-head h1 { font-size: 26px; font-weight: 720; line-height: 1.25; letter-spacing: -.2px; }
+  .session-sub { margin-top: 5px; font-size: 15px; color: var(--evui-muted); }
+  .proto-badge {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    padding: 5px 12px;
+    border-radius: 999px;
+    font-size: 13px;
+    font-weight: 650;
+    background: var(--well);
+    border: 1px solid var(--line);
+    color: var(--evui-text);
+    white-space: nowrap;
+  }
+
+  .progress-rail {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
+  .prog-node {
+    padding: 12px 14px;
+    border-radius: var(--r-well);
+    background: var(--well);
+    border: 1px solid var(--line);
+    display: grid;
+    gap: 3px;
+  }
+  .prog-node.done { border-color: color-mix(in srgb, var(--evui-success) 38%, var(--line)); }
+  .prog-node.now { border-color: var(--accent); background: var(--active-bg); }
+  .prog-node small { font-size: 12px; font-weight: 650; color: var(--evui-muted); }
+  .prog-node.done small { color: var(--evui-success); }
+  .prog-node.now small { color: var(--evui-text); }
+  .prog-node b { font-size: 14px; font-weight: 650; }
+
+  .session-meta {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .meta-box {
+    padding: 12px 14px;
+    border-radius: var(--r-well);
+    background: var(--well);
+    border: 1px solid var(--line);
+    display: grid;
+    gap: 2px;
+  }
+  .meta-box small { font-size: 12px; color: var(--evui-muted); }
+  .meta-box b { font-size: 14.5px; font-weight: 650; }
+
+  .session-actions {
+    margin-top: 8px;
+    padding-top: 6px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 10px;
+  }
+
+  /* Route Guidance */
+  .guidance {
+    padding: 14px 16px;
+    border-radius: var(--r-well);
+    background: var(--well);
+    border: 1px solid var(--line);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+  }
+  .maneuver {
+    width: 48px;
+    height: 48px;
+    border-radius: 12px;
+    background: var(--evui-text);
+    color: var(--evui-bg);
+    display: grid;
+    place-items: center;
+    font-size: 24px;
+    font-weight: 700;
+    flex: none;
+  }
+  body[data-style="tactile"] .maneuver { background: var(--amber); color: #141517; border-radius: 8px; }
+  .lanes { display: flex; gap: 5px; align-items: center; }
+  .lane {
+    min-width: 28px;
+    height: 34px;
+    padding: 0 5px;
+    border-radius: 6px;
+    display: grid;
+    place-items: center;
+    font-size: 15px;
+    font-weight: 700;
+    background: var(--evui-card);
+    color: var(--evui-muted);
+    border: 1px solid var(--line);
+  }
+  .lane.pref { background: var(--evui-success); color: #fff; border-color: transparent; }
+  .lane.good { color: var(--evui-text); }
+
+  /* Buttons */
+  .btn {
+    appearance: none;
+    min-height: 46px;
+    padding: 0 18px;
+    border-radius: var(--r-btn);
+    border: 1px solid var(--line);
+    background: var(--evui-card-active);
+    color: var(--evui-text);
+    font-size: 15px;
+    font-weight: 650;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 7px;
+    white-space: nowrap;
+    cursor: pointer;
+    transition: transform .08s, opacity .12s;
+  }
+  .btn.sm { min-height: 38px; padding: 0 13px; font-size: 13.5px; }
+  .btn.lg { min-height: 52px; padding: 0 22px; font-size: 16px; }
+  .btn.primary {
+    background: var(--accent);
     color: #fff;
     border-color: transparent;
   }
-  .act-btn.danger-soft {
-    background: color-mix(in srgb, var(--evui-danger) 13%, transparent);
+  body[data-style="oem"] .btn.primary {
+    background: var(--evui-text);
+    color: var(--evui-bg);
+  }
+  body[data-style="tactile"] .btn.primary {
+    background: var(--amber);
+    color: #141517;
+  }
+  .btn.danger {
+    background: color-mix(in srgb, var(--evui-danger) 12%, transparent);
     color: var(--evui-danger);
     border-color: color-mix(in srgb, var(--evui-danger) 24%, transparent);
   }
-  .act-btn.sure {
+  .btn.sure {
     background: var(--evui-danger) !important;
     color: #fff !important;
     border-color: transparent !important;
   }
-  .act-btn:disabled, .tile-btn:disabled, .style-seg button:disabled, .icon-btn:disabled {
+  .btn:disabled, .tile-btn:disabled, .icon-btn:disabled, .seg-btn:disabled, .dock-pill:disabled {
     opacity: .42;
     cursor: default;
     transform: none;
   }
 
-  .qr-box {
-    background: #fff;
-    padding: 8px;
-    border-radius: 12px;
-    display: block;
-    aspect-ratio: 1 / 1;
-  }
-  .qr-box svg { display: block; width: 100%; height: 100%; }
-
-  /* =======================================================================
-     Scheme A: OEM Minimalist (Tesla V12 Two-Column Zero-Scroll Cockpit)
-     ======================================================================= */
-  .oem-grid {
-    flex: 1;
-    display: grid;
-    grid-template-columns: minmax(0, 7fr) minmax(320px, 5fr);
-    gap: 16px;
-    align-items: stretch;
-  }
-  .oem-left, .oem-right {
-    padding: 24px 26px;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    gap: 18px;
-  }
-  .oem-headline h1 { font-size: 28px; font-weight: 700; line-height: 1.25; letter-spacing: -.2px; }
-  .oem-headline p { margin-top: 6px; font-size: 16px; color: var(--evui-muted); line-height: 1.48; }
-
-  .banner-strip {
-    padding: 14px 18px;
-    border-radius: 14px;
+  /* Right Controls */
+  .ctrl-block { display: grid; gap: 10px; }
+  .ctrl-label {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 14px;
-    flex-wrap: wrap;
-    background: color-mix(in srgb, var(--evui-warning) 10%, var(--c-well));
-    border: 1px solid color-mix(in srgb, var(--evui-warning) 28%, var(--c-line));
-  }
-  .banner-strip.info {
-    background: var(--c-well);
-    border-color: var(--c-line-strong);
-  }
-
-  .device-list { display: grid; gap: 10px; }
-  .device-row {
-    min-height: 68px;
-    padding: 12px 16px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 14px;
-  }
-  .device-icon {
-    width: 42px;
-    height: 42px;
-    border-radius: 11px;
-    background: var(--evui-card-active);
-    display: grid;
-    place-items: center;
-    flex: none;
-  }
-  .pair-strip {
-    padding: 16px 18px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 18px;
-  }
-  .pair-qr { width: 96px; height: 96px; flex: none; }
-
-  .sec-label {
+    gap: 8px;
     font-size: 13px;
     font-weight: 650;
     color: var(--evui-muted);
-    letter-spacing: .3px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-    margin-bottom: 9px;
   }
-  .layout-tiles { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
+  .layout-tiles {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 8px;
+  }
   .tile-btn {
     appearance: none;
-    padding: 11px 10px;
-    border-radius: 13px;
-    border: 1.5px solid var(--c-line);
-    background: transparent;
+    padding: 11px 8px;
+    border-radius: var(--r-well);
+    border: 1.5px solid var(--line);
+    background: var(--well);
     color: var(--evui-muted);
     display: flex;
     flex-direction: column;
     align-items: center;
-    gap: 8px;
+    gap: 7px;
     cursor: pointer;
     transition: border-color .14s, background .14s, color .14s;
   }
   .tile-btn[aria-pressed="true"] {
-    background: var(--c-well);
-    border-color: var(--c-line-strong);
+    background: var(--active-bg);
+    border-color: var(--accent);
     color: var(--evui-text);
   }
-  .tile-btn span { font-size: 14px; font-weight: 650; }
-  .audio-tiles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
-  .audio-tile {
-    align-items: stretch;
-    text-align: left;
-    padding: 13px 14px;
-    gap: 5px;
-  }
-  .audio-tile-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
-  .audio-tile b { font-size: 15px; font-weight: 650; color: var(--evui-text); }
-  .audio-tile small { font-size: 13px; color: var(--evui-muted); }
+  .tile-btn span { font-size: 13.5px; font-weight: 650; }
+  .tile-btn small { font-size: 11px; color: var(--evui-muted); font-variant-numeric: tabular-nums; }
 
-  /* Integrated Route Guidance */
-  .guidance-box {
-    padding: 16px 18px;
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 16px;
-    flex-wrap: wrap;
-  }
-  .maneuver-badge {
-    width: 52px;
-    height: 52px;
-    border-radius: 14px;
-    background: var(--evui-text);
-    color: var(--evui-bg);
-    display: grid;
-    place-items: center;
-    font-size: 26px;
-    font-weight: 750;
-    flex: none;
-  }
-  .lanes-row { display: flex; gap: 5px; align-items: center; }
-  .lane-chip {
-    min-width: 30px;
-    height: 36px;
-    padding: 0 6px;
-    border-radius: 7px;
-    display: grid;
-    place-items: center;
-    font-size: 16px;
-    font-weight: 700;
-    background: var(--evui-card-active);
-    color: var(--evui-muted);
-    border: 1px solid var(--c-line);
-  }
-  .lane-chip.pref { background: var(--evui-success); color: #fff; border-color: transparent; }
-  .lane-chip.good { color: var(--evui-text); }
-
-  /* =======================================================================
-     Scheme B: Studio Dual-Stage + Unified Floating Control Dock
-     ======================================================================= */
-  .studio-wrap {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    gap: 16px;
-  }
-  .studio-cards {
-    flex: 1;
+  .audio-seg {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 16px;
-    align-items: stretch;
+    gap: 8px;
   }
-  .studio-card {
-    padding: 26px 28px;
+  .audio-btn {
+    appearance: none;
+    padding: 12px 13px;
+    border-radius: var(--r-well);
+    border: 1.5px solid var(--line);
+    background: var(--well);
+    color: var(--evui-muted);
+    text-align: left;
+    display: grid;
+    gap: 3px;
+    cursor: pointer;
+    transition: border-color .14s, background .14s, color .14s;
+  }
+  .audio-btn[aria-pressed="true"] {
+    background: var(--active-bg);
+    border-color: var(--accent);
+    color: var(--evui-text);
+  }
+  .audio-btn b { font-size: 14.5px; font-weight: 650; color: var(--evui-text); }
+  .audio-btn small { font-size: 12px; color: var(--evui-muted); }
+
+  .hotspot-foot {
+    padding-top: 16px;
+    border-top: 1px solid var(--line);
     display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    gap: 18px;
-  }
-  .platform-pill {
-    display: inline-flex;
     align-items: center;
-    gap: 7px;
-    padding: 5px 12px;
-    border-radius: 999px;
-    font-size: 13px;
-    font-weight: 650;
-    background: var(--c-well);
-    border: 1px solid var(--c-line);
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
   }
+  .hs-info { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .hs-info b { display: block; font-size: 14px; font-weight: 650; }
+  .hs-info small { display: block; font-size: 12px; color: var(--evui-muted); }
+  .hs-acts { display: flex; align-items: center; gap: 8px; }
+
+  /* Studio Style Bottom Dock */
   .studio-dock {
-    padding: 10px 12px;
-    border-radius: 18px;
+    padding: 10px 14px;
+    border-radius: var(--r-card);
     background: var(--evui-card);
-    border: 1px solid var(--c-line-strong);
+    border: 1px solid var(--line-strong);
     display: flex;
     align-items: center;
     justify-content: space-between;
@@ -359,147 +818,25 @@
   .dock-group { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .dock-pill {
     appearance: none;
-    min-height: 46px;
-    padding: 0 16px;
-    border-radius: 12px;
-    border: 1px solid var(--c-line);
-    background: var(--c-well);
+    min-height: 42px;
+    padding: 0 14px;
+    border-radius: var(--r-btn);
+    border: 1px solid var(--line);
+    background: var(--well);
     color: var(--evui-text);
     font-size: 14px;
     font-weight: 600;
     display: inline-flex;
     align-items: center;
-    gap: 9px;
+    gap: 8px;
     cursor: pointer;
   }
 
-  /* =======================================================================
-     Scheme C: Refined Tactile Precision Instrument (Porsche / Dieter Rams)
-     ======================================================================= */
-  .tactile-grid {
-    flex: 1;
-    display: grid;
-    grid-template-columns: minmax(0, 6fr) minmax(0, 6fr);
-    gap: 12px;
-    align-items: stretch;
-  }
-  .tactile-right {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    grid-template-rows: 1fr auto;
-    gap: 12px;
-  }
-  .inst-cell {
-    background: var(--evui-card);
-    border: 1px solid var(--c-line-strong);
-    border-radius: 10px;
-    box-shadow: inset 0 1px 0 var(--c-hi);
-    padding: 20px 22px;
-    display: flex;
-    flex-direction: column;
-    justify-content: space-between;
-    gap: 14px;
-  }
-  .inst-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    padding-bottom: 10px;
-    border-bottom: 1px solid var(--c-line);
-    font-size: 13px;
-    font-weight: 650;
-    color: var(--evui-muted);
-    letter-spacing: .5px;
-  }
-  .led-tag {
-    display: inline-flex;
-    align-items: center;
-    gap: 7px;
-    font-size: 13px;
-    font-weight: 650;
-    color: var(--evui-text);
-  }
-  .led-sq {
-    width: 7px;
-    height: 7px;
-    border-radius: 2px;
-    background: var(--evui-muted);
-  }
-  .led-sq.amber { background: var(--c-amber); box-shadow: 0 0 8px color-mix(in srgb, var(--c-amber) 55%, transparent); }
-  .led-sq.ok { background: var(--evui-success); box-shadow: 0 0 8px color-mix(in srgb, var(--evui-success) 55%, transparent); }
-  .led-sq.bad { background: var(--evui-danger); }
-
-  .meter-bars {
-    display: inline-flex;
-    align-items: flex-end;
-    gap: 3px;
-    height: 16px;
-  }
-  .meter-bars i {
-    width: 4px;
-    border-radius: 1px;
-    background: var(--c-line-strong);
-  }
-  .meter-bars i.lit { background: var(--c-amber); }
-  .meter-bars i.lit-ok { background: var(--evui-success); }
-
-  .rocker {
-    display: grid;
-    grid-template-columns: repeat(2, minmax(0, 1fr));
-    gap: 4px;
-    padding: 4px;
-    border-radius: 8px;
-    background: var(--c-well);
-    border: 1px solid var(--c-line);
-  }
-  .rocker button {
-    appearance: none;
-    min-height: 40px;
-    border: 1px solid transparent;
-    border-radius: 6px;
-    background: transparent;
-    color: var(--evui-muted);
-    font-size: 14px;
-    font-weight: 650;
-    cursor: pointer;
-  }
-  .rocker button[aria-pressed="true"] {
-    background: var(--evui-card-active);
-    color: var(--evui-text);
-    border-color: var(--c-amber);
-    box-shadow: inset 0 1px 0 var(--c-hi);
-  }
-
-  .geo-keys { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
-  .geo-key {
-    appearance: none;
-    padding: 12px 12px;
-    border-radius: 8px;
-    background: var(--c-well);
-    border: 1.5px solid var(--c-line);
-    color: var(--evui-muted);
-    text-align: left;
-    display: flex;
-    flex-direction: column;
-    gap: 6px;
-    cursor: pointer;
-  }
-  .geo-key[aria-pressed="true"] {
-    border-color: var(--c-amber);
-    background: var(--evui-card-active);
-    color: var(--evui-text);
-  }
-  .geo-key b { font-size: 15px; font-weight: 700; color: var(--evui-text); }
-  .geo-key small { font-size: 12px; font-variant-numeric: tabular-nums; color: var(--evui-muted); }
-
-  /* =======================================================================
-     Modal Settings Sheet ("设置") — Low-frequency items tucked cleanly away
-     ======================================================================= */
+  /* Modals (Settings Sheet & Zoomed QR Dialog) */
   .sheet-backdrop {
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, .52);
+    background: rgba(0, 0, 0, .54);
     backdrop-filter: blur(6px);
     display: grid;
     place-items: center;
@@ -512,89 +849,514 @@
     max-height: 88vh;
     overflow-y: auto;
     background: var(--evui-card);
-    border: 1px solid var(--c-line-strong);
-    border-radius: 20px;
-    padding: 22px 26px;
+    border: 1px solid var(--line-strong);
+    border-radius: 18px;
+    padding: 20px 24px;
     display: grid;
-    gap: 16px;
-    box-shadow: 0 24px 64px rgba(0,0,0,.45);
+    gap: 14px;
+    box-shadow: 0 24px 60px rgba(0, 0, 0, .42);
+  }
+  .sheet.qr-modal {
+    max-width: 400px;
+    justify-items: center;
+    text-align: center;
+    padding: 24px 26px;
   }
   .sheet-head {
+    width: 100%;
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
     padding-bottom: 12px;
-    border-bottom: 1px solid var(--c-line);
+    border-bottom: 1px solid var(--line);
   }
-  .sheet-head h3 { font-size: 20px; font-weight: 700; }
+  .sheet-head h3 { font-size: 19px; font-weight: 700; }
   .sheet-row {
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 16px;
+    gap: 14px;
     flex-wrap: wrap;
     padding: 10px 0;
   }
-  .sheet-row + .sheet-row { border-top: 1px solid var(--c-line); padding-top: 14px; }
-  .sheet-label b { display: block; font-size: 16px; font-weight: 650; }
-  .sheet-label small { display: block; margin-top: 2px; font-size: 13px; color: var(--evui-muted); }
+  .sheet-row + .sheet-row { border-top: 1px solid var(--line); padding-top: 14px; }
+  .sheet-label b { display: block; font-size: 15px; font-weight: 650; }
+  .sheet-label small { display: block; margin-top: 2px; font-size: 12.5px; color: var(--evui-muted); }
 
-  @media (max-width: 920px) {
+  .seg {
+    display: inline-flex;
+    align-items: center;
+    padding: 3px;
+    gap: 2px;
+    border-radius: var(--r-btn);
+    background: var(--well);
+    border: 1px solid var(--line);
+    flex-wrap: wrap;
+  }
+  .seg-btn {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--evui-muted);
+    font-size: 13.5px;
+    font-weight: 600;
+    min-height: 36px;
+    padding: 0 12px;
+    border-radius: calc(var(--r-btn) - 2px);
+    cursor: pointer;
+  }
+  .seg-btn[aria-pressed="true"] {
+    background: var(--evui-card);
+    color: var(--evui-text);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, .14);
+  }
+
+  /* CarPlay MFi Certificate Panel inside Settings */
+  .mfi-panel {
+    width: 100%;
+    padding: 14px 16px;
+    border-radius: var(--r-well);
+    background: var(--well);
+    border: 1px solid var(--line);
+    display: grid;
+    gap: 12px;
+  }
+  .mfi-head {
+    display: flex;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .mfi-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    font-size: 12px;
+    color: var(--evui-muted);
+  }
+  .mfi-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 9px;
+    border-radius: 999px;
+    background: var(--evui-card);
+    border: 1px solid var(--line);
+    color: var(--evui-muted);
+    font-weight: 550;
+  }
+  .mfi-chip b { color: var(--evui-text); font-weight: 650; }
+  .mfi-policy {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+  }
+  .mfi-policy > span { font-size: 13px; color: var(--evui-muted); font-weight: 550; }
+  .mfi-files {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .mfi-file-btn {
+    appearance: none;
+    text-align: left;
+    padding: 11px 13px;
+    border-radius: var(--r-btn);
+    border: 1.5px dashed var(--line-strong);
+    background: var(--evui-card);
+    color: var(--evui-text);
+    display: grid;
+    gap: 3px;
+    cursor: pointer;
+    transition: border-color .14s, background .14s;
+  }
+  .mfi-file-btn:hover { border-color: var(--accent); }
+  .mfi-file-btn.picked {
+    border-style: solid;
+    border-color: var(--accent);
+    background: var(--active-bg);
+  }
+  .mfi-file-btn b { font-size: 13.5px; font-weight: 650; display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .mfi-file-btn small { font-size: 12px; color: var(--evui-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mfi-actions {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .mfi-qr-box {
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr);
+    gap: 16px;
+    align-items: center;
+    padding: 14px;
+    border-radius: var(--r-btn);
+    background: var(--evui-card);
+    border: 1px solid color-mix(in srgb, var(--accent) 34%, var(--line));
+  }
+  .mfi-qr-box .qr-frame {
+    width: 146px;
+    height: 146px;
+    padding: 8px;
+  }
+  .mfi-qr-info {
+    display: grid;
+    gap: 7px;
+    min-width: 0;
+  }
+  .mfi-qr-info b { font-size: 14.5px; font-weight: 650; }
+  .mfi-qr-steps {
+    margin: 0;
+    padding-left: 18px;
+    display: grid;
+    gap: 4px;
+    font-size: 12.5px;
+    color: var(--evui-muted);
+    line-height: 1.45;
+  }
+  .mfi-qr-steps strong { color: var(--evui-text); font-weight: 650; }
+  .mfi-qr-url {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11.5px;
+    color: var(--evui-muted);
+    overflow-wrap: anywhere;
+  }
+  .mfi-local-box {
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+    display: grid;
+    gap: 10px;
+  }
+  .mfi-notice {
+    padding: 9px 12px;
+    border-radius: var(--r-btn);
+    font-size: 12.5px;
+    line-height: 1.45;
+    border: 1px solid color-mix(in srgb, var(--evui-success) 32%, transparent);
+    background: color-mix(in srgb, var(--evui-success) 10%, transparent);
+    color: var(--evui-text);
+  }
+  .mfi-notice.err {
+    border-color: color-mix(in srgb, var(--evui-danger) 38%, transparent);
+    background: color-mix(in srgb, var(--evui-danger) 10%, transparent);
+    color: var(--evui-danger);
+  }
+
+  /* Now Playing media control card (matches Guidance card weight) */
+  .now-playing {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 14px;
+    flex-wrap: wrap;
+    padding: 13px 16px;
+    border-radius: var(--r-well);
+    background: var(--well);
+    border: 1px solid var(--line);
+  }
+  .np-left {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    min-width: 0;
+    flex: 1 1 220px;
+  }
+  .np-emblem {
+    width: 42px;
+    height: 42px;
+    border-radius: 11px;
+    background: var(--active-bg);
+    border: 1px solid color-mix(in srgb, var(--accent) 26%, transparent);
+    color: var(--accent);
+    display: grid;
+    place-items: center;
+    flex: none;
+  }
+  .np-info { min-width: 0; flex: 1; display: grid; gap: 2px; }
+  .np-title { font-size: 15.5px; font-weight: 680; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .np-sub { font-size: 12.5px; color: var(--evui-muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .np-prog {
+    margin-top: 5px;
+    height: 3px;
+    border-radius: 99px;
+    background: var(--line);
+    overflow: hidden;
+  }
+  .np-prog > i {
+    display: block;
+    height: 100%;
+    border-radius: 99px;
+    background: var(--accent);
+  }
+  .np-controls {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    flex: none;
+  }
+  .np-btn {
+    appearance: none;
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    border: 1px solid var(--line-strong);
+    background: var(--evui-card);
+    color: var(--evui-text);
+    display: grid;
+    place-items: center;
+    cursor: pointer;
+    transition: transform .08s ease, border-color .14s;
+  }
+  .np-btn:active { transform: scale(.94); }
+  .np-btn.primary {
+    background: var(--accent);
+    border-color: transparent;
+    color: #fff;
+  }
+
+  /* CarPlay Tuning Sub-panel & Multi-iPhone rows */
+  .cp-tune-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+  }
+  .cp-tune-row:first-child { padding-top: 0; border-top: 0; }
+  .cp-tune-row > span { font-size: 13.5px; font-weight: 550; color: var(--evui-text); }
+  .cp-tune-row > span small { display: block; font-size: 11.5px; font-weight: 400; color: var(--evui-muted); margin-top: 1px; }
+
+  .iphone-list {
+    display: grid;
+    gap: 8px;
+    width: 100%;
+  }
+  .iphone-scroll {
+    max-height: 215px;
+    overflow-y: auto;
+    padding-right: 2px;
+  }
+  .iphone-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding-top: 10px;
+    border-top: 1px solid var(--line);
+  }
+  .iphone-strip-pills {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+    min-width: 0;
+  }
+  .iphone-strip-label {
+    font-size: 12.5px;
+    font-weight: 650;
+    color: var(--evui-muted);
+    margin-right: 2px;
+    white-space: nowrap;
+  }
+  .iphone-pill {
+    appearance: none;
+    min-height: 34px;
+    max-width: 180px;
+    padding: 0 12px;
+    border-radius: 999px;
+    border: 1px solid var(--line-strong);
+    background: var(--well);
+    color: var(--evui-text);
+    font-size: 13px;
+    font-weight: 600;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    cursor: pointer;
+    transition: border-color .14s, background .14s;
+  }
+  .iphone-pill span:last-child {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .iphone-pill:hover { border-color: var(--accent); }
+  .iphone-pill.active {
+    background: var(--active-bg);
+    border-color: var(--accent);
+    color: var(--accent);
+  }
+  .iphone-pill.manage {
+    background: transparent;
+    color: var(--evui-muted);
+    border-style: dashed;
+  }
+  .sheet-tabs {
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    padding: 3px;
+    border-radius: var(--r-btn);
+    background: var(--well);
+    border: 1px solid var(--line);
+  }
+  .sheet-tab {
+    appearance: none;
+    border: 0;
+    background: transparent;
+    color: var(--evui-muted);
+    min-height: 36px;
+    padding: 0 14px;
+    border-radius: calc(var(--r-btn) - 2px);
+    font-size: 13.5px;
+    font-weight: 650;
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    cursor: pointer;
+  }
+  .sheet-tab[aria-selected="true"] {
+    background: var(--evui-card);
+    color: var(--evui-text);
+    box-shadow: 0 1px 4px rgba(0, 0, 0, .14);
+  }
+  .iphone-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+    padding: 10px 12px;
+    border-radius: var(--r-btn);
+    background: var(--evui-card);
+    border: 1px solid var(--line);
+  }
+  .iphone-row.active {
+    border-color: color-mix(in srgb, var(--accent) 42%, var(--line));
+    background: var(--active-bg);
+  }
+  .iphone-meta { display: flex; align-items: center; gap: 9px; min-width: 0; }
+  .iphone-meta b { display: block; font-size: 14px; font-weight: 650; }
+  .iphone-meta small { display: block; font-size: 12px; color: var(--evui-muted); }
+
+  .diag-preview {
+    width: 100%;
+    max-height: 190px;
+    overflow: auto;
+    margin: 0;
+    padding: 10px 12px;
+    border-radius: var(--r-btn);
+    background: var(--evui-card);
+    border: 1px solid var(--line);
+    font: 11.5px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace;
+    color: var(--evui-muted);
+    white-space: pre-wrap;
+    word-break: break-all;
+    user-select: text;
+  }
+
+  @media (max-width: 1060px) {
+    .proto-tabs { grid-template-columns: repeat(auto-fit, minmax(132px, 1fr)); }
+  }
+  @media (max-width: 960px) {
     .shell { padding: 14px 16px 22px; }
-    .oem-grid, .studio-cards, .tactile-grid { grid-template-columns: 1fr; }
-    .tactile-right { grid-template-columns: 1fr; }
+    .cockpit { grid-template-columns: 1fr; }
+    .guide-body { grid-template-columns: 1fr; }
+    .progress-rail, .session-meta { grid-template-columns: 1fr; }
+    .mfi-files, .mfi-qr-box { grid-template-columns: 1fr; }
+    .mfi-qr-box .qr-frame { justify-self: center; }
   }
 </style>
 </head>
-<body>
+<body data-style="hyperos">
 <div class="shell">
   <header class="topbar">
-    <div class="status-lead">
-      <span id="lead-pip" class="pip"></span>
-      <span id="lead-text">正在读取车机投屏状态…</span>
+    <div class="lead">
+      <span id="lead-dot" class="dot"></span>
+      <span id="lead-text">正在读取投屏状态…</span>
     </div>
-    <div class="top-tools">
-      <div id="style-switcher" class="style-seg" role="group" aria-label="界面风格"></div>
-      <button id="open-settings" type="button" class="icon-btn">
-        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2.3" fill="currentColor"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2.3" fill="currentColor"/></svg>
-        <span>设置</span>
-      </button>
-    </div>
+    <div id="top-actions" class="top-actions"></div>
   </header>
 
   <main id="stage" class="stage-root"></main>
 </div>
 
 <div id="sheet-backdrop" class="sheet-backdrop" hidden>
-  <section class="sheet" role="dialog" aria-modal="true" aria-label="投屏高级设置">
+  <section class="sheet" role="dialog" aria-modal="true" aria-label="投屏设置">
     <div class="sheet-head">
-      <h3>投屏设置与维护</h3>
-      <button id="close-settings" type="button" class="act-btn sm">完成</button>
+      <h3>投屏设置</h3>
+      <button id="close-settings" type="button" class="btn sm">完成</button>
     </div>
     <div id="sheet-body"></div>
   </section>
 </div>
 
+<div id="qr-backdrop" class="sheet-backdrop" hidden>
+  <section class="sheet qr-modal" role="dialog" aria-modal="true" aria-label="车机 5 GHz 热点二维码">
+    <div class="sheet-head">
+      <h3>扫码连接车机热点</h3>
+      <button id="close-qr" type="button" class="btn sm">关闭</button>
+    </div>
+    <div id="qr-modal-body" style="display:grid;justify-items:center;gap:12px;width:100%"></div>
+  </section>
+</div>
+
+<input id="mfi-key-input" type="file" accept=".pk8,.pem,.key,.der" hidden>
+<input id="mfi-cert-input" type="file" accept=".p7b,.cer,.crt,.der,.pem" hidden>
+
 <script>
 const $ = (id) => document.getElementById(id);
 
+const PROTO_ICONS = {
+  carplay: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="14" rx="3"/><polygon points="10 8.5 15.5 11 10 13.5 10 8.5" fill="currentColor" stroke="none"/><line x1="8" y1="21" x2="16" y2="21"/></svg>`,
+  android_auto: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 3.5 20 19.5 12 16 4 19.5 12 3.5"/></svg>`,
+  carwith: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><circle cx="17" cy="17" r="3.4"/></svg>`,
+  evui: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 16.5A5.5 5.5 0 0 1 7.5 22"/><path d="M2 12a10 10 0 0 1 10 10"/><path d="M2 7.5V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/><circle cx="3" cy="21" r="1" fill="currentColor" stroke="none"/></svg>`,
+  carlife: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L10.7 5.2"/><path d="M14 11a5 5 0 0 0-7.07 0l-2.12 2.12a5 5 0 0 0 7.07 7.07l1.4-1.4"/></svg>`,
+};
+
+const INFO_ICON = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9.5"/><line x1="12" y1="10.5" x2="12" y2="16.5"/><circle cx="12" cy="7.5" r=".8" fill="currentColor"/></svg>`;
+
+const GUIDE_TABS = [
+  { id: 'carplay', name: 'CarPlay', sub: 'iPhone 无线' },
+  { id: 'android_auto', name: 'Android Auto', sub: '安卓无线' },
+  { id: 'carwith', name: '小米 CarWith', sub: '小米 / 红米' },
+  { id: 'evui', name: 'EVUI 投屏', sub: '安卓全能' },
+  { id: 'carlife', name: 'CarLife', sub: '百度 / O / V' },
+];
 const STYLES = [
-  { id: 'oem', label: '原厂双栏' },
-  { id: 'studio', label: '全景舞台' },
-  { id: 'tactile', label: '精密仪表' },
+  { id: 'hyperos', label: '轻盈双栏' },
+  { id: 'oem', label: '极简双栏' },
+  { id: 'studio', label: '宽屏底栏' },
+  { id: 'tactile', label: '经典仪表' },
 ];
 const MODES = [
   { id: 'auto', label: '自动识别' },
   { id: 'carplay', label: '仅 CarPlay' },
+  { id: 'android_auto', label: '仅 Android Auto' },
   { id: 'evui', label: '仅 EVUI' },
-  { id: 'carlife', label: '仅 CarLife' },
+  { id: 'carlife', label: '仅 CarLife / CarWith' },
 ];
-const PROTO_NAMES = { carplay: '无线 CarPlay', evui: 'EVUI', carlife: 'CarLife / CarWith' };
+const PROTO_NAMES = {
+  carplay: '无线 CarPlay',
+  android_auto: '无线 Android Auto',
+  evui: 'EVUI 投屏',
+  carlife: 'CarLife / CarWith',
+};
 const LAYOUTS = [
-  { id: 'right_split', label: '原车分屏', dim: '1180 × 1040' },
-  { id: 'side_cluster', label: '侧栏仪表', dim: '190 + 1730' },
-  { id: 'full_width', label: '纯净全屏', dim: '1920 × 1040' },
+  { id: 'right_split', label: '原车分屏', dim: '1180×1040' },
+  { id: 'side_cluster', label: '侧栏仪表', dim: '190+1730' },
+  { id: 'full_width', label: '纯净全屏', dim: '1920×1040' },
 ];
 
 let busy = false;
@@ -602,17 +1364,41 @@ let shownKey = '';
 let askingKey = '';
 let askTimer = 0;
 let sheetOpen = false;
+let qrOpen = false;
 let lastPayload = null;
 let actionRegistry = new Map();
 let actionSeq = 0;
 
-let localStyle = (() => {
-  try { return localStorage.getItem('evui.connect.ui_style'); } catch (_) { return null; }
-})();
+let localStyle = readStore('evui.connect.ui_style');
+let activeGuide = readStore('evui.connect.guide_tab') || '';
+let userPickedGuide = Boolean(activeGuide);
+let carwithVia = readStore('evui.connect.carwith_via') || 'evui';
+
 let optimisticStyle = null;
 let optimisticStyleUntil = 0;
 let optimisticMode = null;
 let optimisticModeUntil = 0;
+
+let mfiDraftKey = null;
+let mfiDraftCert = null;
+let mfiUploading = false;
+let mfiLocalErr = '';
+let mfiLocalPickerOpen = false;
+let settingsTab = 'general';
+let sheetScrollTarget = '';
+
+let diagExporting = false;
+let diagNotice = '';
+let diagNoticeErr = false;
+let diagText = '';
+let diagPreviewOpen = false;
+
+function readStore(k) {
+  try { return localStorage.getItem(k); } catch (_) { return null; }
+}
+function writeStore(k, v) {
+  try { localStorage.setItem(k, v); } catch (_) {}
+}
 
 function esc(v) {
   return String(v == null ? '' : v)
@@ -638,45 +1424,38 @@ function qrPath(rows) {
   return { size, d };
 }
 
-function renderQrHtml(rows) {
+function renderQrHtml(rows, zoom = false) {
   const q = qrPath(rows);
   if (!q) return '';
-  return `<div class="qr-box"><svg viewBox="0 0 ${q.size} ${q.size}" shape-rendering="crispEdges" role="img" aria-label="车机 5 GHz 热点二维码"><path fill="#111214" d="${q.d}"/></svg></div>`;
+  return `<div class="qr-frame ${zoom ? 'zoom' : ''}"><svg viewBox="0 0 ${q.size} ${q.size}" shape-rendering="crispEdges" role="img" aria-label="车机 5 GHz 热点二维码"><path fill="#111214" d="${q.d}"/></svg></div>`;
 }
 
 function layoutSvg(kind, active) {
-  const stroke = active ? 'currentColor' : 'color-mix(in srgb, currentColor 58%, transparent)';
+  const stroke = active ? 'currentColor' : 'color-mix(in srgb, currentColor 55%, transparent)';
   const fillProj = active
-    ? 'color-mix(in srgb, currentColor 24%, transparent)'
-    : 'color-mix(in srgb, currentColor 9%, transparent)';
+    ? 'color-mix(in srgb, currentColor 22%, transparent)'
+    : 'color-mix(in srgb, currentColor 8%, transparent)';
   const fillAux = 'color-mix(in srgb, currentColor 11%, transparent)';
   if (kind === 'right_split') {
-    return `<svg width="84" height="46" viewBox="0 0 96 54" fill="none">
+    return `<svg width="78" height="42" viewBox="0 0 96 54" fill="none">
       <rect x="2" y="2" width="92" height="50" rx="6" stroke="${stroke}" stroke-width="1.8"/>
       <line x1="36" y1="4" x2="36" y2="50" stroke="${stroke}" stroke-width="1.3" stroke-dasharray="2.5 2.5"/>
       <rect x="39" y="6" width="51" height="42" rx="3.5" fill="${fillProj}"/>
-      <circle cx="19" cy="27" r="6.5" stroke="${stroke}" stroke-width="1.3" opacity=".65"/>
+      <circle cx="19" cy="27" r="6" stroke="${stroke}" stroke-width="1.3" opacity=".6"/>
     </svg>`;
   }
   if (kind === 'side_cluster') {
-    return `<svg width="84" height="46" viewBox="0 0 96 54" fill="none">
+    return `<svg width="78" height="42" viewBox="0 0 96 54" fill="none">
       <rect x="2" y="2" width="92" height="50" rx="6" stroke="${stroke}" stroke-width="1.8"/>
       <rect x="6" y="6" width="13" height="42" rx="3" fill="${fillAux}"/>
       <rect x="22" y="6" width="68" height="42" rx="3.5" fill="${fillProj}"/>
     </svg>`;
   }
-  return `<svg width="84" height="46" viewBox="0 0 96 54" fill="none">
+  return `<svg width="78" height="42" viewBox="0 0 96 54" fill="none">
     <rect x="2" y="2" width="92" height="50" rx="6" stroke="${stroke}" stroke-width="1.8"/>
     <rect x="6" y="6" width="84" height="42" rx="3.5" fill="${fillProj}"/>
   </svg>`;
 }
-
-const SVG = {
-  phone: `<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="6" y="2.5" width="12" height="19" rx="2.8"/><line x1="10" y1="18.5" x2="14" y2="18.5" stroke-linecap="round"/></svg>`,
-  speaker: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M15.5 8.5a5 5 0 0 1 0 7"/><path d="M18.8 5.8a9 9 0 0 1 0 12.4"/></svg>`,
-  bt: `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><polyline points="6.5 6.5 17.5 17.5 12 22 12 2 17.5 6.5 6.5 17.5"/></svg>`,
-  layout: `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/></svg>`,
-};
 
 function openBluetoothSettings() {
   if (window.parent !== window) {
@@ -688,20 +1467,18 @@ function openBluetoothSettings() {
 
 function regBtn(spec, extraCls = '') {
   const key = spec.key || JSON.stringify(spec.request || spec.action || spec.label);
-  const sure = spec.confirm && askingKey === key;
+  const sure = Boolean(spec.confirm && askingKey === key);
   const id = `a_${++actionSeq}`;
   actionRegistry.set(id, { ...spec, key, sure });
-  const styleCls = sure
+  const cls = sure
     ? 'sure'
-    : spec.variant === 'solid'
-    ? 'solid'
-    : spec.variant === 'brand' || spec.primary
-    ? 'solid'
+    : (spec.variant === 'primary' || spec.primary)
+    ? 'primary'
     : spec.variant === 'danger'
-    ? 'danger-soft'
+    ? 'danger'
     : '';
   const dis = (busy || spec.disabled) ? 'disabled' : '';
-  return `<button type="button" data-act="${id}" class="act-btn ${styleCls} ${extraCls}" ${dis}>${esc(sure ? spec.confirm : spec.label)}</button>`;
+  return `<button type="button" data-act="${id}" class="btn ${cls} ${extraCls}" ${dis}>${esc(sure ? spec.confirm : spec.label)}</button>`;
 }
 
 function regCustom(fn) {
@@ -739,57 +1516,112 @@ function fmtDist(m) {
   return m >= 1000 ? `${(m / 1000).toFixed(1)} km` : `${m} m`;
 }
 
-function renderGuidanceHtml(g, amberAccent = false) {
-  if (!g || !g.active) return '';
-  const dist = g.next_maneuver_display || fmtDist(g.next_maneuver_m) || (g.state === 'rerouting' ? '重新规划' : '导航中');
-  const road = g.instruction || g.after_road || g.current_road || '跟随导航路线';
+function fmtTimeMs(ms) {
+  if (typeof ms !== 'number' || !Number.isFinite(ms) || ms < 0) return '';
+  const total = Math.floor(ms / 1000);
+  const m = Math.floor(total / 60);
+  const s = total % 60;
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function renderNowPlayingHtml(np) {
+  if (!np || !np.active) return '';
   const subParts = [];
-  if (g.source_app) subParts.push(g.source_app);
-  if (g.destination) subParts.push(g.destination);
-  if (typeof g.remaining_m === 'number') subParts.push(`剩余 ${fmtDist(g.remaining_m)}`);
-  if (typeof g.remaining_s === 'number') subParts.push(`约 ${Math.max(1, Math.round(g.remaining_s / 60))} 分钟`);
-  const lanes = (g.lanes || []).map((l) => {
-    const cls = l.status === 2 ? 'pref' : l.status === 1 ? 'good' : '';
-    return `<span class="lane-chip ${cls}">${esc(laneArrow(l.angles))}</span>`;
-  }).join('');
-  const badgeStyle = amberAccent ? 'style="background:var(--c-amber);color:#111214"' : '';
+  if (np.artist) subParts.push(np.artist);
+  if (np.album) subParts.push(np.album);
+  if (np.app_name) subParts.push(np.app_name);
+  const dur = typeof np.duration_ms === 'number' && np.duration_ms > 0 ? np.duration_ms : 0;
+  const elap = typeof np.elapsed_ms === 'number' ? Math.min(dur || np.elapsed_ms, np.elapsed_ms) : 0;
+  const pct = dur > 0 ? Math.max(0, Math.min(100, Math.round((elap / dur) * 100))) : 0;
+  const timeStr = dur > 0 ? `${fmtTimeMs(elap)} / ${fmtTimeMs(dur)}` : '';
+  if (timeStr) subParts.push(timeStr);
+
+  const prevAct = regCustom(() => send({ do: 'key', phone: 'media-previous' }));
+  const toggleAct = regCustom(() => send({ do: 'key', phone: 'media-play-pause' }));
+  const nextAct = regCustom(() => send({ do: 'key', phone: 'media-next' }));
+
+  const playIcon = np.playing
+    ? `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>`
+    : `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="7 5 19 12 7 19 7 5"/></svg>`;
+
   return `
-    <div class="well guidance-box">
-      <div class="evui-row" style="min-width:0;flex:1 1 240px;gap:14px">
-        <div class="maneuver-badge" ${badgeStyle}>${esc(maneuverArrow(g.maneuver_type))}</div>
-        <div style="min-width:0">
-          <div class="evui-row evui-wrap" style="gap:10px;align-items:baseline">
-            <span class="evui-num" style="font-size:24px;font-weight:750">${esc(dist)}</span>
-            <span style="font-size:17px;font-weight:650">${esc(road)}</span>
-          </div>
-          ${subParts.length ? `<div class="evui-num" style="font-size:13px;color:var(--evui-muted);margin-top:3px">${esc(subParts.join(' · '))}</div>` : ''}
+    <div class="now-playing">
+      <div class="np-left">
+        <div class="np-emblem" aria-hidden="true">
+          <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></svg>
+        </div>
+        <div class="np-info">
+          <div class="np-title">${esc(np.title || np.app_name || '正在播放')}</div>
+          ${subParts.length ? `<div class="np-sub evui-num">${esc(subParts.join(' · '))}</div>` : ''}
+          ${dur > 0 ? `<div class="np-prog"><i style="width:${pct}%"></i></div>` : ''}
         </div>
       </div>
-      ${lanes ? `<div class="lanes-row">${lanes}</div>` : ''}
+      <div class="np-controls">
+        <button type="button" data-act="${prevAct}" class="np-btn" aria-label="上一曲" ${busy ? 'disabled' : ''}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="19 6 9 12 19 18 19 6"/><rect x="5" y="6" width="2.4" height="12" rx="1"/></svg>
+        </button>
+        <button type="button" data-act="${toggleAct}" class="np-btn primary" aria-label="${np.playing ? '暂停' : '播放'}" ${busy ? 'disabled' : ''}>
+          ${playIcon}
+        </button>
+        <button type="button" data-act="${nextAct}" class="np-btn" aria-label="下一曲" ${busy ? 'disabled' : ''}>
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><polygon points="5 6 15 12 5 18 5 6"/><rect x="16.6" y="6" width="2.4" height="12" rx="1"/></svg>
+        </button>
+      </div>
     </div>`;
 }
 
-/* Normalize daemon state into one clean, jargon-free view model consumed by all 3 UI styles. */
+function renderGuidanceHtml(g) {
+  if (!g || !g.active) return '';
+  const dist = g.next_maneuver_display || fmtDist(g.next_maneuver_m) || (g.state === 'rerouting' ? '重新规划' : '导航中');
+  const road = g.instruction || g.after_road || g.current_road || '跟随导航路线';
+  const sub = [];
+  if (g.source_app) sub.push(g.source_app);
+  if (g.destination) sub.push(g.destination);
+  if (typeof g.remaining_m === 'number') sub.push(`剩余 ${fmtDist(g.remaining_m)}`);
+  if (typeof g.remaining_s === 'number') sub.push(`约 ${Math.max(1, Math.round(g.remaining_s / 60))} 分钟`);
+  const lanes = (g.lanes || []).map((l) => {
+    const cls = l.status === 2 ? 'pref' : l.status === 1 ? 'good' : '';
+    return `<span class="lane ${cls}">${esc(laneArrow(l.angles))}</span>`;
+  }).join('');
+  return `
+    <div class="guidance">
+      <div class="evui-row" style="min-width:0;flex:1 1 220px;gap:12px">
+        <div class="maneuver">${esc(maneuverArrow(g.maneuver_type))}</div>
+        <div style="min-width:0">
+          <div class="evui-row evui-wrap" style="gap:8px;align-items:baseline">
+            <span class="evui-num" style="font-size:22px;font-weight:750">${esc(dist)}</span>
+            <span style="font-size:16px;font-weight:650">${esc(road)}</span>
+          </div>
+          ${sub.length ? `<div class="evui-num" style="font-size:13px;color:var(--evui-muted);margin-top:2px">${esc(sub.join(' · '))}</div>` : ''}
+        </div>
+      </div>
+      ${lanes ? `<div class="lanes">${lanes}</div>` : ''}
+    </div>`;
+}
+
 function deriveModel(payload) {
   const { running, reason, status } = payload;
   const s = status || {};
   const hotspot = s.hotspot || {};
   const cp = s.carplay || null;
+  const aa = s.android_auto || null;
   const phone = s.phone || {};
+  const devices = Array.isArray(s.devices) ? s.devices : [];
   const page = running
-    ? (s.page || { title: '正在启动', body: '正在初始化投屏服务…' })
+    ? (s.page || { title: '正在启动', body: '正在初始化投屏服务…', buttons: [], phones: [] })
     : {
-        title: '投屏服务未运行',
-        body: s.state === 'unsupported' ? s.message : (reason || '启动后即可使用无线 CarPlay、EVUI 与 CarLife / CarWith。'),
+        title: '投屏服务未启动',
+        body: s.state === 'unsupported' ? s.message : (reason || '启动后可使用 CarPlay、Android Auto、小米 CarWith、EVUI 与 CarLife。'),
         buttons: [{ label: '启动投屏服务', primary: true, action: 'start' }],
+        phones: [],
       };
 
-  const serverStyle = s.ui_style || localStyle || 'oem';
+  const serverStyle = s.ui_style || localStyle || 'hyperos';
   if (optimisticStyle && (optimisticStyle === serverStyle || Date.now() > optimisticStyleUntil)) {
     optimisticStyle = null;
   }
   const uiStyle = optimisticStyle || serverStyle;
-  try { localStorage.setItem('evui.connect.ui_style', uiStyle); } catch (_) {}
+  writeStore('evui.connect.ui_style', uiStyle);
 
   const serverMode = s.projection_mode || 'auto';
   if (optimisticMode && (optimisticMode === serverMode || Date.now() > optimisticModeUntil)) {
@@ -799,72 +1631,89 @@ function deriveModel(payload) {
 
   const hsState = hotspot.state || 'off';
   const hsReady = hsState === 'ready';
+  const hsJoined = Boolean(hotspot.joined) || (page.done >= 1 && running) || devices.some((d) => d.present);
   const canToggleHs = Boolean(hotspot.can_toggle);
   const shareKnown = Boolean(hotspot.external && typeof hotspot.share_cellular === 'boolean');
   const shareActive = hotspot.share_cellular === true;
 
-  const minutes = page.since_ms ? Math.floor((Date.now() - page.since_ms) / 60000) : 0;
-  const isSession = !running
-    || s.state === 'error'
-    || Boolean(phone.connected)
-    || Boolean(page.since_ms)
-    || (page.buttons || []).some((b) => b.request && ['connect', 'cancel', 'dismiss', 'disconnect', 'hide', 'open', 'hear_phone'].includes(b.request.do));
-
-  // Actionable setup banner ONLY when something actually needs user intervention (silent when healthy!)
-  let setupBanner = null;
-  if (running && !isSession) {
-    if (cp && cp.stage === 'switching') {
-      setupBanner = { kind: 'info', title: '正在切换车机蓝牙协议栈…', sub: '纯内存无损切换，约需 6 秒自动就绪', buttons: [] };
-    } else if (hsState === 'starting') {
-      setupBanner = { kind: 'info', title: '正在启动车机 5 GHz 无线通道…', sub: '稍候几秒即可自动连接', buttons: [] };
-    } else if (hsState === 'waiting') {
-      setupBanner = { kind: 'warn', title: '请先在车机顶栏打开 Wi-Fi', sub: hotspot.message || '打开车机 Wi-Fi 后，5 GHz 投屏通道会自动恢复', buttons: [] };
-    } else if (!hsReady && canToggleHs && hsState === 'off') {
-      const btns = [{ label: '开启 5 GHz 通道', variant: 'solid', request: { do: 'set_hotspot_enabled', phone: 'on' } }];
-      if (cp && cp.can_switch_bluez && !cp.bluez_ready && mode !== 'evui' && mode !== 'carlife') {
-        btns.push({ label: '开启 CarPlay 蓝牙', confirm: '确认切换（内存无损）', request: { do: 'enable_carplay_bt' } });
-      }
-      setupBanner = { kind: 'warn', title: '无线投屏通道尚未开启', sub: '开启车机自带 5 GHz 通道，无需打开手机个人热点', buttons: btns };
-    } else if (cp && cp.can_switch_bluez && !cp.bluez_ready && mode !== 'evui' && mode !== 'carlife') {
-      setupBanner = {
-        kind: 'warn',
-        title: '无线 CarPlay 需启用内置蓝牙栈',
-        sub: '纯内存无损切换，重启车机即自动恢复原厂状态',
-        buttons: [{ label: '一键启用 CarPlay 蓝牙', variant: 'solid', confirm: '确认切换（内存无损）', request: { do: 'enable_carplay_bt' } }],
-      };
-    } else if (cp && cp.held_back && hsReady && cp.bluez_ready && cp.mfi_ready && mode !== 'evui' && mode !== 'carlife') {
-      setupBanner = {
-        kind: 'info',
-        title: '无线 CarPlay 已暂停自动重连',
-        sub: '避免手动断开后反复弹回',
-        buttons: [{ label: '重新拉起 CarPlay', variant: 'solid', request: { do: 'reconnect_carplay' } }],
-      };
-    }
+  let phase = phone.phase || '';
+  if (!phase) {
+    if (running && s.state === 'projecting' && phone.connected) phase = 'playing';
+    else if (running && phone.connected) phase = 'waiting_picture';
+    else phase = 'idle';
   }
+  const isPlaying = running && phase === 'playing';
+  const isHandshaking = running && ['connecting', 'retrying', 'approval', 'waiting_picture'].includes(phase);
+  const isFailed = running && phase === 'failed';
+  const isSession = !running || s.state === 'error' || isPlaying || isHandshaking || isFailed;
+  const minutes = page.since_ms ? Math.floor((Date.now() - page.since_ms) / 60000) : 0;
+
+  if (!userPickedGuide) {
+    if (mode === 'carplay') activeGuide = 'carplay';
+    else if (mode === 'android_auto') activeGuide = 'android_auto';
+    else if (mode === 'evui') activeGuide = 'evui';
+    else if (mode === 'carlife') activeGuide = 'carwith';
+    else if (devices.some((d) => d.present && d.protocol === 'carlife')) activeGuide = 'carwith';
+    else if (devices.some((d) => d.present && d.protocol === 'evui')) activeGuide = 'evui';
+    else if (aa && aa.connected_phone) activeGuide = 'android_auto';
+    else activeGuide = 'carplay';
+  }
+  if (!GUIDE_TABS.some((t) => t.id === activeGuide)) activeGuide = 'carplay';
 
   // Top status lead line
-  let pipCls = '';
+  let dotCls = '';
   let leadHtml = '';
+  const aaTriggering = aa && ['aa_starting', 'aa_wifi_requested', 'aa_wifi_sent', 'aa_start_accepted', 'aa_wifi_connected'].includes(aa.stage);
+  const cpTriggering = cp && ['iap2_starting', 'iap2_identified', 'iap2_authenticated', 'wifi_sent', 'carplay_started'].includes(cp.stage);
+
   if (!running) {
-    pipCls = s.state === 'unsupported' ? 'bad' : '';
-    leadHtml = `<b>投屏未运行</b>`;
+    dotCls = s.state === 'unsupported' ? 'bad' : '';
+    leadHtml = `<b>投屏未启动</b>`;
   } else if (s.state === 'error') {
-    pipCls = 'warn';
+    dotCls = 'warn';
     leadHtml = `<b>安全隐藏中</b> · ${esc(s.message || '等待读取挡位')}`;
-  } else if (phone.connected) {
-    pipCls = 'ok';
+  } else if (isPlaying) {
+    dotCls = 'ok';
     const pName = PROTO_NAMES[phone.protocol] || '无线投屏';
-    leadHtml = `<b>${esc(phone.name || pName)}</b> · ${esc(pName)}${minutes > 0 ? ` · ${minutes} 分钟` : ''}`;
-  } else if (setupBanner && setupBanner.kind === 'warn') {
-    pipCls = 'warn';
-    leadHtml = `<b>待准备</b> · ${esc(setupBanner.title)}`;
+    const vis = phone.minimized ? '画面已收起' : '投屏中';
+    const npTitle = (s.now_playing && s.now_playing.active && s.now_playing.title)
+      ? ` · ♫ ${s.now_playing.title}`
+      : '';
+    leadHtml = `<b>${esc(phone.name || pName)}</b> · ${esc(pName)} · ${vis}${minutes > 0 ? ` · ${minutes} 分钟` : ''}${esc(npTitle)}`;
+  } else if (isHandshaking) {
+    dotCls = 'warn';
+    const pName = PROTO_NAMES[phone.protocol] || '手机';
+    const stageText = {
+      connecting: '正在建立连接…',
+      retrying: '正在重新连接…',
+      approval: '请在手机上点“允许连接”',
+      waiting_picture: '已连上，等待画面…',
+    }[phase] || '正在连接…';
+    leadHtml = `<b>${esc(phone.name || pName)}</b> · ${stageText}`;
+  } else if (isFailed) {
+    dotCls = 'warn';
+    leadHtml = `<b>连接未完成</b> · ${esc(page.title || '请查看提示')}`;
+  } else if (cpTriggering) {
+    dotCls = 'warn';
+    leadHtml = `<b>正在拉起 CarPlay</b> · ${esc(cp.detail || '请保持 iPhone 解锁')}`;
+  } else if (aaTriggering) {
+    dotCls = 'warn';
+    leadHtml = `<b>正在拉起 Android Auto</b> · ${esc(aa.detail || '请稍候')}`;
+  } else if (hsState === 'starting') {
+    dotCls = 'warn';
+    leadHtml = `<b>热点启动中</b> · 请稍候`;
+  } else if (hsJoined) {
+    dotCls = 'ok';
+    const presentDev = devices.find((d) => d.present);
+    leadHtml = presentDev
+      ? `<b>已发现 ${esc(presentDev.name)}</b> · ${presentDev.casting_enabled ? '可以连接' : '等待手机开始投屏'}`
+      : `<b>手机已连入热点</b> · 请在手机上发起投屏`;
   } else if (hsReady) {
-    pipCls = 'ok';
-    const modeNote = mode === 'auto' ? '全部协议监听中' : `已锁定 ${(MODES.find((m) => m.id === mode) || {}).label || mode}`;
-    leadHtml = `<b>准备就绪</b> · ${esc(modeNote)}`;
+    dotCls = 'ok';
+    leadHtml = `<b>EVUI 投屏</b> · 等待手机接入`;
   } else {
-    pipCls = 'warn';
-    leadHtml = `<b>${esc(s.message || '等待手机接入')}</b>`;
+    dotCls = 'warn';
+    leadHtml = `<b>EVUI 投屏</b> · 请先开启 5 GHz 热点`;
   }
 
   return {
@@ -873,15 +1722,21 @@ function deriveModel(payload) {
     hotspot,
     hsState,
     hsReady,
+    hsJoined,
     canToggleHs,
     shareKnown,
     shareActive,
     cp,
+    aa,
     phone,
+    devices,
     page,
-    minutes,
+    phase,
+    isPlaying,
+    isHandshaking,
+    isFailed,
     isSession,
-    setupBanner,
+    minutes,
     uiStyle,
     mode,
     audioMode: s.audio_mode || 'cabin_pipewire',
@@ -890,130 +1745,671 @@ function deriveModel(payload) {
     cpScale: s.carplay_scale || 'standard',
     autoHotspot: Boolean(s.auto_hotspot),
     guidance: (running && s.guidance && s.guidance.active) ? s.guidance : null,
-    pipCls,
+    nowPlaying: (running && s.now_playing && s.now_playing.active) ? s.now_playing : null,
+    diagExportedMs: s.diagnostics_exported_ms || null,
+    diagError: s.diagnostics_error || '',
+    errorReport: s.error_report || null,
+    dotCls,
     leadHtml,
   };
 }
 
-/* =========================================================================
-   Render Scheme A: OEM Minimalist (Left Device Stage + Right Control Pod)
-   ========================================================================= */
-function renderOem(m) {
-  const { running, s, hotspot, hsState, hsReady, canToggleHs, shareKnown, shareActive, cp, phone, page, minutes, isSession, setupBanner } = m;
+function modeConflictFor(guideId, mode) {
+  if (mode === 'auto') return null;
+  if (guideId === 'carplay' && mode !== 'carplay') return '当前已锁定其他协议，暂不接收 CarPlay';
+  if (guideId === 'android_auto' && mode !== 'android_auto') return '当前已锁定其他协议，暂不接收 Android Auto';
+  if (guideId === 'evui' && mode !== 'evui') return '当前已锁定其他协议，暂不接收 EVUI 投屏';
+  if (guideId === 'carlife' && mode !== 'carlife') return '当前已锁定其他协议，暂不接收 CarLife';
+  if (guideId === 'carwith') {
+    if (carwithVia === 'evui' && mode !== 'evui') return 'EVUI 方式需要允许接收 EVUI 协议';
+    if (carwithVia === 'system' && mode !== 'carlife') return '系统无线 CarWith 需要允许接收 CarLife 协议';
+  }
+  return null;
+}
 
-  let leftBody = '';
-  if (isSession) {
-    const protoBadge = (phone.connected && PROTO_NAMES[phone.protocol])
-      ? `<span class="platform-pill">${esc(PROTO_NAMES[phone.protocol])}</span>`
-      : '';
-    const btns = (page.buttons || []).map((b, idx) => regBtn({
-      ...b,
-      variant: b.request && b.request.do === 'disconnect' ? 'danger' : (b.primary || idx === 0 ? 'solid' : ''),
-    }, 'lg')).join('');
-    leftBody = `
-      <div class="oem-headline">
-        <div class="evui-row evui-wrap" style="gap:10px">
-          <h1>${esc(page.title)}</h1>
-          ${protoBadge}
+function tabDotClass(tabId, m) {
+  const { hsReady, cp, aa, devices, hsJoined, mode } = m;
+  if (modeConflictFor(tabId, mode)) return 'warn';
+  if (tabId === 'carplay') {
+    if (cp && cp.ready) return 'ok';
+    if (!hsReady || (cp && !cp.bluez_ready)) return 'warn';
+    return '';
+  }
+  if (tabId === 'android_auto') {
+    if (aa && aa.ready) return 'ok';
+    if (!hsReady || (aa && !aa.bluez_ready)) return 'warn';
+    return '';
+  }
+  if (tabId === 'evui') {
+    if (devices.some((d) => d.present && d.protocol === 'evui')) return 'ok';
+    return hsReady ? 'ok' : 'warn';
+  }
+  if (tabId === 'carwith' || tabId === 'carlife') {
+    if (devices.some((d) => d.present && (d.protocol === 'carlife' || (tabId === 'carwith' && d.protocol === 'evui')))) return 'ok';
+    return hsReady || hsJoined ? 'ok' : 'warn';
+  }
+  return '';
+}
+
+function renderStepHtml(idx, st) {
+  const mark = st.status === 'done' ? '✓' : st.status === 'warn' ? '!' : String(idx + 1);
+  const acts = (st.buttons || []).map((b) => regBtn(b, 'sm')).join('');
+  return `
+    <div class="step ${st.status}">
+      <div class="step-num">${mark}</div>
+      <div class="step-content">
+        <div class="step-head">
+          <span class="step-title">${esc(st.title)}</span>
+          ${st.badge ? `<span class="step-state">${esc(st.badge)}</span>` : ''}
         </div>
-        <p>${esc(page.body)}${minutes > 0 ? ` · 已持续 ${minutes} 分钟` : ''}</p>
-        ${page.note ? `<p style="color:${page.warning ? 'var(--evui-warning)' : 'var(--evui-muted)'};font-size:14px;margin-top:8px">${esc(page.note)}</p>` : ''}
+        ${st.desc ? `<div class="step-desc">${esc(st.desc)}</div>` : ''}
+        ${acts ? `<div class="step-acts">${acts}</div>` : ''}
       </div>
-      ${renderGuidanceHtml(m.guidance)}
-      ${btns ? `<div class="evui-row evui-wrap" style="gap:12px">${btns}</div>` : ''}`;
-  } else {
-    const phones = page.phones || [];
+    </div>`;
+}
+
+function buildHotspotStep(m, allowFallbackNote) {
+  const { hotspot, hsState, hsReady, canToggleHs } = m;
+  if (hsReady) {
+    return {
+      status: 'done',
+      title: `车机 5 GHz 热点（${hotspot.ssid || '已开启'}）`,
+      badge: '已开启',
+      desc: '',
+    };
+  }
+  if (hsState === 'starting') {
+    return {
+      status: 'now',
+      title: '正在启动车机 5 GHz 热点',
+      badge: '启动中',
+      desc: '通常需要 3~5 秒，启动完成后即可连接',
+    };
+  }
+  if (hsState === 'waiting') {
+    return {
+      status: 'warn',
+      title: '请先在车机顶栏打开 Wi-Fi',
+      badge: '待操作',
+      desc: hotspot.message || '打开车机 Wi-Fi 后，5 GHz 热点会自动开启',
+    };
+  }
+  if (hsState === 'failed') {
+    return {
+      status: 'warn',
+      title: allowFallbackNote ? '用车机 Wi-Fi 连入手机热点' : '当前车机不支持内置热点',
+      badge: '受限',
+      desc: allowFallbackNote
+        ? '本车暂不支持内置 5 GHz 热点，可打开手机个人热点并让车机 Wi-Fi 连入'
+        : (hotspot.message || '此协议依赖车机 5 GHz 热点'),
+    };
+  }
+  return {
+    status: 'now',
+    title: '开启车机 5 GHz 热点',
+    badge: '下一步',
+    desc: '通过车机自带 5 GHz 通道直连，无需打开手机个人热点',
+    buttons: canToggleHs
+      ? [{ label: '开启 5 GHz 热点', variant: 'primary', request: { do: 'set_hotspot_enabled', phone: 'on' } }]
+      : [],
+  };
+}
+
+function buildBluezStep(m, requireMfi, s1Done) {
+  const { cp, aa } = m;
+  const bluezReady = cp ? cp.bluez_ready : (aa ? aa.bluez_ready : false);
+  const canSwitch = cp ? cp.can_switch_bluez : (aa ? aa.can_switch_bluez : false);
+  const btStage = cp ? cp.stage : (aa ? aa.stage : '');
+  const btDetail = cp ? cp.detail : (aa ? aa.detail : '');
+
+  if (!cp && !aa) {
+    return { status: 'todo', title: '蓝牙无线通道', badge: '读取中', desc: '正在检查车机蓝牙状态' };
+  }
+  if (btStage === 'switching') {
+    return { status: 'now', title: '正在切换兼容蓝牙栈', badge: '切换中', desc: '纯内存无损切换，约 6 秒自动完成' };
+  }
+  if (btStage === 'switch_error') {
+    return {
+      status: 'warn',
+      title: '蓝牙协议栈切换未完成',
+      badge: '需重试',
+      desc: btDetail || '切换蓝牙栈时出错，可重新尝试',
+      buttons: canSwitch
+        ? [{ label: '重试启用蓝牙栈', variant: 'primary', confirm: '确认切换', request: { do: 'enable_carplay_bt' } }]
+        : [],
+    };
+  }
+  if (!bluezReady) {
+    return {
+      status: s1Done ? 'now' : 'warn',
+      title: '启用兼容蓝牙栈',
+      badge: '待启用',
+      desc: canSwitch
+        ? (requireMfi ? '纯内存无损切换，重启自动恢复原厂蓝牙' : '启用后支持蓝牙自动拉起无线 Android Auto（无需 MFi 芯片）')
+        : (btDetail || '当前车机蓝牙暂不支持自动拉起'),
+      buttons: canSwitch
+        ? [{ label: '一键启用蓝牙栈', variant: 'primary', confirm: '确认切换', request: { do: 'enable_carplay_bt' } }]
+        : [],
+    };
+  }
+  if (requireMfi && cp && !cp.mfi_ready) {
+    return {
+      status: 'warn',
+      title: 'CarPlay 无线认证未就绪',
+      badge: '缺少证书',
+      desc: '当前车机未检测到内置 MFi 芯片，可用手机扫码或手套箱 U 盘导入 identity.pk8 与 certificate.p7b',
+      buttons: [
+        { label: '手机扫码导入证书', variant: 'primary', onClick: openMfiQrUpload },
+        { label: '从 U 盘导入', onClick: triggerUsbMfiImport },
+      ],
+    };
+  }
+  const mfiBadge = requireMfi
+    ? (cp && cp.mfi_source === 'files' ? '自定义证书就绪' : '硬件芯片就绪')
+    : '已就绪';
+  return {
+    status: 'done',
+    title: requireMfi ? '蓝牙协议栈与 MFi 认证' : '蓝牙协议栈（无需认证芯片）',
+    badge: mfiBadge,
+    desc: '',
+  };
+}
+
+function buildGuideContent(m) {
+  const { hotspot, hsReady, hsJoined, cp, aa, devices, mode } = m;
+  const conflict = modeConflictFor(activeGuide, mode);
+  const conflictBar = conflict ? `
+    <div class="notice-bar warn">
+      <span>${esc(conflict)}</span>
+      ${regBtn({ label: '切换为自动识别', variant: 'primary', request: { do: 'set_projection_mode', phone: 'auto' } }, 'sm')}
+    </div>` : '';
+
+  let headTitle = '';
+  let headReady = { cls: '', text: '' };
+  let headRight = '';
+  let steps = [];
+  let companionHtml = '';
+  let footHtml = '';
+  let deviceListHtml = '';
+
+  const presentEvui = devices.filter((d) => d.present && d.protocol === 'evui');
+  const presentCarLife = devices.filter((d) => d.present && d.protocol === 'carlife');
+  const offlineRemembered = devices.filter((d) => !d.present && d.remembered);
+
+  const openQrAct = regCustom(() => {
+    qrOpen = true;
+    shownKey = '';
+    if (lastPayload) show(lastPayload);
+  });
+
+  const wifiQrCompanion = () => {
+    if (!hsReady || !hotspot.qr) return '';
+    return `
+      <aside class="companion">
+        <button type="button" data-act="${openQrAct}" class="qr-trigger" title="点击放大二维码">
+          ${renderQrHtml(hotspot.qr, false)}
+          <span class="qr-hint">点击放大扫码</span>
+        </button>
+        <div class="wifi-cred">
+          <strong>${esc(hotspot.ssid || '5 GHz 热点')}</strong>
+          <span class="evui-num">密码 ${esc(hotspot.passphrase || '')}</span>
+        </div>
+        ${hsJoined ? `<div class="wifi-joined">✓ 已有手机连入热点</div>` : ''}
+      </aside>`;
+  };
+
+  if (activeGuide === 'carplay') {
+    headTitle = '无线 CarPlay';
+    const s1 = buildHotspotStep(m, false);
+    const s2 = buildBluezStep(m, true, s1.status === 'done');
+    const prereqReady = s1.status === 'done' && s2.status === 'done' && !conflict;
+    if (!prereqReady && !conflict) {
+      headReady = {
+        cls: 'warn',
+        text: s1.status !== 'done' ? '待开热点' : (cp && cp.bluez_ready && !cp.mfi_ready ? '缺少证书' : '待启用蓝牙'),
+      };
+    }
+
+    const cpFps = (cp && cp.fps) || 60;
+    const cpCodec = (cp && cp.hevc === false) ? 'H.264' : 'H.265';
+    const gpsShort = { off: '手机 GPS', auto: '车顶 GPS', wgs84: 'WGS-84', gcj02: 'GCJ-02' };
+    const cpGpsLabel = gpsShort[(cp && cp.gps_mode) || 'auto'] || '车顶 GPS';
+    const openCpTuneAct = regCustom(() => {
+      sheetOpen = true;
+      settingsTab = 'carplay';
+      sheetScrollTarget = '';
+      shownKey = '';
+      if (lastPayload) show(lastPayload);
+    });
+    headRight = `<button type="button" data-act="${openCpTuneAct}" class="mode-chip evui-num" title="调整 CarPlay 画质与定位">${cpFps} fps · ${cpCodec} · ${esc(cpGpsLabel)}</button>`;
+
     const iapActive = cp && ['iap2_starting', 'iap2_identified', 'iap2_authenticated', 'wifi_sent', 'carplay_started'].includes(cp.stage);
-    const headlineTitle = iapActive
-      ? (cp.connected_phone ? `正在握手 ${cp.connected_phone}…` : '正在拉起无线 CarPlay…')
-      : (phones.length ? '选择或接入手机' : '无线连接手机');
-    const headlineSub = iapActive
-      ? (cp.detail || '正在通过蓝牙下发 5 GHz 无线凭证…')
-      : (hsState === 'failed'
-        ? '当前车机不支持内置热点，可打开手机个人热点并让车机 Wi-Fi 连入以使用 EVUI。'
-        : 'iPhone 配对原车蓝牙即自动弹出 CarPlay；安卓扫码加入热点后打开 EVUI 或系统车联。');
+    let s3;
+    if (iapActive) {
+      const stageMap = {
+        iap2_starting: '蓝牙握手',
+        iap2_identified: '已识别',
+        iap2_authenticated: '认证通过',
+        wifi_sent: '已发热点',
+        carplay_started: '等待画面',
+      };
+      s3 = {
+        status: 'now',
+        title: cp.connected_phone ? `正在拉起 ${cp.connected_phone}` : '正在拉起无线 CarPlay',
+        badge: stageMap[cp.stage] || '连接中',
+        desc: `${cp.detail || '正在协商无线通道'}，请保持 iPhone 解锁`,
+      };
+    } else if (cp && cp.held_back && prereqReady) {
+      s3 = {
+        status: 'now',
+        title: '已暂停自动重连',
+        badge: '手动断开',
+        desc: '点下方按钮可立即重新拉起无线 CarPlay',
+        buttons: [{ label: '重新拉起 CarPlay', variant: 'primary', request: { do: 'reconnect_carplay' } }],
+      };
+    } else if (cp && cp.connected_phone && prereqReady) {
+      s3 = {
+        status: 'now',
+        title: `已连蓝牙「${cp.connected_phone}」`,
+        badge: '等待拉起',
+        desc: '稍候自动弹出 CarPlay；首次请在 iPhone 点“使用 CarPlay”',
+        buttons: [
+          { label: '重新拉起', variant: 'primary', request: { do: 'reconnect_carplay' } },
+          { label: '蓝牙管理', onClick: openBluetoothSettings },
+        ],
+      };
+    } else {
+      s3 = {
+        status: prereqReady ? 'now' : 'todo',
+        title: '用 iPhone 连接车机蓝牙',
+        badge: prereqReady ? '下一步' : '等待前序',
+        desc: '无需扫码或开手机热点；连上原车蓝牙后自动弹出无线 CarPlay',
+        buttons: prereqReady ? [{ label: '打开蓝牙配对', variant: 'primary', onClick: openBluetoothSettings }] : [],
+      };
+    }
+    steps = [s1, s2, s3];
 
-    const bannerHtml = setupBanner ? `
-      <div class="banner-strip ${setupBanner.kind === 'info' ? 'info' : ''}">
-        <div>
-          <div style="font-size:15px;font-weight:650">${esc(setupBanner.title)}</div>
-          <div style="font-size:13px;color:var(--evui-muted);margin-top:2px">${esc(setupBanner.sub)}</div>
-        </div>
-        ${setupBanner.buttons.length ? `<div class="evui-row evui-wrap" style="gap:8px">${setupBanner.buttons.map((b) => regBtn(b, 'sm')).join('')}</div>` : ''}
-      </div>` : '';
-
-    const phonesHtml = phones.length ? `
-      <div class="device-list">
-        ${phones.map((p) => `
-          <div class="well device-row">
-            <div class="evui-row" style="min-width:0;gap:12px">
-              <div class="device-icon">${SVG.phone}</div>
-              <div style="min-width:0">
-                <div style="font-size:16px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.name)}</div>
-                <div style="font-size:13px;color:var(--evui-muted)">${esc(p.status)}</div>
-              </div>
-            </div>
-            ${p.button ? regBtn(p.button, 'sm') : ''}
-          </div>`).join('')}
-      </div>` : '';
-
-    const qrStrip = (hsReady && hotspot.qr && m.mode !== 'carplay') ? `
-      <div class="well pair-strip">
-        <div style="min-width:0;display:grid;gap:5px">
-          <div style="font-size:14px;font-weight:650">新设备接入</div>
-          <div style="font-size:13px;color:var(--evui-muted);line-height:1.5">
-            <b style="color:var(--evui-text)">iPhone</b>：原车蓝牙连接车机自动拉起<br>
-            <b style="color:var(--evui-text)">Android</b>：扫右侧码连热点，打开 EVUI / CarLife
+    const cpIphones = (cp && Array.isArray(cp.iphones)) ? cp.iphones : [];
+    if (cpIphones.length >= 2) {
+      const visiblePhones = cpIphones.slice(0, 3);
+      const extraCount = cpIphones.length - visiblePhones.length;
+      const pillsHtml = visiblePhones.map((p) => {
+        const isCurrent = Boolean(p.active || (cp && cp.connected_phone && cp.connected_phone === p.name));
+        const actId = regCustom(() => send({ do: 'select_carplay_phone', phone: p.mac }));
+        return `<button type="button" data-act="${actId}" class="iphone-pill ${isCurrent ? 'active' : ''}" title="${esc(p.name || p.mac)}">
+          <span class="dot ${p.connected || p.active ? 'ok' : ''}"></span>
+          <span>${esc(p.name || p.mac)}</span>
+        </button>`;
+      }).join('');
+      const manageAct = regCustom(() => openIphoneSettings());
+      deviceListHtml = `
+        <div class="iphone-strip">
+          <div class="iphone-strip-pills">
+            <span class="iphone-strip-label">切换 iPhone</span>
+            ${pillsHtml}
+            ${extraCount > 0 ? `<span style="font-size:12px;color:var(--evui-muted)">+${extraCount} 台</span>` : ''}
           </div>
-          <div class="evui-num" style="font-size:13px;color:var(--evui-muted);padding-top:2px">
-            热点 <b style="color:var(--evui-text)">${esc(hotspot.ssid)}</b> · 密码 <b style="color:var(--evui-text)">${esc(hotspot.passphrase)}</b>
-          </div>
-        </div>
-        <div class="pair-qr">${renderQrHtml(hotspot.qr)}</div>
-      </div>` : (m.mode === 'carplay' && cp && cp.bluez_ready ? `
-      <div class="well pair-strip">
-        <div style="font-size:14px;color:var(--evui-muted)">
-          ${cp.connected_phone ? `已连蓝牙设备：<b style="color:var(--evui-text)">${esc(cp.connected_phone)}</b>` : '在特斯拉原车蓝牙界面配对并连接 iPhone 即可自动启动无线 CarPlay'}
-        </div>
-        ${regBtn({ label: '蓝牙设备管理', onClick: openBluetoothSettings }, 'sm')}
-      </div>` : '');
+          <button type="button" data-act="${manageAct}" class="iphone-pill manage">管理 ›</button>
+        </div>`;
+    }
+  } else if (activeGuide === 'android_auto') {
+    headTitle = '无线 Android Auto';
+    const s1 = buildHotspotStep(m, false);
+    const s2 = buildBluezStep(m, false, s1.status === 'done');
+    const prereqReady = s1.status === 'done' && s2.status === 'done' && !conflict;
+    if (!prereqReady && !conflict) {
+      headReady = { cls: 'warn', text: s1.status !== 'done' ? '待开热点' : '待启用蓝牙' };
+    }
+    const aaPort = (aa && aa.tcp_port) || 7019;
+    headRight = `<span class="mfi-chip evui-num">监听 :${aaPort}</span>`;
 
-    leftBody = `
-      <div class="oem-headline">
-        <h1>${esc(headlineTitle)}</h1>
-        <p>${esc(headlineSub)}</p>
-      </div>
-      ${bannerHtml}
-      ${phonesHtml}
-      ${qrStrip}`;
+    const aaActive = aa && ['aa_starting', 'aa_wifi_requested', 'aa_wifi_sent', 'aa_start_accepted', 'aa_wifi_connected'].includes(aa.stage);
+    let s3;
+    if (aaActive) {
+      const stageMap = {
+        aa_starting: '蓝牙握手',
+        aa_wifi_requested: '请求热点',
+        aa_wifi_sent: '已发热点',
+        aa_start_accepted: '准备投屏',
+        aa_wifi_connected: '等待画面',
+      };
+      s3 = {
+        status: 'now',
+        title: aa.connected_phone ? `正在拉起 ${aa.connected_phone}` : '正在拉起无线 Android Auto',
+        badge: stageMap[aa.stage] || '连接中',
+        desc: aa.detail || '正在向手机下发车机 5 GHz 热点凭证',
+      };
+    } else if (aa && aa.stage === 'held_back' && prereqReady) {
+      s3 = {
+        status: 'now',
+        title: '已暂停自动重连',
+        badge: '手动断开',
+        desc: '点下方按钮可立即重新拉起无线 Android Auto',
+        buttons: [{ label: '重新拉起 Android Auto', variant: 'primary', request: { do: 'reconnect_android_auto' } }],
+      };
+    } else if (aa && aa.connected_phone && prereqReady) {
+      s3 = {
+        status: 'now',
+        title: `已连蓝牙「${aa.connected_phone}」`,
+        badge: '等待拉起',
+        desc: '手机端确认开启「无线 Android Auto」后会自动弹出画面',
+        buttons: [
+          { label: '重新拉起', variant: 'primary', request: { do: 'reconnect_android_auto' } },
+          { label: '蓝牙管理', onClick: openBluetoothSettings },
+        ],
+      };
+    } else {
+      s3 = {
+        status: prereqReady ? 'now' : 'todo',
+        title: '用安卓手机连接车机蓝牙',
+        badge: prereqReady ? '下一步' : '等待前序',
+        desc: '配对连接后自动下发 5 GHz 热点并弹出 Android Auto（需手机安装 Google Android Auto）',
+        buttons: prereqReady ? [{ label: '打开蓝牙配对', variant: 'primary', onClick: openBluetoothSettings }] : [],
+      };
+    }
+    steps = [s1, s2, s3];
+    footHtml = `<div class="footnote">${INFO_ICON}<span>支持 Pixel、三星、国际版安卓等自带 GMS 的手机；也可在手机连入热点后通过 Android Auto 开发者模式直连 <b class="evui-num">192.168.49.1:${aaPort}</b>。</span></div>`;
+  } else if (activeGuide === 'carwith') {
+    headTitle = '小米 CarWith';
+    const pickEvuiVia = regCustom(() => { carwithVia = 'evui'; writeStore('evui.connect.carwith_via', 'evui'); shownKey = ''; if (lastPayload) show(lastPayload); });
+    const pickSysVia = regCustom(() => { carwithVia = 'system'; writeStore('evui.connect.carwith_via', 'system'); shownKey = ''; if (lastPayload) show(lastPayload); });
+    headRight = `
+      <div class="sub-seg" role="group" aria-label="CarWith 连接方式">
+        <button type="button" data-act="${pickEvuiVia}" aria-pressed="${carwithVia === 'evui'}">EVUI 手机端（推荐）</button>
+        <button type="button" data-act="${pickSysVia}" aria-pressed="${carwithVia === 'system'}">系统无线 CarWith</button>
+      </div>`;
+
+    const s1 = buildHotspotStep(m, carwithVia === 'evui');
+    headReady = s1.status !== 'done'
+      ? { cls: 'warn', text: '待开热点' }
+      : (hsJoined ? { cls: 'ok', text: '手机已入网' } : { cls: '', text: '' });
+    const readyEvuiList = presentEvui.filter((d) => d.casting_enabled);
+
+    if (carwithVia === 'evui') {
+      const s2Done = hsJoined || presentEvui.length > 0;
+      const s2 = {
+        status: s2Done ? 'done' : (s1.status === 'done' ? 'now' : 'todo'),
+        title: presentEvui.length ? `已发现 ${presentEvui.map((d) => d.name).join('、')}` : '手机连入车机 5 GHz 热点',
+        badge: s2Done ? '已连入' : (s1.status === 'done' ? '扫码连接' : '等待前序'),
+        desc: s2Done ? '' : '手机扫右侧二维码加入热点（仅用于投屏，不影响手机 5G）',
+      };
+      let s3;
+      if (readyEvuiList.length) {
+        s3 = {
+          status: 'now',
+          title: readyEvuiList.length === 1 ? `${readyEvuiList[0].name} 已就绪` : `发现 ${readyEvuiList.length} 台可投屏手机`,
+          badge: '可连接',
+          desc: '点击立即开始 60fps 投屏',
+          buttons: readyEvuiList.map((d, i) => ({
+            label: readyEvuiList.length === 1 ? '立即连接' : `连接 ${d.name}`,
+            variant: i === 0 ? 'primary' : '',
+            request: { do: 'connect', phone: d.device_id },
+          })),
+        };
+      } else if (presentEvui.length) {
+        s3 = {
+          status: 'now',
+          title: `在「${presentEvui[0].name}」点开始投屏`,
+          badge: '等待手机',
+          desc: '打开手机 EVUI App → 选择「CarWith」模式 → 点「开始投屏」',
+        };
+      } else {
+        s3 = {
+          status: s2Done ? 'now' : 'todo',
+          title: '打开手机 EVUI 选择 CarWith',
+          badge: s2Done ? '下一步' : '等待前序',
+          desc: '在 EVUI App 内切到「CarWith」点「开始投屏」，流畅且不被百度 CarLife 抢占',
+        };
+      }
+      steps = [s1, s2, s3];
+    } else {
+      const s2Done = hsJoined || presentCarLife.length > 0;
+      const s2 = {
+        status: s2Done ? 'done' : (s1.status === 'done' ? 'now' : 'todo'),
+        title: '小米手机连入车机 5 GHz 热点',
+        badge: s2Done ? '已连入' : (s1.status === 'done' ? '扫码连接' : '等待前序'),
+        desc: s2Done ? '' : '用小米手机扫右侧二维码连入热点',
+      };
+      const s3 = presentCarLife.length
+        ? {
+            status: 'now',
+            title: '已发现 CarWith / CarLife 信号',
+            badge: '握手中',
+            desc: '正在自动建立无线通道，请在手机确认连接',
+            buttons: presentCarLife[0].casting_enabled
+              ? [{ label: '立即连接', variant: 'primary', request: { do: 'connect', phone: presentCarLife[0].device_id } }]
+              : [],
+          }
+        : {
+            status: s2Done ? 'now' : 'todo',
+            title: '从小米系统设置发起 CarWith',
+            badge: s2Done ? '下一步' : '等待前序',
+            desc: '打开手机「设置 → 更多连接 → CarWith → 连接汽车 → CarLife 连接」',
+          };
+      steps = [s1, s2, s3];
+      footHtml = `<div class="footnote">${INFO_ICON}<span>若手机装有独立版「百度 CarLife」App，会抢占端口导致黑屏或不跳转 CarWith；请先彻底关闭或卸载，或改用「EVUI 手机端」方式。</span></div>`;
+    }
+    companionHtml = wifiQrCompanion();
+  } else if (activeGuide === 'evui') {
+    headTitle = 'EVUI 投屏';
+    const s1 = buildHotspotStep(m, true);
+    const s2Done = hsJoined || presentEvui.length > 0;
+    const readyEvuiList = presentEvui.filter((d) => d.casting_enabled);
+    headReady = s1.status !== 'done'
+      ? { cls: 'warn', text: '待开热点' }
+      : (presentEvui.length ? { cls: 'ok', text: '已发现手机' } : (hsJoined ? { cls: 'ok', text: '手机已入网' } : { cls: '', text: '' }));
+
+    const s2 = {
+      status: s2Done ? 'done' : (s1.status === 'done' ? 'now' : 'todo'),
+      title: presentEvui.length ? `已发现 ${presentEvui.map((d) => d.name).join('、')}` : '手机连入车机 5 GHz 热点',
+      badge: s2Done ? '已连入' : (s1.status === 'done' ? '扫码连接' : '等待前序'),
+      desc: s2Done ? '' : '相机或 Wi-Fi 扫右侧二维码连入（仅投屏用，手机继续用 5G）',
+    };
+    let s3;
+    if (readyEvuiList.length) {
+      s3 = {
+        status: 'now',
+        title: readyEvuiList.length === 1 ? `${readyEvuiList[0].name} 可以投屏` : `发现 ${readyEvuiList.length} 台可投屏手机`,
+        badge: '已就绪',
+        desc: '点下方按钮立即显示投屏画面',
+        buttons: readyEvuiList.map((d, i) => ({
+          label: readyEvuiList.length === 1 ? '立即连接' : `连接 ${d.name}`,
+          variant: i === 0 ? 'primary' : '',
+          request: { do: 'connect', phone: d.device_id },
+        })),
+      };
+    } else if (presentEvui.length) {
+      s3 = {
+        status: 'now',
+        title: `在「${presentEvui[0].name}」点“开始投屏”`,
+        badge: '等待手机',
+        desc: '打开手机 EVUI App 点“开始投屏”，车机将自动接入',
+      };
+    } else {
+      s3 = {
+        status: s2Done ? 'now' : 'todo',
+        title: '打开手机 EVUI 点“开始投屏”',
+        badge: s2Done ? '下一步' : '等待前序',
+        desc: '首次请在手机弹窗点“允许连接”，勾选记住后下次上车自动连',
+      };
+    }
+    steps = [s1, s2, s3];
+    companionHtml = wifiQrCompanion();
+
+    if (offlineRemembered.length) {
+      deviceListHtml = `
+        <div class="device-strip">
+          <div class="device-strip-label">已记住的 EVUI 设备</div>
+          ${offlineRemembered.map((d) => `
+            <div class="device-item">
+              <div><b>${esc(d.name)}</b><small>上车连热点后自动重连</small></div>
+              ${regBtn({ label: '忘记', confirm: '确认忘记', request: { do: 'forget', phone: d.device_id } }, 'sm')}
+            </div>`).join('')}
+        </div>`;
+    }
+  } else {
+    headTitle = 'CarLife 无线车联';
+    const s1 = buildHotspotStep(m, false);
+    const s2Done = hsJoined || presentCarLife.length > 0;
+    headReady = s1.status !== 'done'
+      ? { cls: 'warn', text: '待开热点' }
+      : (hsJoined ? { cls: 'ok', text: '手机已入网' } : { cls: '', text: '' });
+
+    const s2 = {
+      status: s2Done ? 'done' : (s1.status === 'done' ? 'now' : 'todo'),
+      title: '手机连入车机 5 GHz 热点',
+      badge: s2Done ? '已连入' : (s1.status === 'done' ? '扫码连接' : '等待前序'),
+      desc: s2Done ? '' : '用手机扫右侧二维码连入热点',
+    };
+    const s3 = presentCarLife.length
+      ? {
+          status: 'now',
+          title: '已发现 CarLife 设备',
+          badge: '握手中',
+          desc: '正在建立无线 CarLife 通道，请保持手机亮屏',
+          buttons: presentCarLife[0].casting_enabled
+            ? [{ label: '立即连接', variant: 'primary', request: { do: 'connect', phone: presentCarLife[0].device_id } }]
+            : [],
+        }
+      : {
+          status: s2Done ? 'now' : 'todo',
+          title: '在手机发起 CarLife 无线连接',
+          badge: s2Done ? '下一步' : '等待前序',
+          desc: '打开「百度 CarLife」无线连接，或 OPPO Car+ / vivo Jovi InCar 中的 CarLife 入口',
+        };
+    steps = [s1, s2, s3];
+    companionHtml = wifiQrCompanion();
   }
 
-  // Right Visual Control Pod
+  return `
+    ${conflictBar}
+    <div class="guide-head">
+      <div class="guide-head-left">
+        <h2>${esc(headTitle)}</h2>
+        ${headReady.text ? `<span class="ready-pill ${headReady.cls}">${esc(headReady.text)}</span>` : ''}
+      </div>
+      ${headRight}
+    </div>
+    <div class="guide-body ${companionHtml ? '' : 'single'}">
+      <div class="steps">${steps.map((st, i) => renderStepHtml(i, st)).join('')}</div>
+      ${companionHtml}
+    </div>
+    ${footHtml}
+    ${deviceListHtml}`;
+}
+
+function renderSessionPane(m) {
+  const { running, s, phone, page, phase, isPlaying, isHandshaking, isFailed, minutes, hsReady } = m;
+  const protoLabel = (phone.protocol && PROTO_NAMES[phone.protocol]) || '';
+  const protoIco = (phone.protocol && PROTO_ICONS[phone.protocol]) || '';
+  const btns = (page.buttons || []).map((b, idx) => regBtn({
+    ...b,
+    variant: b.request && b.request.do === 'disconnect'
+      ? 'danger'
+      : (b.primary || idx === 0 ? 'primary' : ''),
+  }, 'lg')).join('');
+
+  if (!running || s.state === 'error') {
+    return `
+      <div class="session-head">
+        <div>
+          <h1>${esc(page.title)}</h1>
+          <p class="session-sub">${esc(page.body)}</p>
+        </div>
+      </div>
+      ${btns ? `<div class="session-actions">${btns}</div>` : ''}`;
+  }
+
+  if (isFailed) {
+    return `
+      <div class="session-head">
+        <div>
+          <h1>${esc(page.title)}</h1>
+          <p class="session-sub">${esc(page.body)}</p>
+        </div>
+        <span class="proto-badge" style="color:var(--evui-warning)">连接未完成</span>
+      </div>
+      ${page.note ? `<div class="notice-bar warn"><span>${esc(page.note)}</span></div>` : ''}
+      ${btns ? `<div class="session-actions">${btns}</div>` : ''}`;
+  }
+
+  if (isHandshaking) {
+    const s1 = phase === 'connecting' || phase === 'retrying' ? 'now' : 'done';
+    const s2 = phase === 'approval' ? 'now' : (phase === 'waiting_picture' ? 'done' : '');
+    const s3 = phase === 'waiting_picture' ? 'now' : '';
+    const extraHint = (phase === 'waiting_picture' && phone.protocol === 'carlife')
+      ? '小米手机请从「设置 → 更多连接 → CarWith」连接（或用 EVUI 手机端 CarWith 模式）；独立版「百度 CarLife」App 会抢占端口导致黑屏或不跳转。'
+      : '';
+    const noteText = page.note || extraHint;
+    return `
+      <div class="session-head">
+        <div>
+          <h1>${esc(page.title || `正在连接 ${phone.name}`)}</h1>
+          <p class="session-sub">${esc(page.body || '请稍候，画面就绪后自动弹出')}</p>
+        </div>
+        ${protoLabel ? `<span class="proto-badge">${protoIco}${esc(protoLabel)}</span>` : ''}
+      </div>
+      <div class="progress-rail">
+        <div class="prog-node ${s1}"><small>${s1 === 'done' ? '✓ 第 1 步' : '第 1 步'}</small><b>建立无线连接</b></div>
+        <div class="prog-node ${s2}"><small>${s2 === 'done' ? '✓ 第 2 步' : '第 2 步'}</small><b>${phase === 'approval' ? '等待手机允许' : '协议认证握手'}</b></div>
+        <div class="prog-node ${s3}"><small>第 3 步</small><b>加载投屏画面</b></div>
+      </div>
+      ${noteText ? `<div class="notice-bar warn"><span>${esc(noteText)}</span></div>` : ''}
+      ${btns ? `<div class="session-actions">${btns}</div>` : ''}`;
+  }
+
+  const curLayout = (LAYOUTS.find((l) => l.id === m.defLayout) || LAYOUTS[2]).label;
+  return `
+    <div class="session-head">
+      <div>
+        <h1>${esc(phone.name || page.title || '正在投屏')}</h1>
+        <p class="session-sub">${phone.minimized ? '画面已收起至屏幕边缘' : '投屏画面运行中'}${minutes > 0 ? ` · 已持续 ${minutes} 分钟` : ''}</p>
+      </div>
+      ${protoLabel ? `<span class="proto-badge"><span class="dot ok"></span>${protoIco}${esc(protoLabel)}</span>` : ''}
+    </div>
+
+    <div class="session-meta">
+      <div class="meta-box"><small>连接通道</small><b>${hsReady ? '车机 5 GHz 热点' : 'Wi-Fi 局域网'}</b></div>
+      <div class="meta-box"><small>声音输出</small><b>${m.audioMode === 'cabin_pipewire' ? '车机混音' : '原车蓝牙'}</b></div>
+      <div class="meta-box"><small>显示方式</small><b>${esc(curLayout)}</b></div>
+    </div>
+
+    ${renderGuidanceHtml(m.guidance)}
+    ${renderNowPlayingHtml(m.nowPlaying)}
+    ${page.note ? `<div class="notice-bar ${page.warning ? 'warn' : ''}"><span>${esc(page.note)}</span></div>` : ''}
+    ${btns ? `<div class="session-actions">${btns}</div>` : ''}`;
+}
+
+function renderSideControls(m) {
+  const { running, hotspot, hsReady, hsState, canToggleHs, shareKnown, shareActive, phone } = m;
+  const showDim = m.uiStyle === 'tactile';
+
   const layoutTiles = LAYOUTS.map((l) => {
     const active = m.defLayout === l.id;
-    const actId = regCustom(() => send({ do: 'set_default_layout', phone: l.id }));
+    const actId = regCustom(() => { if (!active) send({ do: 'set_default_layout', phone: l.id }); });
     return `<button type="button" data-act="${actId}" class="tile-btn" aria-pressed="${active}" ${busy || !running ? 'disabled' : ''}>
       ${layoutSvg(l.id, active)}
       <span>${esc(l.label)}</span>
+      ${showDim ? `<small>${esc(l.dim)}</small>` : ''}
     </button>`;
   }).join('');
 
   const isCabin = m.audioMode === 'cabin_pipewire';
-  const actCabin = regCustom(() => !isCabin && send({ do: 'set_audio_mode', phone: 'cabin_pipewire' }));
-  const actBt = regCustom(() => isCabin && send({ do: 'set_audio_mode', phone: 'bluetooth_safe' }));
+  const actCabin = regCustom(() => { if (!isCabin) send({ do: 'set_audio_mode', phone: 'cabin_pipewire' }); });
+  const actBt = regCustom(() => { if (isCabin) send({ do: 'set_audio_mode', phone: 'bluetooth_safe' }); });
 
-  const hsControls = [];
+  const hsActs = [];
   if (running && canToggleHs) {
     if (hsReady && shareKnown) {
-      hsControls.push(regBtn({
+      hsActs.push(regBtn({
         label: shareActive ? '车机流量' : '手机 5G',
         request: { do: 'set_share_cellular', phone: shareActive ? 'off' : 'on' },
       }, 'sm'));
     }
     if (hsState === 'off') {
-      hsControls.push(regBtn({ label: '开启', variant: 'solid', request: { do: 'set_hotspot_enabled', phone: 'on' } }, 'sm'));
+      hsActs.push(regBtn({ label: '开启', variant: 'primary', request: { do: 'set_hotspot_enabled', phone: 'on' } }, 'sm'));
     } else if (hsState !== 'failed') {
-      hsControls.push(regBtn({
+      hsActs.push(regBtn({
         label: '关闭',
         confirm: phone.connected ? '确认关闭' : null,
         request: { do: 'set_hotspot_enabled', phone: 'off' },
@@ -1029,436 +2425,520 @@ function renderOem(m) {
     ? '不支持内置热点'
     : '5 GHz 热点已关闭';
   const hsSub = hsReady
-    ? (shareKnown ? (shareActive ? '共享车机流量上网' : '纯局域网（手机走自身 5G）') : '独立于投屏运行')
-    : '由车机热点服务独立托管';
+    ? (shareKnown ? (shareActive ? '手机共享车机网络' : '仅局域网，手机用自带 5G') : '独立运行，断开投屏不断网')
+    : '开启后可连接无线 CarPlay、Android Auto 与安卓投屏';
 
   return `
-    <div class="oem-grid">
-      <section class="panel oem-left">${leftBody}</section>
-      <section class="panel oem-right">
-        <div>
-          <div class="sec-label">
-            <span>行车窗口布局</span>
-            ${m.layoutNote ? `<span style="color:var(--evui-warning);font-weight:600">${esc(m.layoutNote)}</span>` : ''}
-          </div>
-          <div class="layout-tiles">${layoutTiles}</div>
+    <aside class="card side-pane">
+      <div class="ctrl-block">
+        <div class="ctrl-label">
+          <span>显示方式</span>
+          ${m.layoutNote ? `<span style="color:var(--evui-warning)">${esc(m.layoutNote)}</span>` : ''}
         </div>
+        <div class="layout-tiles">${layoutTiles}</div>
+      </div>
 
-        <div>
-          <div class="sec-label"><span>声音输出通道</span></div>
-          <div class="audio-tiles">
-            <button type="button" data-act="${actCabin}" class="tile-btn audio-tile" aria-pressed="${isCabin}" ${busy || !running ? 'disabled' : ''}>
-              <div class="audio-tile-top"><b>车机直出混音</b>${SVG.speaker}</div>
-              <small>导航混音 · 车顶麦克风</small>
-            </button>
-            <button type="button" data-act="${actBt}" class="tile-btn audio-tile" aria-pressed="${!isCabin}" ${busy || !running ? 'disabled' : ''}>
-              <div class="audio-tile-top"><b>原车蓝牙</b>${SVG.bt}</div>
-              <small>走原车蓝牙媒体音源</small>
-            </button>
-          </div>
+      <div class="ctrl-block">
+        <div class="ctrl-label"><span>声音</span></div>
+        <div class="audio-seg">
+          <button type="button" data-act="${actCabin}" class="audio-btn" aria-pressed="${isCabin}" ${busy || !running ? 'disabled' : ''}>
+            <b>车机混音</b>
+            <small>与原车音乐同播 · 车顶麦</small>
+          </button>
+          <button type="button" data-act="${actBt}" class="audio-btn" aria-pressed="${!isCabin}" ${busy || !running ? 'disabled' : ''}>
+            <b>原车蓝牙</b>
+            <small>走原车蓝牙媒体音源</small>
+          </button>
         </div>
+      </div>
 
-        <div style="padding-top:14px;border-top:1px solid var(--c-line);display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap">
-          <div class="evui-row" style="min-width:0;gap:10px">
-            <span class="pip ${hsReady ? 'ok' : hsState === 'failed' ? 'bad' : ''}"></span>
-            <div style="min-width:0">
-              <div style="font-size:14px;font-weight:650">${esc(hsTitle)}</div>
-              <div style="font-size:12px;color:var(--evui-muted)">${esc(hsSub)}</div>
-            </div>
+      <div class="hotspot-foot">
+        <div class="hs-info">
+          <span class="dot ${hsReady ? 'ok' : hsState === 'failed' ? 'bad' : ''}"></span>
+          <div style="min-width:0">
+            <b>${esc(hsTitle)}</b>
+            <small>${esc(hsSub)}</small>
           </div>
-          <div class="evui-row" style="gap:8px">${hsControls.join('')}</div>
         </div>
-      </section>
-    </div>`;
+        ${hsActs.length ? `<div class="hs-acts">${hsActs.join('')}</div>` : ''}
+      </div>
+    </aside>`;
 }
 
-/* =========================================================================
-   Render Scheme B: Studio Dual-Stage + Floating Control Dock
-   ========================================================================= */
-function renderStudio(m) {
-  const { running, hotspot, hsReady, hsState, canToggleHs, shareKnown, shareActive, cp, phone, page, minutes, isSession } = m;
-
-  let center = '';
-  if (isSession) {
-    const btns = (page.buttons || []).map((b, idx) => regBtn({
-      ...b,
-      variant: b.request && b.request.do === 'disconnect' ? 'danger' : (b.primary || idx === 0 ? 'solid' : ''),
-    }, 'lg')).join('');
-    center = `
-      <div class="studio-cards">
-        <section class="panel studio-card" style="${m.guidance ? '' : 'grid-column:1 / -1'}">
-          <div style="display:grid;gap:10px">
-            <div><span class="platform-pill">${esc((phone.connected && PROTO_NAMES[phone.protocol]) || '连接状态')}</span></div>
-            <h1 style="font-size:30px;font-weight:750">${esc(page.title)}</h1>
-            <p style="font-size:16px;color:var(--evui-muted)">${esc(page.body)}${minutes > 0 ? ` · 已持续 ${minutes} 分钟` : ''}</p>
-            ${page.note ? `<p style="font-size:14px;color:${page.warning ? 'var(--evui-warning)' : 'var(--evui-muted)'}">${esc(page.note)}</p>` : ''}
-          </div>
-          ${btns ? `<div class="evui-row evui-wrap" style="gap:12px">${btns}</div>` : ''}
-        </section>
-        ${m.guidance ? `
-          <section class="panel studio-card">
-            <div style="font-size:13px;font-weight:650;color:var(--evui-muted)">实时导航协同</div>
-            ${renderGuidanceHtml(m.guidance)}
-            <div style="font-size:13px;color:var(--evui-muted)">长按方向盘右侧滚轮可唤醒语音助手</div>
-          </section>` : ''}
-      </div>`;
-  } else {
-    // Left Card: iPhone Wireless CarPlay
-    const cpBtns = [];
-    if (!hsReady && canToggleHs && hsState === 'off') {
-      cpBtns.push(regBtn({ label: '开启 5 GHz 通道', variant: 'solid', request: { do: 'set_hotspot_enabled', phone: 'on' } }));
-    } else if (cp && cp.can_switch_bluez && !cp.bluez_ready && cp.stage !== 'switching') {
-      cpBtns.push(regBtn({ label: '启用 CarPlay 蓝牙', variant: 'solid', confirm: '确认切换（内存无损）', request: { do: 'enable_carplay_bt' } }));
-    } else if (cp && cp.held_back && hsReady && cp.bluez_ready && cp.mfi_ready) {
-      cpBtns.push(regBtn({ label: '重新拉起 CarPlay', variant: 'solid', request: { do: 'reconnect_carplay' } }));
-    } else if (cp && cp.bluez_ready) {
-      cpBtns.push(regBtn({ label: '配对 / 管理蓝牙', onClick: openBluetoothSettings }));
-    }
-
-    const cpStateNote = !cp
-      ? '等待蓝牙状态'
-      : cp.stage === 'switching'
-      ? '正在切换协议栈…'
-      : cp.ready
-      ? (cp.connected_phone ? `已连接 ${cp.connected_phone}` : '蓝牙自动握手已就绪')
-      : !cp.bluez_ready
-      ? '需切换内置 BlueZ'
-      : !hsReady
-      ? '需开启 5 GHz 热点'
-      : (cp.detail || '准备中');
-
-    const phones = page.phones || [];
-    const phoneRows = phones.slice(0, 2).map((p) => `
-      <div class="well" style="padding:10px 14px;display:flex;align-items:center;justify-content:space-between;gap:10px">
-        <div style="min-width:0">
-          <div style="font-size:15px;font-weight:650;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${esc(p.name)}</div>
-          <div style="font-size:12px;color:var(--evui-muted)">${esc(p.status)}</div>
-        </div>
-        ${p.button ? regBtn(p.button, 'sm') : ''}
-      </div>`).join('');
-
-    center = `
-      <div class="studio-cards">
-        <section class="panel studio-card">
-          <div style="display:grid;gap:12px">
-            <div class="evui-row" style="justify-content:space-between">
-              <span class="platform-pill">iPhone</span>
-              <span style="font-size:13px;font-weight:600;color:${cp && cp.ready ? 'var(--evui-success)' : 'var(--evui-muted)'}">${esc(cpStateNote)}</span>
-            </div>
-            <h2 style="font-size:26px;font-weight:750">无线 CarPlay</h2>
-            <p style="font-size:15px;color:var(--evui-muted);line-height:1.55">无需扫码，无需打开手机个人热点。在原车蓝牙配对连接 iPhone，进车自动弹出画面。</p>
-          </div>
-          <div class="evui-row evui-wrap" style="gap:10px">${cpBtns.join('')}</div>
-        </section>
-
-        <section class="panel studio-card">
-          <div style="display:flex;align-items:flex-start;justify-content:space-between;gap:20px">
-            <div style="display:grid;gap:10px;min-width:0">
-              <div><span class="platform-pill">Android</span></div>
-              <h2 style="font-size:24px;font-weight:750">EVUI · CarLife / CarWith</h2>
-              <p style="font-size:14px;color:var(--evui-muted);line-height:1.5">相机扫码连入车机 5 GHz 热点，打开 EVUI 或系统车联即可自动发现。</p>
-              ${hsReady ? `<div class="evui-num" style="font-size:13px;color:var(--evui-muted)">${esc(hotspot.ssid)} · 密码 <b style="color:var(--evui-text)">${esc(hotspot.passphrase)}</b></div>` : ''}
-            </div>
-            ${hsReady && hotspot.qr ? `<div style="width:116px;height:116px;flex:none">${renderQrHtml(hotspot.qr)}</div>` : ''}
-          </div>
-          ${phoneRows ? `<div style="display:grid;gap:8px">${phoneRows}</div>` : ''}
-        </section>
-      </div>`;
-  }
-
-  // Bottom Floating Control Dock
+function renderStudioDock(m) {
+  const { running, hotspot, hsReady, hsState, canToggleHs, shareKnown, shareActive } = m;
   const nextLayout = LAYOUTS[(LAYOUTS.findIndex((l) => l.id === m.defLayout) + 1) % LAYOUTS.length];
-  const curLayoutObj = LAYOUTS.find((l) => l.id === m.defLayout) || LAYOUTS[2];
-  const cycleLayoutId = regCustom(() => send({ do: 'set_default_layout', phone: nextLayout.id }));
+  const curLayout = (LAYOUTS.find((l) => l.id === m.defLayout) || LAYOUTS[2]).label;
+  const cycleLayout = regCustom(() => send({ do: 'set_default_layout', phone: nextLayout.id }));
   const isCabin = m.audioMode === 'cabin_pipewire';
-  const toggleAudioId = regCustom(() => send({ do: 'set_audio_mode', phone: isCabin ? 'bluetooth_safe' : 'cabin_pipewire' }));
-  const toggleHsId = regCustom(() => {
-    if (!canToggleHs) return;
-    send({ do: 'set_hotspot_enabled', phone: hsReady ? 'off' : 'on' });
-  });
-  const toggleShareId = regCustom(() => send({ do: 'set_share_cellular', phone: shareActive ? 'off' : 'on' }));
-  const openSetId = regCustom(() => { sheetOpen = true; shownKey = ''; if (lastPayload) show(lastPayload); });
-
+  const toggleAudio = regCustom(() => send({ do: 'set_audio_mode', phone: isCabin ? 'bluetooth_safe' : 'cabin_pipewire' }));
+  const toggleHs = regCustom(() => canToggleHs && send({ do: 'set_hotspot_enabled', phone: hsReady ? 'off' : 'on' }));
+  const toggleShare = regCustom(() => send({ do: 'set_share_cellular', phone: shareActive ? 'off' : 'on' }));
   return `
-    <div class="studio-wrap">
-      ${center}
-      <footer class="studio-dock">
-        <div class="dock-group">
-          <button type="button" data-act="${toggleHsId}" class="dock-pill" ${busy || !running || !canToggleHs ? 'disabled' : ''}>
-            <span class="pip ${hsReady ? 'ok' : ''}"></span>
-            <span>5 GHz 热点：${esc(hsReady ? (hotspot.ssid || '已开启') : (hsState === 'starting' ? '启动中' : '已关闭'))}</span>
-          </button>
-          ${hsReady && shareKnown && canToggleHs ? `
-            <button type="button" data-act="${toggleShareId}" class="dock-pill" ${busy ? 'disabled' : ''}>
-              <span>出口：${shareActive ? '车机流量' : '手机 5G'}</span>
-            </button>` : ''}
-        </div>
-        <div class="dock-group">
-          <button type="button" data-act="${cycleLayoutId}" class="dock-pill" ${busy || !running ? 'disabled' : ''}>
-            ${SVG.layout}
-            <span>布局：${esc(curLayoutObj.label)}</span>
-          </button>
-          <button type="button" data-act="${toggleAudioId}" class="dock-pill" ${busy || !running ? 'disabled' : ''}>
-            ${isCabin ? SVG.speaker : SVG.bt}
-            <span>音源：${isCabin ? '车机混音' : '原车蓝牙'}</span>
-          </button>
-          <button type="button" data-act="${openSetId}" class="dock-pill">更多 ⋯</button>
-        </div>
-      </footer>
-    </div>`;
+    <footer class="studio-dock">
+      <div class="dock-group">
+        <button type="button" data-act="${toggleHs}" class="dock-pill" ${busy || !running || !canToggleHs ? 'disabled' : ''}>
+          <span class="dot ${hsReady ? 'ok' : ''}"></span>
+          <span>5 GHz 热点：${esc(hsReady ? (hotspot.ssid || '已开启') : (hsState === 'starting' ? '启动中' : '已关闭'))}</span>
+        </button>
+        ${hsReady && shareKnown && canToggleHs ? `
+          <button type="button" data-act="${toggleShare}" class="dock-pill" ${busy ? 'disabled' : ''}>
+            <span>上网出口：${shareActive ? '车机流量' : '手机 5G'}</span>
+          </button>` : ''}
+      </div>
+      <div class="dock-group">
+        <button type="button" data-act="${cycleLayout}" class="dock-pill" ${busy || !running ? 'disabled' : ''}>显示方式：${esc(curLayout)}</button>
+        <button type="button" data-act="${toggleAudio}" class="dock-pill" ${busy || !running ? 'disabled' : ''}>声音：${isCabin ? '车机混音' : '原车蓝牙'}</button>
+      </div>
+    </footer>`;
 }
 
-/* =========================================================================
-   Render Scheme C: Refined Tactile Precision Instrument (Porsche / Rams)
-   ========================================================================= */
-function renderTactile(m) {
-  const { running, hotspot, hsReady, hsState, canToggleHs, shareKnown, shareActive, phone, page, minutes, isSession, setupBanner } = m;
-
-  // 10-bar precision signal/readiness scale
-  const litCount = phone.connected ? 10 : hsReady ? 7 : 0;
-  const bars = Array.from({ length: 10 }, (_, i) => {
-    const h = 6 + Math.round((i + 1) * 1.0);
-    const cls = i < litCount ? (phone.connected ? 'lit-ok' : 'lit') : '';
-    return `<i class="${cls}" style="height:${h}px"></i>`;
-  }).join('');
-
-  let masterBody = '';
-  if (isSession) {
-    const btns = (page.buttons || []).map((b, idx) => regBtn({
-      ...b,
-      variant: b.request && b.request.do === 'disconnect' ? 'danger' : (b.primary || idx === 0 ? 'solid' : ''),
-    })).join('');
-    masterBody = `
-      <div style="display:grid;gap:14px">
-        <div style="display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap">
-          <h1 style="font-size:28px;font-weight:750;letter-spacing:-.2px">${esc(page.title)}</h1>
-          <span class="evui-num" style="font-size:14px;color:var(--c-amber);font-weight:700">${esc((phone.connected && PROTO_NAMES[phone.protocol]) || '会话控制')}${minutes > 0 ? ` · ${minutes} MIN` : ''}</span>
-        </div>
-        <p style="font-size:15px;color:var(--evui-muted)">${esc(page.body)}</p>
-        ${page.note ? `<div style="padding:10px 14px;border-left:3px solid var(--c-amber);background:var(--c-well);border-radius:6px;font-size:14px">${esc(page.note)}</div>` : ''}
-        ${renderGuidanceHtml(m.guidance, true)}
-      </div>
-      ${btns ? `<div class="evui-row evui-wrap" style="gap:10px">${btns}</div>` : ''}`;
+function renderMainStage(m) {
+  let mainInner = '';
+  if (m.isSession) {
+    mainInner = renderSessionPane(m);
   } else {
-    const phones = page.phones || [];
-    const phoneRows = phones.map((p) => `
-      <div class="well" style="border-radius:8px;padding:11px 14px;display:flex;align-items:center;justify-content:space-between;gap:12px">
-        <div style="min-width:0">
-          <div style="font-size:15px;font-weight:700">${esc(p.name)}</div>
-          <div style="font-size:12px;color:var(--evui-muted)">${esc(p.status)}</div>
-        </div>
-        ${p.button ? regBtn(p.button, 'sm') : ''}
-      </div>`).join('');
-
-    masterBody = `
-      <div style="display:grid;gap:14px">
-        ${setupBanner ? `
-          <div style="padding:12px 14px;border-left:3px solid var(--c-amber);background:var(--c-well);border-radius:6px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap">
-            <div>
-              <div style="font-size:15px;font-weight:700">${esc(setupBanner.title)}</div>
-              <div style="font-size:12px;color:var(--evui-muted);margin-top:2px">${esc(setupBanner.sub)}</div>
-            </div>
-            <div class="evui-row" style="gap:8px">${setupBanner.buttons.map((b) => regBtn(b, 'sm')).join('')}</div>
-          </div>` : ''}
-
-        <div style="display:flex;align-items:center;justify-content:space-between;gap:18px">
-          <div style="display:grid;gap:6px;min-width:0">
-            <h2 style="font-size:24px;font-weight:750">${hsReady ? '等待终端接入' : '无线通道待机'}</h2>
-            <div style="font-size:14px;color:var(--evui-muted);line-height:1.55">
-              iPhone 连原车蓝牙自动握手拉起<br>Android 扫码接入 5 GHz 专用频段
-            </div>
-            ${hsReady ? `<div class="evui-num" style="font-size:13px;color:var(--c-amber);font-weight:650;padding-top:4px">${esc(hotspot.ssid)}  /  密码 ${esc(hotspot.passphrase)}</div>` : ''}
+    const tabsHtml = GUIDE_TABS.map((t) => {
+      const selected = activeGuide === t.id;
+      const dotCls = tabDotClass(t.id, m);
+      const actId = regCustom(() => {
+        activeGuide = t.id;
+        userPickedGuide = true;
+        writeStore('evui.connect.guide_tab', t.id);
+        shownKey = '';
+        if (lastPayload) show(lastPayload);
+      });
+      return `
+        <button type="button" role="tab" data-act="${actId}" class="proto-tab" aria-selected="${selected}">
+          <div class="proto-tab-top">
+            <span class="proto-ico">${PROTO_ICONS[t.id] || ''}</span>
+            ${dotCls ? `<span class="dot ${dotCls}"></span>` : ''}
           </div>
-          ${hsReady && hotspot.qr ? `<div style="width:104px;height:104px;flex:none">${renderQrHtml(hotspot.qr)}</div>` : ''}
-        </div>
-
-        ${phoneRows ? `<div style="display:grid;gap:8px">${phoneRows}</div>` : ''}
-      </div>
-      <div style="display:flex;align-items:center;justify-content:space-between;padding-top:10px;border-top:1px solid var(--c-line);font-size:12px;color:var(--evui-muted)">
-        <span>链路信号刻度</span>
-        <span class="meter-bars">${bars}</span>
-      </div>`;
+          <div>
+            <b>${esc(t.name)}</b>
+            <small>${esc(t.sub)}</small>
+          </div>
+        </button>`;
+    }).join('');
+    mainInner = `
+      <div class="proto-tabs" role="tablist" aria-label="选择投屏方式">${tabsHtml}</div>
+      ${buildGuideContent(m)}`;
   }
 
-  // Right Module 1: 5 GHz Radio Switchgear
-  const hsOnId = regCustom(() => canToggleHs && !hsReady && send({ do: 'set_hotspot_enabled', phone: 'on' }));
-  const hsOffId = regCustom(() => canToggleHs && hsReady && send({ do: 'set_hotspot_enabled', phone: 'off' }));
-  const shareToggleId = regCustom(() => shareKnown && send({ do: 'set_share_cellular', phone: shareActive ? 'off' : 'on' }));
-
-  // Right Module 2: Audio Matrix
-  const isCabin = m.audioMode === 'cabin_pipewire';
-  const audCabinId = regCustom(() => !isCabin && send({ do: 'set_audio_mode', phone: 'cabin_pipewire' }));
-  const audBtId = regCustom(() => isCabin && send({ do: 'set_audio_mode', phone: 'bluetooth_safe' }));
-
-  // Right Module 3: Viewport Geometry Keys
-  const geoKeys = LAYOUTS.map((l) => {
-    const on = m.defLayout === l.id;
-    const id = regCustom(() => send({ do: 'set_default_layout', phone: l.id }));
-    return `<button type="button" data-act="${id}" class="geo-key" aria-pressed="${on}" ${busy || !running ? 'disabled' : ''}>
-      ${layoutSvg(l.id, on)}
-      <div>
-        <b>${esc(l.label)}</b>
-        <small style="display:block">${esc(l.dim)}</small>
-      </div>
-    </button>`;
-  }).join('');
-
+  const controlsHtml = m.uiStyle === 'studio' ? renderStudioDock(m) : renderSideControls(m);
   return `
-    <div class="tactile-grid">
-      <section class="inst-cell">
-        <div class="inst-head">
-          <span>座舱连接主控</span>
-          <span class="led-tag">
-            <i class="led-sq ${phone.connected ? 'ok' : hsReady ? 'amber' : ''}"></i>
-            ${phone.connected ? '画面传输中' : hsReady ? '5 GHz 监听中' : '待机'}
-          </span>
-        </div>
-        ${masterBody}
-      </section>
-
-      <div class="tactile-right">
-        <section class="inst-cell">
-          <div class="inst-head">
-            <span>5 GHz 无线电门</span>
-            <span class="led-tag"><i class="led-sq ${hsReady ? 'amber' : hsState === 'failed' ? 'bad' : ''}"></i>${hsReady ? '已授电' : '断路'}</span>
-          </div>
-          <div>
-            <div class="evui-num" style="font-size:22px;font-weight:750">${esc(hsReady ? (hotspot.ssid || '5 GHz AP') : '通道关闭')}</div>
-            <div style="font-size:13px;color:var(--evui-muted);margin-top:4px">
-              ${hsReady && shareKnown ? (shareActive ? '网关：共享车机 4G' : '网关：纯局域网（手机 5G）') : '独立于投屏进程运行'}
-            </div>
-          </div>
-          <div style="display:grid;gap:8px">
-            <div class="rocker">
-              <button type="button" data-act="${hsOnId}" aria-pressed="${hsReady}" ${busy || !running || !canToggleHs ? 'disabled' : ''}>开启</button>
-              <button type="button" data-act="${hsOffId}" aria-pressed="${!hsReady}" ${busy || !running || !canToggleHs ? 'disabled' : ''}>关闭</button>
-            </div>
-            ${hsReady && shareKnown && canToggleHs ? `
-              <button type="button" data-act="${shareToggleId}" class="act-btn sm" style="border-radius:7px" ${busy ? 'disabled' : ''}>
-                切换为${shareActive ? '手机 5G' : '车机流量'}
-              </button>` : ''}
-          </div>
-        </section>
-
-        <section class="inst-cell">
-          <div class="inst-head">
-            <span>声道混音矩阵</span>
-            <span class="led-tag"><i class="led-sq amber"></i>${isCabin ? '直出混音' : '蓝牙声道'}</span>
-          </div>
-          <div>
-            <div style="font-size:22px;font-weight:750">${isCabin ? '车机直出混音' : '原车蓝牙透传'}</div>
-            <div style="font-size:13px;color:var(--evui-muted);margin-top:4px">
-              ${isCabin ? '导航压低原车音乐 · 车顶麦' : '声音与通话走原车蓝牙'}
-            </div>
-          </div>
-          <div class="rocker">
-            <button type="button" data-act="${audCabinId}" aria-pressed="${isCabin}" ${busy || !running ? 'disabled' : ''}>直出混音</button>
-            <button type="button" data-act="${audBtId}" aria-pressed="${!isCabin}" ${busy || !running ? 'disabled' : ''}>原车蓝牙</button>
-          </div>
-        </section>
-
-        <section class="inst-cell" style="grid-column:1 / -1">
-          <div class="inst-head">
-            <span>行车视口几何</span>
-            <span class="evui-num" style="color:var(--evui-text)">${esc(m.layoutNote || (LAYOUTS.find((l) => l.id === m.defLayout) || {}).dim || '')}</span>
-          </div>
-          <div class="geo-keys">${geoKeys}</div>
-        </section>
-      </div>
+    <div class="cockpit">
+      <section class="card main-pane">${mainInner}</section>
+      ${controlsHtml}
     </div>`;
 }
 
-/* =========================================================================
-   Settings & Maintenance Modal Sheet
-   ========================================================================= */
+function renderIphoneListHtml(iphones) {
+  if (!iphones || !iphones.length) return '';
+  return `<div class="iphone-list">${iphones.map((p) => {
+    const dotCls = p.active ? 'ok' : (p.connected ? 'ok' : '');
+    const tags = [];
+    if (p.active) tags.push('投屏中');
+    else if (p.connected) tags.push('蓝牙已连');
+    else tags.push('未连接');
+    if (p.auto_connect === false) tags.push('仅手动连接');
+    else if (p.held_back) tags.push('已暂停自动重连');
+    const nextAuto = p.auto_connect === false ? 'on' : 'off';
+    const btns = [];
+    if (!p.active) {
+      btns.push(regBtn({
+        label: '连接这台',
+        variant: p.connected ? 'primary' : '',
+        request: { do: 'select_carplay_phone', phone: p.mac },
+      }, 'sm'));
+    }
+    btns.push(regBtn({
+      label: p.auto_connect === false ? '允许自动连' : '禁止自动连',
+      request: { do: 'set_carplay_phone_auto', phone: `${p.mac}:${nextAuto}` },
+    }, 'sm'));
+    btns.push(regBtn({
+      label: '移除',
+      variant: 'danger',
+      confirm: '确认移除',
+      request: { do: 'forget_carplay_phone', phone: p.mac },
+    }, 'sm'));
+    return `
+      <div class="iphone-row ${p.active ? 'active' : ''}">
+        <div class="iphone-meta">
+          <span class="dot ${dotCls}"></span>
+          <div>
+            <b>${esc(p.name || p.mac)}</b>
+            <small>${esc(tags.join(' · '))}</small>
+          </div>
+        </div>
+        <div class="evui-row evui-wrap" style="gap:6px">${btns.join('')}</div>
+      </div>`;
+  }).join('')}</div>`;
+}
+
 function renderSettingsSheet(m) {
   const { running, cp, canToggleHs } = m;
-
   const segHtml = (items, current, onPick) => `
-    <div class="style-seg">
+    <div class="seg">
       ${items.map((it) => {
         const id = regCustom(() => { if (current !== it.id) onPick(it.id); });
-        return `<button type="button" data-act="${id}" aria-pressed="${current === it.id}" ${busy ? 'disabled' : ''}>${esc(it.label)}</button>`;
+        return `<button type="button" data-act="${id}" class="seg-btn" aria-pressed="${current === it.id}" ${busy ? 'disabled' : ''}>${esc(it.label)}</button>`;
       }).join('')}
     </div>`;
 
+  const tabSpecs = running
+    ? [
+        { id: 'general', label: '常规' },
+        { id: 'carplay', label: 'CarPlay', warn: Boolean(cp && !cp.mfi_ready) },
+        { id: 'maint', label: '维护与诊断' },
+      ]
+    : [{ id: 'general', label: '常规' }];
+  if (!tabSpecs.some((t) => t.id === settingsTab)) settingsTab = 'general';
+
+  const tabBarHtml = tabSpecs.length > 1
+    ? `<div style="display:flex;align-items:center;justify-content:space-between;gap:10px;padding-bottom:6px">
+        <div class="sheet-tabs" role="tablist" aria-label="设置分类">
+          ${tabSpecs.map((t) => {
+            const act = regCustom(() => {
+              settingsTab = t.id;
+              shownKey = '';
+              if (lastPayload) show(lastPayload);
+            });
+            return `<button type="button" role="tab" data-act="${act}" class="sheet-tab" aria-selected="${settingsTab === t.id}">
+              <span>${esc(t.label)}</span>
+              ${t.warn ? `<span class="dot warn"></span>` : ''}
+            </button>`;
+          }).join('')}
+        </div>
+      </div>`
+    : '';
+
   const rows = [];
 
-  rows.push(`
-    <div class="sheet-row">
-      <div class="sheet-label"><b>控制中心界面风格</b><small>实时切换布局美学，自动记忆你的偏好</small></div>
-      ${segHtml(STYLES, m.uiStyle, pickStyle)}
-    </div>`);
-
-  if (running) {
-    rows.push(`
-      <div class="sheet-row">
-        <div class="sheet-label"><b>投屏协议范围</b><small>默认同时监听全部协议；仅在多台手机防抢连时需锁定单一协议</small></div>
-        ${segHtml(MODES, m.mode, (id) => {
-          optimisticMode = id;
-          optimisticModeUntil = Date.now() + 4000;
-          shownKey = '';
-          if (lastPayload) show(lastPayload);
-          send({ do: 'set_projection_mode', phone: id });
-        })}
-      </div>`);
-
-    rows.push(`
-      <div class="sheet-row">
-        <div class="sheet-label"><b>CarPlay 图标与文字密度</b><small>下次无线 CarPlay 重连时生效</small></div>
-        ${segHtml([{ id: 'large', label: '大图标' }, { id: 'standard', label: '标准' }, { id: 'compact', label: '高密度' }], m.cpScale, (id) => send({ do: 'set_carplay_scale', phone: id }))}
-      </div>`);
-
-    if (canToggleHs) {
+  if (settingsTab === 'general') {
+    if (running) {
       rows.push(`
         <div class="sheet-row">
-          <div class="sheet-label"><b>启动投屏时自动开启车机热点</b><small>关闭投屏不会中断热点上网</small></div>
-          ${segHtml([{ id: 'off', label: '关闭' }, { id: 'on', label: '开启' }], m.autoHotspot ? 'on' : 'off', (id) => send({ do: 'set_auto_hotspot', phone: id }))}
+          <div class="sheet-label"><b>允许接入的协议</b><small>默认同时接收所有方式；仅在多台手机防抢连时需锁定单项</small></div>
+          ${segHtml(MODES, m.mode, (id) => {
+            optimisticMode = id;
+            optimisticModeUntil = Date.now() + 4000;
+            shownKey = '';
+            if (lastPayload) show(lastPayload);
+            send({ do: 'set_projection_mode', phone: id });
+          })}
         </div>`);
     }
 
+    rows.push(`
+      <div class="sheet-row">
+        <div class="sheet-label"><b>界面布局风格</b><small>调整页面排版与视觉样式</small></div>
+        ${segHtml(STYLES, m.uiStyle, pickStyle)}
+      </div>`);
+
+    if (running && canToggleHs) {
+      rows.push(`
+        <div class="sheet-row">
+          <div class="sheet-label"><b>启动投屏时自动开热点</b><small>关闭投屏不会中断热点</small></div>
+          ${segHtml([{ id: 'off', label: '关闭' }, { id: 'on', label: '开启' }], m.autoHotspot ? 'on' : 'off', (id) => send({ do: 'set_auto_hotspot', phone: id }))}
+        </div>`);
+    }
+  }
+
+  if (running && settingsTab === 'carplay') {
+    const cpFps = String((cp && cp.fps) || 60);
+    const cpCodec = (cp && cp.hevc === false) ? 'h264' : 'hevc';
+    const cpNight = (cp && cp.night_mode) || 'auto';
+    const cpGps = (cp && cp.gps_mode) || 'auto';
+    rows.push(`
+      <div class="sheet-row" style="display:grid;gap:10px">
+        <div class="mfi-panel">
+          <div class="sheet-label">
+            <b>画质、外观与定位</b>
+            <small>图标大小、帧率与编码下次重连生效；夜间模式与车顶 GPS 立即生效</small>
+          </div>
+          <div class="cp-tune-row">
+            <span>图标大小</span>
+            ${segHtml([{ id: 'large', label: '大图标' }, { id: 'standard', label: '标准' }, { id: 'compact', label: '紧凑' }], m.cpScale, (id) => send({ do: 'set_carplay_scale', phone: id }))}
+          </div>
+          <div class="cp-tune-row">
+            <span>画面帧率<small>老款 iPhone 发热或弱干扰环境可选 30 fps</small></span>
+            ${segHtml([{ id: '60', label: '60 fps' }, { id: '30', label: '30 fps' }], cpFps, (id) => send({ do: 'set_carplay_fps', phone: id }))}
+          </div>
+          <div class="cp-tune-row">
+            <span>视频编码<small>偶发花屏或兼容问题可强制切回 H.264</small></span>
+            ${segHtml([{ id: 'hevc', label: '优先 H.265' }, { id: 'h264', label: '强制 H.264' }], cpCodec, (id) => send({ do: 'set_carplay_codec', phone: id }))}
+          </div>
+          <div class="cp-tune-row">
+            <span>夜间模式<small>控制 CarPlay 地图与界面日夜配色</small></span>
+            ${segHtml([{ id: 'auto', label: '跟随车机' }, { id: 'light', label: '始终浅色' }, { id: 'dark', label: '始终深色' }], cpNight, (id) => send({ do: 'set_carplay_night_mode', phone: id }))}
+          </div>
+          <div class="cp-tune-row">
+            <span>车顶 GPS 定位<small>导航漂移可切换 GCJ-02 纠偏或改用手机 GPS</small></span>
+            ${segHtml([
+              { id: 'auto', label: '自动' },
+              { id: 'gcj02', label: 'GCJ-02 纠偏' },
+              { id: 'wgs84', label: 'WGS-84' },
+              { id: 'off', label: '关闭' },
+            ], cpGps, (id) => send({ do: 'set_carplay_gps_mode', phone: id }))}
+          </div>
+        </div>
+      </div>`);
+
+    const cpIphones = (cp && Array.isArray(cp.iphones)) ? cp.iphones : [];
+    rows.push(`
+      <div class="sheet-row" id="iphone-section" style="display:grid;gap:10px">
+        <div class="evui-row" style="justify-content:space-between;gap:10px">
+          <div class="sheet-label">
+            <b>已配对的 iPhone</b>
+            <small>${cpIphones.length ? '可指定连接某一台、禁止副驾自动抢连或移除配对' : '暂无已配对的 iPhone，通过蓝牙配对后会显示在这里'}</small>
+          </div>
+          ${cpIphones.length ? `<span class="mfi-chip evui-num">${cpIphones.length} 台</span>` : ''}
+        </div>
+        ${cpIphones.length ? `<div class="iphone-scroll">${renderIphoneListHtml(cpIphones)}</div>` : ''}
+      </div>`);
+
+    if (cp) {
+      const mfiSourceLabel = !cp.mfi_ready
+        ? '未就绪'
+        : cp.mfi_source === 'files'
+        ? '自定义软件证书'
+        : '车载硬件 MFi 芯片';
+      const mfiDot = cp.mfi_ready ? 'ok' : 'warn';
+      const mfiPolicy = cp.mfi_policy || 'auto';
+      const chipAvail = Boolean(cp.mfi_chip_available || (cp.mfi_ready && cp.mfi_source === 'chip'));
+      const customInst = Boolean(cp.mfi_custom_installed || (cp.mfi_ready && cp.mfi_source === 'files'));
+      const uploadSession = cp.mfi_upload || null;
+      const showLocalPicker = mfiLocalPickerOpen || Boolean(mfiDraftKey || mfiDraftCert);
+      const pickKeyAct = regCustom(() => { $('mfi-key-input').click(); });
+      const pickCertAct = regCustom(() => { $('mfi-cert-input').click(); });
+      const uploadAct = regCustom(() => { uploadMfiCert(); });
+      const toggleLocalAct = regCustom(() => {
+        mfiLocalPickerOpen = !showLocalPicker;
+        shownKey = '';
+        if (lastPayload) show(lastPayload);
+      });
+      const clearDraftAct = regCustom(() => {
+        mfiDraftKey = null;
+        mfiDraftCert = null;
+        mfiLocalErr = '';
+        shownKey = '';
+        if (lastPayload) show(lastPayload);
+      });
+      const canImport = Boolean(mfiDraftKey && mfiDraftCert) && !mfiUploading && !busy;
+      const noticeText = mfiLocalErr || cp.mfi_notice || '';
+      const noticeErr = Boolean(mfiLocalErr || cp.mfi_notice_error);
+
+      let qrPanelHtml = '';
+      if (uploadSession && uploadSession.qr) {
+        const remMins = uploadSession.expires_at_ms
+          ? Math.max(1, Math.ceil((uploadSession.expires_at_ms - Date.now()) / 60000))
+          : 5;
+        const ssid = (m.hotspot && m.hotspot.ssid) || '车机 5 GHz 热点';
+        const pass = (m.hotspot && m.hotspot.passphrase) || '';
+        qrPanelHtml = `
+          <div class="mfi-qr-box">
+            ${renderQrHtml(uploadSession.qr, false)}
+            <div class="mfi-qr-info">
+              <div class="evui-row evui-wrap" style="justify-content:space-between;gap:8px">
+                <b>手机扫码传证书</b>
+                <span class="mfi-chip evui-num">约 ${remMins} 分钟后自动关闭</span>
+              </div>
+              <ol class="mfi-qr-steps">
+                <li>手机先连接车机热点 <strong>${esc(ssid)}</strong>${pass ? `（密码 <strong class="evui-num">${esc(pass)}</strong>）` : ''}</li>
+                <li>用手机相机或浏览器扫左侧二维码，选取 <strong>identity.pk8</strong> 和 <strong>certificate.p7b</strong> 上传</li>
+              </ol>
+              ${!m.hsReady ? `<div style="font-size:12px;color:var(--evui-warning)">正在开启车机 5 GHz 热点，热点就绪后即可扫码打开</div>` : ''}
+              <div class="mfi-qr-url">${esc(uploadSession.url)}</div>
+            </div>
+          </div>`;
+      }
+
+      const localPickerHtml = showLocalPicker ? `
+        <div class="mfi-local-box">
+          <div style="font-size:12.5px;color:var(--evui-muted)">适合在电脑或手机浏览器通过 EvuiOS 远程访问页面时直接选择本地文件：</div>
+          <div class="mfi-files">
+            <button type="button" data-act="${pickKeyAct}" class="mfi-file-btn ${mfiDraftKey ? 'picked' : ''}" ${mfiUploading ? 'disabled' : ''}>
+              <b><span>私钥文件 (identity.pk8)</span><span>${mfiDraftKey ? '✓' : '选择'}</span></b>
+              <small>${mfiDraftKey ? `${esc(mfiDraftKey.name)} · ${mfiDraftKey.size} B` : '支持 P-256 PKCS#8 (.pk8 / .pem)'}</small>
+            </button>
+            <button type="button" data-act="${pickCertAct}" class="mfi-file-btn ${mfiDraftCert ? 'picked' : ''}" ${mfiUploading ? 'disabled' : ''}>
+              <b><span>证书文件 (certificate.p7b)</span><span>${mfiDraftCert ? '✓' : '选择'}</span></b>
+              <small>${mfiDraftCert ? `${esc(mfiDraftCert.name)} · ${mfiDraftCert.size} B` : '支持 MFi 证书链 (.p7b / .cer / .pem)'}</small>
+            </button>
+          </div>
+          <div class="mfi-actions">
+            <button type="button" data-act="${uploadAct}" class="btn sm primary" ${canImport ? '' : 'disabled'}>
+              ${mfiUploading ? '正在校验并写入…' : '验证并导入证书'}
+            </button>
+            ${(mfiDraftKey || mfiDraftCert) && !mfiUploading ? `<button type="button" data-act="${clearDraftAct}" class="btn sm">清除已选</button>` : ''}
+          </div>
+        </div>` : '';
+
+      rows.push(`
+        <div class="sheet-row" id="mfi-section" style="display:grid;gap:10px">
+          <div class="mfi-panel">
+            <div class="mfi-head">
+              <div class="sheet-label">
+                <b>CarPlay MFi 认证证书</b>
+                <small>${chipAvail
+                  ? '已检测到原车硬件 MFi 芯片，默认免配置即可连接；也可导入自定义证书作为备用或覆盖'
+                  : '当前车机未检测到内置 MFi 芯片，支持手机扫码上传、手套箱 U 盘一键导入或远程浏览器选文件'}</small>
+              </div>
+              <span class="proto-badge"><span class="dot ${mfiDot}"></span>${esc(mfiSourceLabel)}</span>
+            </div>
+
+            <div class="mfi-meta evui-num">
+              <span class="mfi-chip">硬件芯片：<b>${chipAvail ? '正常' : '未检测到'}</b></span>
+              <span class="mfi-chip">自定义证书：<b>${customInst ? '已导入' : '未导入'}</b></span>
+              ${cp.mfi_cert_sha256 ? `<span class="mfi-chip">当前指纹：<b>${esc(cp.mfi_cert_sha256)}</b>${cp.mfi_cert_bytes ? ` · ${cp.mfi_cert_bytes} B` : ''}</span>` : ''}
+            </div>
+
+            ${(chipAvail || customInst) ? `
+              <div class="mfi-policy">
+                <span>生效优先级</span>
+                ${segHtml(
+                  [
+                    { id: 'auto', label: '自动优先车载芯片' },
+                    { id: 'custom_first', label: '优先自定义证书' },
+                  ],
+                  mfiPolicy,
+                  (id) => send({ do: 'set_mfi_policy', phone: id })
+                )}
+              </div>` : ''}
+
+            <div class="mfi-actions">
+              ${uploadSession
+                ? regBtn({ label: '关闭扫码上传', request: { do: 'stop_mfi_upload' } }, 'sm')
+                : regBtn({ label: '手机扫码上传', variant: !cp.mfi_ready ? 'primary' : '', request: { do: 'start_mfi_upload' } }, 'sm')}
+              ${regBtn({ label: '从 U 盘导入', request: { do: 'import_mfi_usb' } }, 'sm')}
+              <button type="button" data-act="${toggleLocalAct}" class="btn sm">${showLocalPicker ? '收起本机选文件' : '本机浏览器选文件'}</button>
+              ${customInst ? regBtn({ label: '删除已导入证书', variant: 'danger', confirm: '确认删除', request: { do: 'clear_mfi_cert' } }, 'sm') : ''}
+            </div>
+
+            ${qrPanelHtml}
+            ${localPickerHtml}
+            ${noticeText ? `<div class="mfi-notice ${noticeErr ? 'err' : ''}">${esc(noticeText)}</div>` : ''}
+          </div>
+        </div>`);
+    }
+  }
+
+  if (running && settingsTab === 'maint') {
     if (cp && cp.bt_type) {
       const pairedCount = typeof cp.paired_count === 'number' ? cp.paired_count : 0;
       const btBtns = [
-        regBtn({ label: '蓝牙手机管理', onClick: openBluetoothSettings }, 'sm'),
+        regBtn({ label: '蓝牙设备管理', onClick: openBluetoothSettings }, 'sm'),
         regBtn({
           label: `清除 CarPlay 配对 (${pairedCount})`,
           disabled: pairedCount === 0,
-          confirm: '确认清除配对',
+          confirm: '确认清除',
           request: { do: 'clear_carplay_pairings' },
         }, 'sm'),
       ];
       if (cp.bt_overridden && cp.stage !== 'switching') {
         btBtns.push(regBtn({
-          label: '恢复原厂蓝牙栈',
-          confirm: '确认恢复原厂蓝牙',
+          label: '恢复原厂蓝牙',
+          confirm: '确认恢复',
           request: { do: 'restore_stock_bt' },
         }, 'sm'));
       }
       rows.push(`
         <div class="sheet-row">
-          <div class="sheet-label"><b>蓝牙与 CarPlay 维护</b><small>蓝牙栈：${esc(cp.bt_type)}${cp.mfi_ready ? ' · MFi 正常' : ' · 未检测到 MFi'}</small></div>
+          <div class="sheet-label"><b>蓝牙与无线投屏维护</b><small>蓝牙栈：${cp.bluez_ready ? '兼容蓝牙已就绪（支持 CarPlay 与 Android Auto）' : '原厂默认'}${cp.mfi_ready ? ' · CarPlay 认证正常' : ''}</small></div>
           <div class="evui-row evui-wrap" style="gap:8px">${btBtns.join('')}</div>
         </div>`);
     }
 
+    const er = m.errorReport || {};
+    const erEnabled = er.enabled !== false;
+    const erHost = er.endpoint_host || 'evui.cn';
+    const erPending = Number(er.pending_count || 0);
+    const erUploaded = Number(er.uploaded_count || 0);
+    const erUploading = Boolean(er.uploading);
+    const erMetaParts = [];
+    if (erUploading) erMetaParts.push('正在上传…');
+    if (erUploaded > 0) erMetaParts.push(`本次运行已上报 ${erUploaded} 条${er.last_report_id ? `（#${er.last_report_id.slice(0, 8)}）` : ''}`);
+    if (erPending > 0) erMetaParts.push(`待联网补传 ${erPending} 条`);
+    if (!erMetaParts.length) erMetaParts.push(erEnabled ? `已开启 · 目标 ${erHost}` : '已关闭（仍可手动上报或本地导出）');
+
+    rows.push(`
+      <div class="sheet-row" style="display:grid;gap:8px">
+        <div class="evui-row evui-wrap" style="justify-content:space-between;gap:12px">
+          <div class="sheet-label">
+            <b>异常日志自动上报</b>
+            <small>崩溃、渲染退出或握手失败时自动脱敏上报至 ${esc(erHost)}（不含密码、MAC、VIN 与私钥）</small>
+          </div>
+          ${segHtml([
+            { id: 'on', label: '开启' },
+            { id: 'off', label: '关闭' },
+          ], erEnabled ? 'on' : 'off', (id) => send({ do: 'set_auto_error_upload', phone: id }))}
+        </div>
+        <div class="evui-row evui-wrap" style="justify-content:space-between;gap:8px;font-size:12px;color:var(--evui-muted)">
+          <span>${esc(erMetaParts.join(' · '))}</span>
+          ${er.last_error ? `<span style="color:var(--evui-warning)">${esc(er.last_error)}</span>` : ''}
+        </div>
+      </div>`);
+
+    const uploadDiagAct = regCustom(() => { uploadDiagnosticsNow(); });
+    const exportDiagAct = regCustom(() => { exportDiagnosticsBundle(); });
+    const toggleDiagPreviewAct = regCustom(() => {
+      diagPreviewOpen = !diagPreviewOpen;
+      shownKey = '';
+      if (lastPayload) show(lastPayload);
+    });
+    const copyDiagAct = regCustom(() => {
+      if (diagText && navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(diagText).then(() => {
+          diagNotice = '已复制脱敏诊断内容到剪贴板';
+          diagNoticeErr = false;
+          shownKey = '';
+          if (lastPayload) show(lastPayload);
+        }).catch(() => {});
+      }
+    });
+    const diagMsg = diagNotice || m.diagError || '';
+    const diagIsErr = Boolean(diagNoticeErr || (!diagNotice && m.diagError));
+
+    rows.push(`
+      <div class="sheet-row" style="display:grid;gap:10px">
+        <div class="evui-row evui-wrap" style="justify-content:space-between;gap:12px">
+          <div class="sheet-label">
+            <b>脱敏诊断包</b>
+            <small>打包最近守护进程与渲染报错，自动抹除热点密码、MAC、口令、VIN 与私钥</small>
+          </div>
+          <div class="evui-row evui-wrap" style="gap:8px">
+            <button type="button" data-act="${uploadDiagAct}" class="btn sm primary" ${erUploading || busy ? 'disabled' : ''}>
+              ${erUploading ? '正在上报…' : '立即上报当前诊断'}
+            </button>
+            <button type="button" data-act="${exportDiagAct}" class="btn sm" ${diagExporting || busy ? 'disabled' : ''}>
+              ${diagExporting ? '正在生成…' : '导出到本地'}
+            </button>
+            ${diagText ? `<button type="button" data-act="${toggleDiagPreviewAct}" class="btn sm">${diagPreviewOpen ? '收起预览' : '查看内容'}</button>` : ''}
+            ${diagText ? `<button type="button" data-act="${copyDiagAct}" class="btn sm">复制</button>` : ''}
+          </div>
+        </div>
+        ${diagMsg ? `<div class="mfi-notice ${diagIsErr ? 'err' : ''}">${esc(diagMsg)}</div>` : ''}
+        ${diagPreviewOpen && diagText ? `<pre class="diag-preview">${esc(diagText)}</pre>` : ''}
+      </div>`);
+
     rows.push(`
       <div class="sheet-row">
-        <div class="sheet-label"><b>服务进程控制</b><small>倒车、盲区及原车弹窗出现时投屏均会自动安全退让</small></div>
+        <div class="sheet-label"><b>服务进程</b><small>倒车、盲区及原车弹窗出现时，投屏会自动安全隐藏</small></div>
         <div class="evui-row" style="gap:8px">
-          ${regBtn({ label: '重新启动', action: 'restart' }, 'sm')}
-          ${regBtn({ label: '停止服务', variant: 'danger', confirm: '确认停止服务', action: 'stop' }, 'sm')}
+          ${regBtn({ label: '重启服务', action: 'restart' }, 'sm')}
+          ${regBtn({ label: '停止服务', variant: 'danger', confirm: '确认停止', action: 'stop' }, 'sm')}
         </div>
       </div>`);
   }
 
-  return rows.join('');
+  return tabBarHtml + rows.join('');
 }
 
 function pickStyle(id) {
   optimisticStyle = id;
   optimisticStyleUntil = Date.now() + 5000;
-  try { localStorage.setItem('evui.connect.ui_style', id); } catch (_) {}
+  writeStore('evui.connect.ui_style', id);
   shownKey = '';
   if (lastPayload) show(lastPayload);
   if (lastPayload && lastPayload.running) {
@@ -1469,35 +2949,66 @@ function pickStyle(id) {
 function show(payload) {
   lastPayload = payload;
   const m = deriveModel(payload);
-  const sig = JSON.stringify([m, busy, askingKey, sheetOpen]);
+  if (!m.hsReady || !m.hotspot.qr) qrOpen = false;
+  const sig = JSON.stringify([
+    m, activeGuide, carwithVia, busy, askingKey, sheetOpen, settingsTab, qrOpen,
+    mfiDraftKey ? `${mfiDraftKey.name}:${mfiDraftKey.size}` : '',
+    mfiDraftCert ? `${mfiDraftCert.name}:${mfiDraftCert.size}` : '',
+    mfiUploading, mfiLocalErr, mfiLocalPickerOpen,
+    diagExporting, diagNotice, diagNoticeErr, diagPreviewOpen, diagText.length,
+  ]);
   if (sig === shownKey) return;
   shownKey = sig;
 
   actionRegistry.clear();
   actionSeq = 0;
 
-  $('lead-pip').className = `pip ${m.pipCls}`;
+  document.body.dataset.style = m.uiStyle;
+  $('lead-dot').className = `dot ${m.dotCls}`;
   $('lead-text').innerHTML = m.leadHtml;
 
-  $('style-switcher').innerHTML = STYLES.map((st) => {
-    const id = regCustom(() => { if (m.uiStyle !== st.id) pickStyle(st.id); });
-    return `<button type="button" data-act="${id}" aria-pressed="${m.uiStyle === st.id}">${esc(st.label)}</button>`;
-  }).join('');
+  const openSet = regCustom(() => { sheetOpen = true; shownKey = ''; if (lastPayload) show(lastPayload); });
+  const lockedLabel = m.mode !== 'auto' ? (MODES.find((x) => x.id === m.mode) || {}).label : '';
+  const restoreBtn = (m.isPlaying && m.phone.minimized)
+    ? regBtn({ label: '恢复投屏画面', variant: 'primary', request: { do: 'open' } }, 'sm')
+    : '';
+  $('top-actions').innerHTML = `
+    ${restoreBtn}
+    ${lockedLabel ? `<button type="button" data-act="${openSet}" class="mode-chip">${esc(lockedLabel)}</button>` : ''}
+    <button type="button" data-act="${openSet}" class="icon-btn">
+      <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2.2" fill="currentColor"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2.2" fill="currentColor"/></svg>
+      <span>设置</span>
+    </button>`;
 
-  if (m.uiStyle === 'studio') {
-    $('stage').innerHTML = renderStudio(m);
-  } else if (m.uiStyle === 'tactile') {
-    $('stage').innerHTML = renderTactile(m);
-  } else {
-    $('stage').innerHTML = renderOem(m);
-  }
+  $('stage').innerHTML = renderMainStage(m);
 
   $('sheet-backdrop').hidden = !sheetOpen;
   if (sheetOpen) {
     $('sheet-body').innerHTML = renderSettingsSheet(m);
+    if (sheetScrollTarget) {
+      const targetId = sheetScrollTarget;
+      sheetScrollTarget = '';
+      const el = $(targetId);
+      if (el && typeof el.scrollIntoView === 'function') {
+        el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+      }
+    }
   }
 
-  syncMediaKeys(m.running && m.s.state === 'projecting');
+  $('qr-backdrop').hidden = !qrOpen;
+  if (qrOpen) {
+    $('qr-modal-body').innerHTML = `
+      ${renderQrHtml(m.hotspot.qr, true)}
+      <div class="wifi-cred">
+        <strong style="font-size:18px">${esc(m.hotspot.ssid || '5 GHz 热点')}</strong>
+        <span class="evui-num" style="font-size:15px">密码 <b style="color:var(--evui-text)">${esc(m.hotspot.passphrase || '')}</b></span>
+      </div>
+      ${m.hsJoined
+        ? `<div class="wifi-joined">✓ 已检测到手机连入热点</div>`
+        : `<div style="font-size:13px;color:var(--evui-muted)">用手机相机或 Wi-Fi 扫一扫直连，不影响手机 5G 上网</div>`}`;
+  }
+
+  syncMediaKeys(m.isPlaying);
 }
 
 document.addEventListener('click', (ev) => {
@@ -1520,27 +3031,209 @@ document.addEventListener('click', (ev) => {
   if (spec.request) return send(spec.request);
 });
 
-$('open-settings').onclick = () => {
-  sheetOpen = true;
-  shownKey = '';
-  if (lastPayload) show(lastPayload);
-};
-$('close-settings').onclick = () => {
-  sheetOpen = false;
-  shownKey = '';
-  if (lastPayload) show(lastPayload);
-};
+$('close-settings').onclick = () => { sheetOpen = false; shownKey = ''; if (lastPayload) show(lastPayload); };
 $('sheet-backdrop').addEventListener('click', (ev) => {
-  if (ev.target === $('sheet-backdrop')) {
-    sheetOpen = false;
+  if (ev.target === $('sheet-backdrop')) { sheetOpen = false; shownKey = ''; if (lastPayload) show(lastPayload); }
+});
+$('close-qr').onclick = () => { qrOpen = false; shownKey = ''; if (lastPayload) show(lastPayload); };
+$('qr-backdrop').addEventListener('click', (ev) => {
+  if (ev.target === $('qr-backdrop')) { qrOpen = false; shownKey = ''; if (lastPayload) show(lastPayload); }
+});
+
+function openIphoneSettings() {
+  sheetOpen = true;
+  settingsTab = 'carplay';
+  sheetScrollTarget = 'iphone-section';
+  shownKey = '';
+  if (lastPayload) show(lastPayload);
+}
+
+function openMfiSettings() {
+  sheetOpen = true;
+  settingsTab = 'carplay';
+  sheetScrollTarget = 'mfi-section';
+  shownKey = '';
+  if (lastPayload) show(lastPayload);
+}
+
+function openMfiQrUpload() {
+  sheetOpen = true;
+  settingsTab = 'carplay';
+  sheetScrollTarget = 'mfi-section';
+  shownKey = '';
+  if (lastPayload) show(lastPayload);
+  send({ do: 'start_mfi_upload' });
+}
+
+function triggerUsbMfiImport() {
+  sheetOpen = true;
+  settingsTab = 'carplay';
+  sheetScrollTarget = 'mfi-section';
+  shownKey = '';
+  if (lastPayload) show(lastPayload);
+  send({ do: 'import_mfi_usb' });
+}
+
+function bytesToBase64(bytes) {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+async function readFileBase64(file) {
+  const buf = await file.arrayBuffer();
+  return bytesToBase64(new Uint8Array(buf));
+}
+
+function base64ToUtf8(b64) {
+  const bin = atob(b64);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return new TextDecoder('utf-8').decode(bytes);
+}
+
+async function uploadDiagnosticsNow() {
+  diagNotice = '正在将脱敏诊断报告上传至 EVUI 服务器…';
+  diagNoticeErr = false;
+  shownKey = '';
+  if (lastPayload) show(lastPayload);
+  const beforeCount = (lastPayload && lastPayload.status && lastPayload.status.error_report && lastPayload.status.error_report.uploaded_count) || 0;
+  try {
+    await send({ do: 'upload_diagnostics' });
+    for (let i = 0; i < 20; i++) {
+      await pause(350);
+      await refresh();
+      const er = lastPayload && lastPayload.status && lastPayload.status.error_report;
+      if (!er || er.uploading) continue;
+      if (er.uploaded_count > beforeCount) {
+        diagNotice = `已成功上报至 ${er.endpoint_host || 'evui.cn'}${er.last_report_id ? `（记录 ID：${er.last_report_id.slice(0, 10)}）` : ''}`;
+        diagNoticeErr = false;
+        shownKey = '';
+        if (lastPayload) show(lastPayload);
+        return;
+      }
+      if (er.last_error) {
+        diagNotice = er.last_error;
+        diagNoticeErr = true;
+        shownKey = '';
+        if (lastPayload) show(lastPayload);
+        return;
+      }
+    }
+    diagNotice = '已提交后台上报队列，联网后将自动完成上传';
+    diagNoticeErr = false;
+  } catch (e) {
+    diagNotice = `上报触发失败：${e && e.message ? e.message : '请稍后重试'}`;
+    diagNoticeErr = true;
+  } finally {
     shownKey = '';
     if (lastPayload) show(lastPayload);
   }
+}
+
+async function exportDiagnosticsBundle() {
+  if (diagExporting) return;
+  diagExporting = true;
+  diagNotice = '';
+  diagNoticeErr = false;
+  shownKey = '';
+  if (lastPayload) show(lastPayload);
+  const beforeMs = (lastPayload && lastPayload.status && lastPayload.status.diagnostics_exported_ms) || 0;
+  try {
+    await send({ do: 'export_diagnostics' });
+    for (let i = 0; i < 8; i++) {
+      const curMs = (lastPayload && lastPayload.status && lastPayload.status.diagnostics_exported_ms) || 0;
+      if (curMs > beforeMs) break;
+      await pause(220);
+      await refresh();
+    }
+    const res = await evuios.call('files.read', { path: 'diagnostics.txt' });
+    if (!res || !res.base64) throw new Error('诊断文件暂未就绪');
+    diagText = base64ToUtf8(res.base64);
+    const kb = Math.max(1, Math.round(diagText.length / 1024));
+    const now = new Date();
+    const stamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, '0')}${String(now.getDate()).padStart(2, '0')}-${String(now.getHours()).padStart(2, '0')}${String(now.getMinutes()).padStart(2, '0')}`;
+    try {
+      const blob = new Blob([diagText], { type: 'text/plain;charset=utf-8' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `evui-connect-diagnostics-${stamp}.txt`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+    } catch (_) {}
+    diagNotice = `已导出脱敏诊断包（${kb} KB，已自动抹除密码、MAC、口令、VIN 与私钥）`;
+    diagNoticeErr = false;
+  } catch (e) {
+    diagNotice = `诊断包导出失败：${e && e.message ? e.message : '请稍后重试'}`;
+    diagNoticeErr = true;
+  } finally {
+    diagExporting = false;
+    shownKey = '';
+    if (lastPayload) show(lastPayload);
+  }
+}
+
+$('mfi-key-input').addEventListener('change', (ev) => {
+  const f = ev.target.files && ev.target.files[0];
+  ev.target.value = '';
+  if (!f) return;
+  if (f.size === 0 || f.size > 32768) {
+    mfiLocalErr = '私钥文件大小异常（需为 32 KB 以内的 P-256 PKCS#8 文件）';
+  } else {
+    mfiDraftKey = f;
+    mfiLocalErr = '';
+  }
+  shownKey = '';
+  if (lastPayload) show(lastPayload);
 });
+
+$('mfi-cert-input').addEventListener('change', (ev) => {
+  const f = ev.target.files && ev.target.files[0];
+  ev.target.value = '';
+  if (!f) return;
+  if (f.size === 0 || f.size > 32768) {
+    mfiLocalErr = '证书文件大小异常（需为 32 KB 以内的 .p7b / .cer / .pem 文件）';
+  } else {
+    mfiDraftCert = f;
+    mfiLocalErr = '';
+  }
+  shownKey = '';
+  if (lastPayload) show(lastPayload);
+});
+
+async function uploadMfiCert() {
+  if (!mfiDraftKey || !mfiDraftCert || mfiUploading) return;
+  mfiUploading = true;
+  mfiLocalErr = '';
+  shownKey = '';
+  if (lastPayload) show(lastPayload);
+  try {
+    const [keyB64, certB64] = await Promise.all([
+      readFileBase64(mfiDraftKey),
+      readFileBase64(mfiDraftCert),
+    ]);
+    await evuios.call('files.write', { path: 'mfi_upload_identity.pk8', base64: keyB64 });
+    await evuios.call('files.write', { path: 'mfi_upload_certificate.p7b', base64: certB64 });
+    mfiDraftKey = null;
+    mfiDraftCert = null;
+    await send({ do: 'import_mfi_cert' });
+  } catch (e) {
+    mfiLocalErr = `证书上传失败：${e && e.message ? e.message : '请重试'}`;
+  } finally {
+    mfiUploading = false;
+    shownKey = '';
+    if (lastPayload) show(lastPayload);
+  }
+}
 
 function showTransientError(title, detail) {
   shownKey = '';
-  $('lead-pip').className = 'pip bad';
+  $('lead-dot').className = 'dot bad';
   $('lead-text').innerHTML = `<b>${esc(title)}</b>${detail ? ` · ${esc(detail)}` : ''}`;
 }
 
@@ -1570,8 +3263,9 @@ async function send(request) {
 async function control(action) {
   busy = true;
   sheetOpen = false;
+  qrOpen = false;
   const label = { stop: '正在停止服务…', start: '正在启动服务…', restart: '正在重新启动…' }[action] || '正在执行…';
-  $('lead-pip').className = 'pip warn';
+  $('lead-dot').className = 'dot warn';
   $('lead-text').innerHTML = `<b>${esc(label)}</b>`;
   let failure = '';
   try { await evuios.call('native.control', { action }); }
@@ -1582,7 +3276,7 @@ async function control(action) {
   if (failure) showTransientError('服务操作失败', failure);
 }
 
-/* 投屏中认领 EvuiOS 方向盘媒体键，将切歌/暂停/语音/通话按键转发给 CarPlay / EVUI / CarLife。 */
+/* 投屏中认领 EvuiOS 方向盘媒体键，将切歌/暂停/语音/通话按键转发给 CarPlay / Android Auto / EVUI / CarLife。 */
 let mediaKeysClaimed = false;
 function syncMediaKeys(want) {
   if (typeof evuios === 'undefined' || mediaKeysClaimed === want) return;

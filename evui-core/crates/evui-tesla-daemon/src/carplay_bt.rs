@@ -7,8 +7,9 @@
 //!   endpoints (`WIRELESS_IAP_UUID`, `CARPLAY_UUID`, `PHONE_IAP_UUID`) when BlueZ is available, delegates user-requested
 //!   stack switches to `EvuiOS`, and drives `evui_carplay::iap2::run_wireless_carplay_trigger`.
 
+use std::collections::HashSet;
 #[cfg(target_os = "linux")]
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 #[cfg(target_os = "linux")]
 use std::io;
 use std::sync::Arc;
@@ -19,6 +20,10 @@ use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+use evui_android_auto::{
+    ANDROID_AUTO_RFCOMM_UUID, AaTriggerStage, WirelessAaTriggerConfig, run_wireless_aa_trigger,
+};
 use evui_carplay::crypto::AccessoryIdentity;
 #[cfg(target_os = "linux")]
 use evui_carplay::iap2::{
@@ -30,11 +35,12 @@ use serde::Serialize;
 use tokio::sync::{mpsc, watch};
 
 use crate::evuios_feed::{EvuiOsBtStackState, EvuiOsCommand};
+use crate::mfi_manager::SharedMfi;
 use crate::softap::HotspotStatus;
 #[cfg(target_os = "linux")]
-use crate::softap::SOFTAP_IPV4;
+use crate::softap::{SOFTAP_IPV4, read_ap_bssid};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum CarPlayBtControl {
     EnableNativeBluez,
     RestoreStockBt,
@@ -42,6 +48,32 @@ pub enum CarPlayBtControl {
     HoldBack,
     /// Clear manual holdback and immediately re-trigger Wireless CarPlay for connected paired iPhones.
     ReconnectNow,
+    /// Explicitly switch/connect Wireless CarPlay to the paired iPhone with the given Bluetooth MAC.
+    ConnectPhone(String),
+    /// Remove a paired iPhone from BlueZ so it no longer auto-connects.
+    ForgetPhone(String),
+    /// Suppress auto-retriggering Wireless Android Auto after a manual user disconnect.
+    HoldBackAndroidAuto,
+    /// Clear manual holdback and re-trigger Wireless Android Auto for connected paired Android phones.
+    ReconnectAndroidAuto,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct CarPlayBtPhone {
+    pub path: String,
+    pub mac: String,
+    pub name: String,
+    pub connected: bool,
+    pub held_back: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct AaBtStatus {
+    pub connected_phone: Option<String>,
+    pub held_back: bool,
+    pub active_stage: String,
+    pub detail: String,
+    pub ap_bssid: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -57,17 +89,22 @@ pub struct CarPlayBtStatus {
     pub held_back: bool,
     pub active_stage: String,
     pub detail: String,
+    pub iphones: Vec<CarPlayBtPhone>,
 }
 
 #[derive(Clone)]
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 pub struct CarPlayBtConfig {
     pub identity: AccessoryIdentity,
-    pub mfi: Option<Arc<dyn MfiAuthenticator>>,
+    pub mfi: SharedMfi,
     pub carplay_port: u16,
+    pub android_auto_port: u16,
     pub hotspot: watch::Receiver<HotspotStatus>,
     pub carplay_enabled: watch::Receiver<bool>,
+    pub android_auto_enabled: watch::Receiver<bool>,
+    pub carplay_no_auto_macs: watch::Receiver<HashSet<String>>,
     pub airplay_connected: Arc<AtomicBool>,
+    pub android_auto_connected: Arc<AtomicBool>,
     pub os_bt: watch::Receiver<EvuiOsBtStackState>,
     pub os_cmd_tx: mpsc::UnboundedSender<EvuiOsCommand>,
 }
@@ -98,20 +135,20 @@ pub async fn run(
     cfg: CarPlayBtConfig,
     bt_mac_tx: watch::Sender<Option<String>>,
     status_tx: watch::Sender<CarPlayBtStatus>,
+    aa_status_tx: watch::Sender<AaBtStatus>,
     mut control_rx: mpsc::UnboundedReceiver<CarPlayBtControl>,
     mut stop: watch::Receiver<bool>,
 ) {
-    let mfi_source = cfg
-        .mfi
-        .as_ref()
-        .map_or_else(|| "none".to_owned(), |m| m.source_kind().as_str().to_owned());
-    let mfi_ready = cfg.mfi.is_some();
     let mut os_bt_rx = cfg.os_bt.clone();
+    let mut mfi_rx = cfg.mfi.subscribe();
 
     loop {
         if *stop.borrow() {
             return;
         }
+        let mfi_now = mfi_rx.borrow_and_update().clone();
+        let mfi_source = mfi_now.source;
+        let mfi_ready = mfi_now.ready;
         let os_bt = os_bt_rx.borrow_and_update().clone();
         let bt_type = if os_bt.bt_type.is_empty() {
             "unknown".to_owned()
@@ -138,6 +175,7 @@ pub async fn run(
                 } else {
                     "正在由 EvuiOS 恢复特斯拉原厂蓝牙栈（约 4 秒）…".to_owned()
                 },
+                iphones: Vec::new(),
             });
             tokio::select! {
                 _ = stop.changed() => { if *stop.borrow() { return; } }
@@ -176,15 +214,25 @@ pub async fn run(
                     held_back: false,
                     active_stage: stage.to_owned(),
                     detail,
+                    iphones: Vec::new(),
+                });
+
+                aa_status_tx.send_replace(AaBtStatus {
+                    connected_phone: None,
+                    held_back: false,
+                    active_stage: "ready".to_owned(),
+                    detail: format!("蓝牙 {mac} 已就绪，连上安卓手机蓝牙后自动拉起无线 Android Auto"),
+                    ap_bssid: crate::softap::read_ap_bssid(),
                 });
 
                 match serve_bluez_session(
                     &cfg,
                     &adapter_path,
                     &mac,
-                    &mfi_source,
                     &status_tx,
+                    &aa_status_tx,
                     &mut os_bt_rx,
+                    &mut mfi_rx,
                     &mut control_rx,
                     &mut stop,
                 )
@@ -213,6 +261,17 @@ pub async fn run(
                 } else {
                     ("unavailable".to_owned(), format!("BlueZ 蓝牙暂不可用：{why}"))
                 };
+                aa_status_tx.send_replace(AaBtStatus {
+                    connected_phone: None,
+                    held_back: false,
+                    active_stage: active_stage.clone(),
+                    detail: if can_switch_bluez {
+                        format!("原车蓝牙为 {bt_type}（非 BlueZ）；启用兼容蓝牙栈即可自动拉起无线 Android Auto")
+                    } else {
+                        detail.clone()
+                    },
+                    ap_bssid: crate::softap::read_ap_bssid(),
+                });
                 status_tx.send_replace(CarPlayBtStatus {
                     bt_type,
                     bluez_ready: false,
@@ -225,6 +284,7 @@ pub async fn run(
                     held_back: false,
                     active_stage,
                     detail,
+                    iphones: Vec::new(),
                 });
 
                 tokio::select! {
@@ -234,6 +294,7 @@ pub async fn run(
                         }
                     }
                     _ = os_bt_rx.changed() => {}
+                    _ = mfi_rx.changed() => {}
                     ctrl = control_rx.recv() => {
                         pending_ctrl = ctrl;
                     }
@@ -246,7 +307,12 @@ pub async fn run(
             let enabling = match ctrl {
                 CarPlayBtControl::EnableNativeBluez => true,
                 CarPlayBtControl::RestoreStockBt => false,
-                CarPlayBtControl::HoldBack | CarPlayBtControl::ReconnectNow => continue,
+                CarPlayBtControl::HoldBack
+                | CarPlayBtControl::ReconnectNow
+                | CarPlayBtControl::ConnectPhone(_)
+                | CarPlayBtControl::ForgetPhone(_)
+                | CarPlayBtControl::HoldBackAndroidAuto
+                | CarPlayBtControl::ReconnectAndroidAuto => continue,
             };
             let _ = cfg.os_cmd_tx.send(EvuiOsCommand::SetBluezStack(enabling));
             let cur = os_bt_rx.borrow().clone();
@@ -266,6 +332,7 @@ pub async fn run(
                 } else {
                     "正在由 EvuiOS 恢复特斯拉原厂蓝牙栈（约 4 秒）…".to_owned()
                 },
+                iphones: Vec::new(),
             });
         }
     }
@@ -275,14 +342,21 @@ pub async fn run(
 struct SharedProfileState {
     cfg: CarPlayBtConfig,
     bt_mac: String,
-    mfi_source: String,
     status_tx: watch::Sender<CarPlayBtStatus>,
+    aa_status_tx: watch::Sender<AaBtStatus>,
     stop_rx: watch::Receiver<bool>,
     workers: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    aa_workers: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     /// Devices suppressed after manual user disconnect until Bluetooth reconnects or explicit `ReconnectNow`.
     held_back: Mutex<HashSet<String>>,
+    /// Explicit one-shot target iPhone MAC requested by the driver (overrides `carplay_no_auto_macs`).
+    forced_mac: Mutex<Option<String>>,
+    aa_held_back: Mutex<HashSet<String>>,
     /// Latest Bluetooth device alias seen (`dev_path -> alias`).
     device_names: Mutex<HashMap<String, String>>,
+    /// Latest paired iPhone BT MAC seen (`dev_path -> uppercase MAC`).
+    device_macs: Mutex<HashMap<String, String>>,
+    aa_device_names: Mutex<HashMap<String, String>>,
 }
 
 #[cfg(target_os = "linux")]
@@ -299,6 +373,88 @@ impl SharedProfileState {
         self.device_names.lock().unwrap().values().find(|n| !n.is_empty()).cloned()
     }
 
+    fn current_aa_phone(&self) -> Option<String> {
+        self.aa_device_names.lock().unwrap().values().find(|n| !n.is_empty()).cloned()
+    }
+
+    fn is_aa_held_back(&self, device: &str) -> bool {
+        self.aa_held_back.lock().unwrap().contains(device)
+    }
+
+    fn has_any_aa_held_back(&self) -> bool {
+        !self.aa_held_back.lock().unwrap().is_empty()
+    }
+
+    fn has_active_aa_worker(&self, device: &str) -> bool {
+        let mut g = self.aa_workers.lock().unwrap();
+        g.retain(|_, h| !h.is_finished());
+        g.contains_key(device)
+    }
+
+    fn stop_all_aa(&self) {
+        let mut g = self.aa_workers.lock().unwrap();
+        for (_, h) in g.drain() {
+            h.abort();
+        }
+    }
+
+    fn spawn_aa_rfcomm_fd(self: &Arc<Self>, device: String, fd: std::os::fd::OwnedFd) -> Result<(), String> {
+        if !*self.cfg.android_auto_enabled.borrow() {
+            return Err("Android Auto paused by active projection mode".to_owned());
+        }
+        if self.is_aa_held_back(&device) || self.is_aa_held_back("*") {
+            tracing::info!(%device, "ignoring Android Auto RFCOMM while device is held back after manual disconnect");
+            return Err("Android Auto held back after manual disconnect".to_owned());
+        }
+        let HotspotStatus::Ready { ssid, passphrase, .. } = self.cfg.hotspot.borrow().clone() else {
+            return Err("car hotspot not ready".to_owned());
+        };
+        let bssid = read_ap_bssid().unwrap_or_else(|| self.bt_mac.clone());
+        let mut workers = self.aa_workers.lock().unwrap();
+        workers.retain(|_, h| !h.is_finished());
+        if workers.contains_key(&device) {
+            return Ok(());
+        }
+        let stream = AsyncRfcommStream::from_owned_fd(fd).map_err(|e| format!("wrap AA RFCOMM fd: {e}"))?;
+        let trigger_cfg = WirelessAaTriggerConfig {
+            headunit_ip: SOFTAP_IPV4,
+            tcp_port: self.cfg.android_auto_port,
+            ssid,
+            passphrase,
+            bssid: bssid.clone(),
+        };
+        let stop_rx = self.stop_rx.clone();
+        let state = self.clone();
+        let dev_key = device.clone();
+        let handle = tokio::spawn(async move {
+            tracing::info!(device = %dev_key, "starting Wireless Android Auto RFCOMM Wi-Fi bootstrap");
+            let res = run_wireless_aa_trigger(stream, trigger_cfg, stop_rx, |stage| {
+                let (st_str, zh) = match stage {
+                    AaTriggerStage::Starting => ("aa_starting", "正在通过蓝牙向安卓手机发起无线 Android Auto"),
+                    AaTriggerStage::WifiRequested => ("aa_wifi_requested", "手机正在请求车机 5 GHz 热点信息"),
+                    AaTriggerStage::WifiSent => ("aa_wifi_sent", "已向手机下发车机 5 GHz 热点凭证"),
+                    AaTriggerStage::StartAccepted => ("aa_start_accepted", "手机已确认启动无线 Android Auto"),
+                    AaTriggerStage::WifiConnected => ("aa_wifi_connected", "手机已连入车机热点，正在建立投屏画面"),
+                };
+                state.aa_status_tx.send_replace(AaBtStatus {
+                    connected_phone: state.current_aa_phone(),
+                    held_back: state.has_any_aa_held_back(),
+                    active_stage: st_str.to_owned(),
+                    detail: zh.to_owned(),
+                    ap_bssid: Some(bssid.clone()),
+                });
+            })
+            .await;
+            match res {
+                Ok(started) => tracing::info!(device = %dev_key, started, "Android Auto RFCOMM bootstrap finished"),
+                Err(e) => tracing::warn!(device = %dev_key, "Android Auto RFCOMM bootstrap error: {e}"),
+            }
+            state.aa_workers.lock().unwrap().remove(&dev_key);
+        });
+        workers.insert(device, handle.abort_handle());
+        Ok(())
+    }
+
     fn spawn_rfcomm_fd(self: &Arc<Self>, device: String, fd: std::os::fd::OwnedFd) -> Result<(), String> {
         if !*self.cfg.carplay_enabled.borrow() {
             return Err("CarPlay paused by active projection mode".to_owned());
@@ -307,7 +463,14 @@ impl SharedProfileState {
             tracing::info!(%device, "ignoring CarPlay iAP2 while device is held back after manual disconnect");
             return Err("CarPlay held back after manual disconnect".to_owned());
         }
-        let Some(mfi) = self.cfg.mfi.clone() else {
+        if let Some(mac) = self.device_macs.lock().unwrap().get(&device).cloned() {
+            let forced = self.forced_mac.lock().unwrap().as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&mac));
+            if !forced && self.cfg.carplay_no_auto_macs.borrow().contains(&mac) {
+                tracing::info!(%device, %mac, "ignoring CarPlay iAP2 because phone is marked manual-only");
+                return Err("CarPlay auto-connect disabled for this iPhone".to_owned());
+            }
+        }
+        let Some(mfi) = self.cfg.mfi.current() else {
             return Err("MFi identity unavailable".to_owned());
         };
         let HotspotStatus::Ready { ssid, passphrase, channel } = self.cfg.hotspot.borrow().clone() else {
@@ -349,18 +512,21 @@ impl SharedProfileState {
                     TriggerStage::StartSessionSent => ("carplay_started", "已通知 iPhone 启动无线 CarPlay"),
                 };
                 let os = state.cfg.os_bt.borrow().clone();
+                let mfi_now = state.cfg.mfi.status();
+                let prev_iphones = state.status_tx.borrow().iphones.clone();
                 state.status_tx.send_replace(CarPlayBtStatus {
                     bt_type: if os.bt_type.is_empty() { "bluez".into() } else { os.bt_type },
                     bluez_ready: true,
                     can_switch_bluez: os.can_switch_bluez,
                     bt_overridden: os.bt_overridden,
                     bt_mac: Some(state.bt_mac.clone()),
-                    mfi_source: state.mfi_source.clone(),
-                    mfi_ready: true,
+                    mfi_source: mfi_now.source,
+                    mfi_ready: mfi_now.ready,
                     connected_phone: state.current_connected_phone(),
                     held_back: state.has_any_held_back(),
                     active_stage: st_str.to_owned(),
                     detail: zh.to_owned(),
+                    iphones: prev_iphones,
                 });
             })
             .await;
@@ -378,6 +544,9 @@ impl SharedProfileState {
         if let Some(h) = self.workers.lock().unwrap().remove(device) {
             h.abort();
         }
+        if let Some(h) = self.aa_workers.lock().unwrap().remove(device) {
+            h.abort();
+        }
     }
 
     fn stop_all(&self) {
@@ -385,6 +554,8 @@ impl SharedProfileState {
         for (_, h) in g.drain() {
             h.abort();
         }
+        drop(g);
+        self.stop_all_aa();
     }
 
     fn has_active_worker(&self, device: &str) -> bool {
@@ -430,14 +601,50 @@ impl BluezIap2Profile {
 }
 
 #[cfg(target_os = "linux")]
+struct BluezAaProfile {
+    state: Arc<SharedProfileState>,
+}
+
+#[cfg(target_os = "linux")]
+#[zbus::interface(name = "org.bluez.Profile1")]
+impl BluezAaProfile {
+    async fn release(&self) {
+        tracing::info!("BlueZ released Android Auto Profile1 registration");
+        self.state.stop_all_aa();
+    }
+
+    async fn new_connection(
+        &self,
+        device: zbus::OwnedObjectPath,
+        fd: zbus::OwnedFd,
+        _fd_properties: HashMap<String, zbus::OwnedVariant>,
+    ) -> zbus::fdo::Result<()> {
+        let dev_str = device.to_string();
+        tracing::info!(device = %dev_str, "BlueZ Android Auto Profile1.NewConnection received");
+        let std_fd: std::os::fd::OwnedFd = fd.into();
+        self.state
+            .spawn_aa_rfcomm_fd(dev_str, std_fd)
+            .map_err(zbus::fdo::Error::Failed)
+    }
+
+    async fn request_disconnection(&self, device: zbus::OwnedObjectPath) -> zbus::fdo::Result<()> {
+        let dev_str = device.to_string();
+        tracing::info!(device = %dev_str, "BlueZ Android Auto Profile1.RequestDisconnection");
+        self.state.disconnect_device(&dev_str);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
 #[allow(clippy::too_many_arguments)]
 async fn serve_bluez_session(
     cfg: &CarPlayBtConfig,
     adapter_path: &str,
     bt_mac: &str,
-    mfi_source: &str,
     status_tx: &watch::Sender<CarPlayBtStatus>,
+    aa_status_tx: &watch::Sender<AaBtStatus>,
     os_bt_rx: &mut watch::Receiver<EvuiOsBtStackState>,
+    mfi_rx: &mut watch::Receiver<crate::mfi_manager::MfiStatusSummary>,
     control_rx: &mut mpsc::UnboundedReceiver<CarPlayBtControl>,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Option<CarPlayBtControl>, String> {
@@ -446,28 +653,38 @@ async fn serve_bluez_session(
     let state = Arc::new(SharedProfileState {
         cfg: cfg.clone(),
         bt_mac: bt_mac.to_owned(),
-        mfi_source: mfi_source.to_owned(),
         status_tx: status_tx.clone(),
+        aa_status_tx: aa_status_tx.clone(),
         stop_rx: stop.clone(),
         workers: Mutex::new(HashMap::new()),
+        aa_workers: Mutex::new(HashMap::new()),
         held_back: Mutex::new(HashSet::new()),
+        forced_mac: Mutex::new(None),
+        aa_held_back: Mutex::new(HashSet::new()),
         device_names: Mutex::new(HashMap::new()),
+        device_macs: Mutex::new(HashMap::new()),
+        aa_device_names: Mutex::new(HashMap::new()),
     });
 
-    const PROFILES: [(&str, &str, &str, u16); 3] = [
-        ("/cn/evui/profile/iap2", WIRELESS_IAP_UUID, "Wireless iAP", 3),
-        ("/cn/evui/profile/carplay", CARPLAY_UUID, "CarPlay", 4),
-        ("/cn/evui/profile/phone", PHONE_IAP_UUID, "Wireless iAP Phone", 0),
+    const PROFILES: [(&str, &str, &str, u16, bool); 4] = [
+        ("/cn/evui/profile/iap2", WIRELESS_IAP_UUID, "Wireless iAP", 3, false),
+        ("/cn/evui/profile/carplay", CARPLAY_UUID, "CarPlay", 4, false),
+        ("/cn/evui/profile/phone", PHONE_IAP_UUID, "Wireless iAP Phone", 0, false),
+        ("/cn/evui/profile/android_auto", ANDROID_AUTO_RFCOMM_UUID, "Android Auto Wireless", 8, true),
     ];
 
     let mut builder = zbus::connection::Builder::system().method_timeout(Duration::from_secs(5));
-    for (path, _, _, _) in PROFILES {
-        builder = builder.serve_at(path, BluezIap2Profile { state: state.clone() });
+    for (path, _, _, _, is_aa) in PROFILES {
+        if is_aa {
+            builder = builder.serve_at(path, BluezAaProfile { state: state.clone() });
+        } else {
+            builder = builder.serve_at(path, BluezIap2Profile { state: state.clone() });
+        }
     }
     let conn = builder.build().await.map_err(|e| format!("connect system dbus: {e}"))?;
 
     let mut registered = Vec::new();
-    for (path, uuid, name, channel) in PROFILES {
+    for (path, uuid, name, channel, _) in PROFILES {
         let mut opts: HashMap<&str, Variant<'_>> = HashMap::new();
         opts.insert("Name", Variant::from(name));
         if channel == 0 {
@@ -491,7 +708,7 @@ async fn serve_bluez_session(
             .await
         {
             Ok(_) => {
-                tracing::info!(path, uuid, channel, "registered BlueZ CarPlay/iAP2 profile");
+                tracing::info!(path, uuid, channel, "registered BlueZ projection profile");
                 registered.push(path);
             }
             Err(e) => {
@@ -504,6 +721,8 @@ async fn serve_bluez_session(
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut hotspot_rx = cfg.hotspot.clone();
     let mut enabled_rx = cfg.carplay_enabled.clone();
+    let mut aa_enabled_rx = cfg.android_auto_enabled.clone();
+    let mut no_auto_rx = cfg.carplay_no_auto_macs.clone();
     let mut pending_ctrl = None;
 
     loop {
@@ -530,6 +749,28 @@ async fn serve_bluez_session(
                     changed
                 });
             }
+            Ok(()) = mfi_rx.changed() => {
+                let mfi_now = mfi_rx.borrow_and_update().clone();
+                status_tx.send_if_modified(|st| {
+                    let changed = st.mfi_source != mfi_now.source || st.mfi_ready != mfi_now.ready;
+                    st.mfi_source = mfi_now.source.clone();
+                    st.mfi_ready = mfi_now.ready;
+                    if st.active_stage == "ready" || st.active_stage == "need_mfi" {
+                        st.detail = if mfi_now.ready {
+                            format!(
+                                "蓝牙 {bt_mac} 与 MFi ({}) 就绪，在原车蓝牙连上 iPhone 后自动拉起无线 CarPlay",
+                                mfi_now.source
+                            )
+                        } else {
+                            format!("蓝牙 {bt_mac} 就绪，但缺少 MFi 认证（未检测到车载芯片或自定义证书）")
+                        };
+                    }
+                    changed
+                });
+                if mfi_now.ready {
+                    try_trigger = true;
+                }
+            }
             ctrl = control_rx.recv() => {
                 match ctrl {
                     Some(CarPlayBtControl::HoldBack) => {
@@ -554,12 +795,102 @@ async fn serve_bluez_session(
                     Some(CarPlayBtControl::ReconnectNow) => {
                         state.stop_all();
                         state.held_back.lock().unwrap().clear();
+                        *state.forced_mac.lock().unwrap() = None;
                         status_tx.send_modify(|st| {
                             st.held_back = false;
                             if matches!(st.active_stage.as_str(), "held_back" | "carplay_started" | "wifi_sent") {
                                 st.active_stage = "ready".to_owned();
                                 st.detail = "正在重新拉起无线 CarPlay…".to_owned();
                             }
+                        });
+                        try_trigger = true;
+                    }
+                    Some(CarPlayBtControl::ConnectPhone(target_mac)) => {
+                        let norm_mac = target_mac.trim().to_ascii_uppercase();
+                        state.stop_all();
+                        *state.forced_mac.lock().unwrap() = Some(norm_mac.clone());
+                        let mut target_path = None;
+                        {
+                            let macs = state.device_macs.lock().unwrap();
+                            let mut hb = state.held_back.lock().unwrap();
+                            hb.clear();
+                            for (path, mac) in macs.iter() {
+                                if mac.eq_ignore_ascii_case(&norm_mac) {
+                                    target_path = Some(path.clone());
+                                } else {
+                                    hb.insert(path.clone());
+                                }
+                            }
+                        }
+                        if let Some(dev_path) = target_path {
+                            let _ = conn
+                                .call_method(
+                                    Some("org.bluez"),
+                                    dev_path.as_str(),
+                                    Some("org.bluez.Device1"),
+                                    "Connect",
+                                    &(),
+                                )
+                                .await;
+                        }
+                        status_tx.send_modify(|st| {
+                            st.held_back = false;
+                            st.active_stage = "ready".to_owned();
+                            st.detail = "正在切换到所选 iPhone 并拉起无线 CarPlay…".to_owned();
+                        });
+                        try_trigger = true;
+                    }
+                    Some(CarPlayBtControl::ForgetPhone(target_mac)) => {
+                        let norm_mac = target_mac.trim().to_ascii_uppercase();
+                        let dev_path = state
+                            .device_macs
+                            .lock()
+                            .unwrap()
+                            .iter()
+                            .find(|(_, m)| m.eq_ignore_ascii_case(&norm_mac))
+                            .map(|(p, _)| p.clone());
+                        if let Some(path) = dev_path {
+                            state.disconnect_device(&path);
+                            if let Ok(obj_path) = ObjectPath::try_from(path.as_str()) {
+                                let _ = conn
+                                    .call_method(
+                                        Some("org.bluez"),
+                                        adapter_path,
+                                        Some("org.bluez.Adapter1"),
+                                        "RemoveDevice",
+                                        &(obj_path,),
+                                    )
+                                    .await;
+                            }
+                        }
+                        try_trigger = true;
+                    }
+                    Some(CarPlayBtControl::HoldBackAndroidAuto) => {
+                        state.stop_all_aa();
+                        let current: Vec<String> = state.aa_device_names.lock().unwrap().keys().cloned().collect();
+                        {
+                            let mut hb = state.aa_held_back.lock().unwrap();
+                            if current.is_empty() {
+                                hb.insert("*".to_owned());
+                            } else {
+                                for d in current {
+                                    hb.insert(d);
+                                }
+                            }
+                        }
+                        aa_status_tx.send_modify(|st| {
+                            st.held_back = true;
+                            st.active_stage = "held_back".to_owned();
+                            st.detail = "已手动断开无线 Android Auto；点「重新拉起」可立即重连".to_owned();
+                        });
+                    }
+                    Some(CarPlayBtControl::ReconnectAndroidAuto) => {
+                        state.stop_all_aa();
+                        state.aa_held_back.lock().unwrap().clear();
+                        aa_status_tx.send_modify(|st| {
+                            st.held_back = false;
+                            st.active_stage = "ready".to_owned();
+                            st.detail = "正在重新拉起无线 Android Auto…".to_owned();
                         });
                         try_trigger = true;
                     }
@@ -582,6 +913,17 @@ async fn serve_bluez_session(
                     state.stop_all();
                 }
             }
+            Ok(()) = aa_enabled_rx.changed() => {
+                if *aa_enabled_rx.borrow() {
+                    try_trigger = true;
+                } else {
+                    state.stop_all_aa();
+                }
+            }
+            Ok(()) = no_auto_rx.changed() => {
+                let _ = no_auto_rx.borrow_and_update();
+                try_trigger = true;
+            }
             _ = poll.tick() => {
                 if probe_bluez_adapter().await.is_err() {
                     break;
@@ -592,22 +934,54 @@ async fn serve_bluez_session(
         if !try_trigger {
             continue;
         }
-        let devices = list_connected_iap2_devices(&conn, adapter_path).await.unwrap_or_default();
-        let connected_paths: HashSet<&str> = devices.iter().map(|(p, _, _)| p.as_str()).collect();
+        let (paired_iphones, aa_devices) = list_bt_devices(&conn, adapter_path).await.unwrap_or_default();
+        let connected_iphones: Vec<&(String, String, String, bool)> =
+            paired_iphones.iter().filter(|(_, _, _, c)| *c).collect();
+        let connected_paths: HashSet<&str> = connected_iphones.iter().map(|(p, _, _, _)| p.as_str()).collect();
+        let aa_connected_paths: HashSet<&str> = aa_devices.iter().map(|(p, _, _, _)| p.as_str()).collect();
         {
             let mut names = state.device_names.lock().unwrap();
+            let mut macs = state.device_macs.lock().unwrap();
             names.clear();
-            for (path, _, alias) in &devices {
+            macs.clear();
+            for (path, mac, alias, connected) in &paired_iphones {
+                macs.insert(path.clone(), mac.to_ascii_uppercase());
+                if *connected {
+                    names.insert(path.clone(), alias.clone());
+                }
+            }
+        }
+        {
+            let mut names = state.aa_device_names.lock().unwrap();
+            names.clear();
+            for (path, _, alias, _) in &aa_devices {
                 names.insert(path.clone(), alias.clone());
             }
         }
         {
             let mut hb = state.held_back.lock().unwrap();
-            hb.retain(|p| p == "*" && !devices.is_empty() || connected_paths.contains(p.as_str()));
-            if devices.is_empty() {
+            hb.retain(|p| (p == "*" && !connected_iphones.is_empty()) || connected_paths.contains(p.as_str()));
+            if connected_iphones.is_empty() {
                 hb.clear();
             }
         }
+        {
+            let mut hb = state.aa_held_back.lock().unwrap();
+            hb.retain(|p| p == "*" && !aa_devices.is_empty() || aa_connected_paths.contains(p.as_str()));
+            if aa_devices.is_empty() {
+                hb.clear();
+            }
+        }
+        let iphone_list: Vec<CarPlayBtPhone> = paired_iphones
+            .iter()
+            .map(|(path, mac, alias, connected)| CarPlayBtPhone {
+                path: path.clone(),
+                mac: mac.to_ascii_uppercase(),
+                name: if alias.is_empty() { mac.clone() } else { alias.clone() },
+                connected: *connected,
+                held_back: state.is_held_back(path) || state.is_held_back("*"),
+            })
+            .collect();
         let connected_phone = state.current_connected_phone();
         let held_back_now = state.has_any_held_back();
         status_tx.send_if_modified(|st| {
@@ -616,26 +990,95 @@ async fn serve_bluez_session(
                 st.connected_phone = connected_phone.clone();
                 changed = true;
             }
+            if st.iphones != iphone_list {
+                st.iphones = iphone_list.clone();
+                changed = true;
+            }
             if st.held_back != held_back_now {
                 st.held_back = held_back_now;
                 if !held_back_now && st.active_stage == "held_back" {
+                    let mfi_now = cfg.mfi.status();
                     st.active_stage = "ready".to_owned();
-                    st.detail = format!("蓝牙 {bt_mac} 与 MFi ({mfi_source}) 就绪，在原车蓝牙连上 iPhone 后自动拉起无线 CarPlay");
+                    st.detail = format!(
+                        "蓝牙 {bt_mac} 与 MFi ({}) 就绪，在原车蓝牙连上 iPhone 后自动拉起无线 CarPlay",
+                        mfi_now.source
+                    );
                 }
                 changed = true;
             }
             changed
         });
+        let aa_phone = state.current_aa_phone();
+        let aa_hb_now = state.has_any_aa_held_back();
+        let ap_bssid = read_ap_bssid();
+        aa_status_tx.send_if_modified(|st| {
+            let mut changed = false;
+            if st.connected_phone != aa_phone {
+                st.connected_phone = aa_phone.clone();
+                changed = true;
+            }
+            if st.ap_bssid != ap_bssid {
+                st.ap_bssid = ap_bssid.clone();
+                changed = true;
+            }
+            if st.held_back != aa_hb_now {
+                st.held_back = aa_hb_now;
+                if !aa_hb_now && st.active_stage == "held_back" {
+                    st.active_stage = "ready".to_owned();
+                    st.detail = format!("蓝牙 {bt_mac} 已就绪，连上安卓手机蓝牙后自动拉起无线 Android Auto");
+                }
+                changed = true;
+            }
+            changed
+        });
+
+        let hotspot_ready = matches!(*cfg.hotspot.borrow(), HotspotStatus::Ready { .. });
+        if *cfg.android_auto_enabled.borrow()
+            && !cfg.android_auto_connected.load(Ordering::Acquire)
+            && hotspot_ready
+        {
+            for (dev_path, _dev_mac, _alias, has_aa_uuid) in &aa_devices {
+                if !*has_aa_uuid
+                    || state.has_active_aa_worker(dev_path)
+                    || state.is_aa_held_back(dev_path)
+                    || state.is_aa_held_back("*")
+                {
+                    continue;
+                }
+                tracing::info!(device = %dev_path, "proactively initiating Wireless Android Auto RFCOMM");
+                let _ = conn
+                    .call_method(
+                        Some("org.bluez"),
+                        dev_path.as_str(),
+                        Some("org.bluez.Device1"),
+                        "ConnectProfile",
+                        &(ANDROID_AUTO_RFCOMM_UUID,),
+                    )
+                    .await;
+            }
+        }
+
         if !*cfg.carplay_enabled.borrow()
-            || cfg.mfi.is_none()
+            || cfg.mfi.current().is_none()
             || cfg.airplay_connected.load(Ordering::Acquire)
-            || !matches!(*cfg.hotspot.borrow(), HotspotStatus::Ready { .. })
+            || !hotspot_ready
         {
             continue;
         }
-        for (dev_path, dev_mac, _alias) in devices {
-            if state.has_active_worker(&dev_path) || state.is_held_back(&dev_path) || state.is_held_back("*") {
+        let no_auto = cfg.carplay_no_auto_macs.borrow().clone();
+        let forced = state.forced_mac.lock().unwrap().clone();
+        for (dev_path, dev_mac, _alias, _) in connected_iphones {
+            let upper = dev_mac.to_ascii_uppercase();
+            let is_forced = forced.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(&upper));
+            if state.has_active_worker(dev_path)
+                || state.is_held_back(dev_path)
+                || state.is_held_back("*")
+                || (!is_forced && no_auto.contains(&upper))
+            {
                 continue;
+            }
+            if is_forced {
+                *state.forced_mac.lock().unwrap() = None;
             }
             tracing::info!(device = %dev_path, mac = %dev_mac, "proactively initiating Wireless CarPlay iAP2");
             if conn
@@ -653,7 +1096,7 @@ async fn serve_bluez_session(
             }
             let mac_clone = dev_mac.clone();
             if let Ok(Ok(fd)) = tokio::task::spawn_blocking(move || connect_rfcomm_direct(&mac_clone)).await {
-                let _ = state.spawn_rfcomm_fd(dev_path, fd);
+                let _ = state.spawn_rfcomm_fd(dev_path.clone(), fd);
             }
         }
     }
@@ -681,24 +1124,27 @@ async fn serve_bluez_session(
     _cfg: &CarPlayBtConfig,
     _adapter_path: &str,
     _bt_mac: &str,
-    _mfi_source: &str,
     _status_tx: &watch::Sender<CarPlayBtStatus>,
+    _aa_status_tx: &watch::Sender<AaBtStatus>,
     os_bt_rx: &mut watch::Receiver<EvuiOsBtStackState>,
+    mfi_rx: &mut watch::Receiver<crate::mfi_manager::MfiStatusSummary>,
     control_rx: &mut mpsc::UnboundedReceiver<CarPlayBtControl>,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Option<CarPlayBtControl>, String> {
     tokio::select! {
         _ = stop.wait_for(|s| *s) => Ok(None),
         _ = os_bt_rx.changed() => Ok(None),
+        _ = mfi_rx.changed() => Ok(None),
         ctrl = control_rx.recv() => Ok(ctrl),
     }
 }
 
 #[cfg(target_os = "linux")]
-async fn list_connected_iap2_devices(
+#[allow(clippy::type_complexity)]
+async fn list_bt_devices(
     conn: &zbus::Connection,
     adapter_path: &str,
-) -> Result<Vec<(String, String, String)>, String> {
+) -> Result<(Vec<(String, String, String, bool)>, Vec<(String, String, String, bool)>), String> {
     use zbus::{OwnedObjectPath, OwnedVariant};
 
     let reply = conn
@@ -716,7 +1162,8 @@ async fn list_connected_iap2_devices(
         .deserialize()
         .map_err(|e| e.to_string())?;
     let prefix = format!("{adapter_path}/");
-    let mut out = Vec::new();
+    let mut iphones = Vec::new();
+    let mut androids = Vec::new();
     for (path, ifaces) in objs {
         if !path.as_str().starts_with(&prefix) {
             continue;
@@ -727,17 +1174,16 @@ async fn list_connected_iap2_devices(
         let paired = props.get("Paired").and_then(|v| bool::try_from(v).ok()).unwrap_or(false);
         let connected = props.get("Connected").and_then(|v| bool::try_from(v).ok()).unwrap_or(false);
         let blocked = props.get("Blocked").and_then(|v| bool::try_from(v).ok()).unwrap_or(false);
-        if !paired || !connected || blocked {
+        if !paired || blocked {
             continue;
         }
-        let has_iap2 = props
+        let uuids = props
             .get("UUIDs")
             .and_then(|v| v.try_clone().ok())
             .and_then(|v| Vec::<String>::try_from(v).ok())
-            .is_some_and(|uuids| uuids.iter().any(|u| u.eq_ignore_ascii_case(PHONE_IAP_UUID)));
-        if !has_iap2 {
-            continue;
-        }
+            .unwrap_or_default();
+        let has_iap2 = uuids.iter().any(|u| u.eq_ignore_ascii_case(PHONE_IAP_UUID));
+        let has_aa = uuids.iter().any(|u| u.eq_ignore_ascii_case(ANDROID_AUTO_RFCOMM_UUID));
         if let Some(mac) = props.get("Address").and_then(|v| <&str>::try_from(v).ok()) {
             let alias = props
                 .get("Alias")
@@ -746,10 +1192,15 @@ async fn list_connected_iap2_devices(
                 .map(|s| s.chars().filter(|c| !c.is_control()).take(40).collect::<String>().trim().to_owned())
                 .filter(|s| !s.is_empty())
                 .unwrap_or_default();
-            out.push((path.to_string(), mac.to_owned(), alias));
+            if has_iap2 {
+                iphones.push((path.to_string(), mac.to_owned(), alias, connected));
+            } else if connected {
+                androids.push((path.to_string(), mac.to_owned(), alias, has_aa));
+            }
         }
     }
-    Ok(out)
+    iphones.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.2.cmp(&b.2)));
+    Ok((iphones, androids))
 }
 
 async fn probe_bluez_adapter() -> Result<(String, String), String> {

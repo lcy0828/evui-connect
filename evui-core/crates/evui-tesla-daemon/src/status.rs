@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "runtime")]
 use std::time::Duration;
 
-use evui_media_bus::{RouteGuidanceSnapshot, SemanticKey};
+use evui_media_bus::{NowPlayingSnapshot, RouteGuidanceSnapshot, SemanticKey};
 use qrcodegen::{QrCode, QrCodeEcc};
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +21,23 @@ pub enum AppState {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct MfiUploadSessionInfo {
+    pub url: String,
+    pub qr: String,
+    pub expires_at_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CarPlayIphoneInfo {
+    pub mac: String,
+    pub name: String,
+    pub connected: bool,
+    pub active: bool,
+    pub auto_connect: bool,
+    pub held_back: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CarPlayInfo {
     pub bt_type: String,
     pub bluez_ready: bool,
@@ -29,6 +46,22 @@ pub struct CarPlayInfo {
     pub bt_mac: Option<String>,
     pub mfi_source: String,
     pub mfi_ready: bool,
+    pub mfi_policy: &'static str,
+    pub mfi_chip_available: bool,
+    pub mfi_custom_installed: bool,
+    pub mfi_cert_bytes: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mfi_cert_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mfi_notice: Option<String>,
+    pub mfi_notice_error: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mfi_upload: Option<MfiUploadSessionInfo>,
+    pub fps: u32,
+    pub hevc: bool,
+    pub night_mode: &'static str,
+    pub gps_mode: &'static str,
+    pub iphones: Vec<CarPlayIphoneInfo>,
     pub hotspot_ready: bool,
     pub ready: bool,
     pub connected_phone: Option<String>,
@@ -36,6 +69,34 @@ pub struct CarPlayInfo {
     pub paired_count: usize,
     pub stage: String,
     pub detail: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AndroidAutoInfo {
+    pub bluez_ready: bool,
+    pub can_switch_bluez: bool,
+    pub hotspot_ready: bool,
+    pub ready: bool,
+    pub connected_phone: Option<String>,
+    pub stage: String,
+    pub detail: String,
+    pub tcp_port: u16,
+    pub ap_bssid: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ErrorReportStatus {
+    pub enabled: bool,
+    pub endpoint_host: String,
+    pub pending_count: usize,
+    pub uploaded_count: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_uploaded_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_report_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    pub uploading: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
@@ -57,11 +118,21 @@ pub struct AppStatus {
     pub ui_style: &'static str,
     pub hotspot: HotspotInfo,
     pub phone: PhoneInfo,
+    pub devices: Vec<DeviceInfo>,
     pub page: Page,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub carplay: Option<CarPlayInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub android_auto: Option<AndroidAutoInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub guidance: Option<RouteGuidanceSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub now_playing: Option<NowPlayingSnapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics_exported_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics_error: Option<String>,
+    pub error_report: ErrorReportStatus,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -112,6 +183,7 @@ pub enum Request {
     EnableCarplayBt,
     RestoreStockBt,
     ReconnectCarplay,
+    ReconnectAndroidAuto,
     ClearCarplayPairings,
     SetAudioMode(String),
     SetProjectionMode(String),
@@ -120,7 +192,23 @@ pub enum Request {
     SetAutoHotspot(String),
     SetDefaultLayout(String),
     SetCarplayScale(String),
+    SetCarplayFps(String),
+    SetCarplayCodec(String),
+    SetCarplayNightMode(String),
+    SetCarplayGpsMode(String),
+    SelectCarplayPhone(String),
+    SetCarplayPhoneAuto(String),
+    ForgetCarplayPhone(String),
     SetUiStyle(String),
+    SetMfiPolicy(String),
+    ImportMfiCert,
+    ImportMfiUsb,
+    StartMfiUpload,
+    StopMfiUpload,
+    ClearMfiCert,
+    ExportDiagnostics,
+    SetAutoErrorUpload(String),
+    UploadDiagnostics,
     Key(SemanticKey),
 }
 
@@ -245,6 +333,8 @@ pub struct HotspotInfo {
     external: bool,
     /// Active cellular-sharing state when reported by standalone `evui.hotspot` (`None` when unavailable).
     share_cellular: Option<bool>,
+    /// True when at least one phone/client has joined the car hotspot (ARP/lease detected).
+    joined: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -252,16 +342,37 @@ pub struct PhoneInfo {
     pub name: String,
     pub connected: bool,
     pub protocol: &'static str,
+    /// Fine-grained live connection stage: `idle`, `retrying`, `connecting`, `approval`, `waiting_picture`, `playing`, or `failed`.
+    pub phase: &'static str,
+    /// Whether the projection overlay window is currently tucked away on the edge.
+    pub minimized: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct DeviceInfo {
+    pub device_id: String,
+    pub name: String,
+    pub protocol: &'static str,
+    pub present: bool,
+    pub casting_enabled: bool,
+    pub remembered: bool,
 }
 
 impl HotspotInfo {
-    pub fn from_status(s: &HotspotStatus, can_toggle: bool, external: bool, share_cellular: Option<bool>) -> Self {
+    pub fn from_status(
+        s: &HotspotStatus,
+        can_toggle: bool,
+        external: bool,
+        share_cellular: Option<bool>,
+        joined: bool,
+    ) -> Self {
         let base = |state| Self {
             state,
             ip: SOFTAP_IPV4.to_string(),
             can_toggle,
             external,
             share_cellular,
+            joined,
             ..Self::default()
         };
         match s {
@@ -285,7 +396,7 @@ impl HotspotInfo {
 
 impl From<&HotspotStatus> for HotspotInfo {
     fn from(s: &HotspotStatus) -> Self {
-        Self::from_status(s, false, false, None)
+        Self::from_status(s, false, false, None, false)
     }
 }
 
