@@ -257,6 +257,7 @@ fn action(a: &UiAction) -> Value {
         UiAction::Minimize => json!(["hide"]),
         UiAction::Restore => json!(["open"]),
         UiAction::EnableHotspot => json!(["enable_hotspot"]),
+        UiAction::CloseDebugHud => json!(["close_debug_hud"]),
         UiAction::Key(_) => json!(["key"]),
     }
 }

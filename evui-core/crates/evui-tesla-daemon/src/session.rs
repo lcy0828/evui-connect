@@ -219,6 +219,8 @@ pub enum SessionEvent {
     RouteGuidance(Option<RouteGuidanceSnapshot>),
     /// Live CarPlay iAP2 Now Playing media metadata snapshot (`None` when stopped).
     NowPlaying(Option<NowPlayingSnapshot>),
+    /// Active video stream format (codec, resolution) for the performance Debug HUD.
+    VideoFormat { codec_hevc: bool, width: u16, height: u16 },
     Ended(SessionEnd),
 }
 
@@ -334,6 +336,14 @@ impl ProjectionSink for SessionSink {
                 ProtocolKind::Evui | ProtocolKind::CarPlay | ProtocolKind::AndroidAuto
             ));
             self.fanout.publish(PacketKind::Config, encode_video_config_ipc(&config));
+            let _ = self.events.send((
+                self.id,
+                SessionEvent::VideoFormat {
+                    codec_hevc: config.codec == evui_media_bus::VideoCodecKind::Hevc,
+                    width: config.width as u16,
+                    height: config.height as u16,
+                },
+            ));
         }
     }
 

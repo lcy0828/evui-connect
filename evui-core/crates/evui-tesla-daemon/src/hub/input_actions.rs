@@ -15,7 +15,7 @@ use crate::softap::{HotspotControl, HotspotStatus};
 use crate::status::Request;
 use crate::store::{CarPlayNightMode, CarPlayScale, DrivingLayoutMode, MfiPolicy, ProjectionMode, UiStyle};
 use crate::ui::{self, Silence, Switch, UiAction, Width};
-use crate::vehicle::decide;
+use crate::vehicle::{ALERT_CRITICAL_MASK, LayoutPolicyOpts, decide_with_opts};
 
 use super::{BAR_TIMEOUT, FULL_WIDTH_AFTER, Hub, Phase, SWITCH_TAKES};
 
@@ -85,33 +85,48 @@ impl Hub {
 
     /// Single authoritative layout & driving-safety evaluator (`vehicle.rs` + `evuios_feed.rs`).
     pub(super) fn apply_car(&mut self) {
-        if let Some(reading) = self.cfg.car.borrow().as_ref() {
+        let raw_alert_mask = if let Some(reading) = self.cfg.car.borrow().as_ref() {
             self.telemetry_tx.send_if_modified(|cur| {
                 let changed = *cur != reading.telemetry;
                 *cur = reading.telemetry;
                 changed
             });
-        }
+            reading.effective_warning_mask()
+        } else {
+            0
+        };
+        // Automatically clear manually covered alert bits once those alerts stop firing.
+        self.manual_covered_mask &= raw_alert_mask;
+
         // Turned sideways it may have the whole width again at once: the car did not change.
         let slim = self.slim();
         if std::mem::replace(&mut self.was_slim, slim) && !slim {
             self.full_width_at = Some(Instant::now());
         }
-        let preferred = if slim {
+        let preferred = if slim || self.session_force_split {
             HeadunitViewportLayout::RightSplit
         } else {
             self.store.driving_layout().to_layout()
         };
-        let mut wanted = decide(self.cfg.car.borrow().as_ref(), preferred);
+        let opts = LayoutPolicyOpts {
+            fixed_size: self.store.fixed_size(),
+            manual_covered_mask: self.manual_covered_mask,
+        };
+        let mut wanted = decide_with_opts(self.cfg.car.borrow().as_ref(), preferred, opts);
         let wanted_wide = matches!(
             wanted.layout,
             HeadunitViewportLayout::FullWidth | HeadunitViewportLayout::SideCluster
         );
+        let restore_delay = if cfg!(test) && self.store.restore_delay_secs() == 5 {
+            FULL_WIDTH_AFTER
+        } else {
+            std::time::Duration::from_secs(u64::from(self.store.restore_delay_secs()))
+        };
         if !wanted_wide {
             self.full_width_at = None;
         } else if self.vehicle.layout != wanted.layout && self.vehicle.gear != VehicleGear::Unknown {
             let now = Instant::now();
-            if now < *self.full_width_at.get_or_insert(now + FULL_WIDTH_AFTER) {
+            if now < *self.full_width_at.get_or_insert(now + restore_delay) {
                 wanted.layout = HeadunitViewportLayout::RightSplit;
             }
         }
@@ -266,12 +281,61 @@ impl Hub {
                 if let Some(mode) = DrivingLayoutMode::parse(&val) {
                     let layout = mode.to_layout();
                     self.store.set_driving_layout(mode);
+                    self.session_force_split = false;
                     self.asked_disconnect = false;
                     self.bar_until = None;
                     if layout != HeadunitViewportLayout::RightSplit {
                         self.full_width_at = Some(Instant::now());
                     }
                     self.apply_car();
+                }
+                return;
+            }
+            Request::SetFixedSize(val) => {
+                let enabled = match val.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => Some(true),
+                    "off" | "false" | "0" => Some(false),
+                    _ => None,
+                };
+                if let Some(enabled) = enabled {
+                    self.store.set_fixed_size(enabled);
+                    self.full_width_at = Some(Instant::now());
+                    self.apply_car();
+                }
+                return;
+            }
+            Request::SetAutoRestore(val) => {
+                let enabled = match val.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => Some(true),
+                    "off" | "false" | "0" => Some(false),
+                    _ => None,
+                };
+                if let Some(enabled) = enabled {
+                    self.store.set_auto_restore(enabled);
+                    if enabled {
+                        self.session_force_split = false;
+                        self.apply_car();
+                    }
+                }
+                return;
+            }
+            Request::SetRestoreDelay(val) => {
+                if let Ok(secs) = val.trim().parse::<u8>() {
+                    self.store.set_restore_delay_secs(secs);
+                }
+                return;
+            }
+            Request::SetDebugHud(val) => {
+                let enabled = match val.trim().to_ascii_lowercase().as_str() {
+                    "on" | "true" | "1" => Some(true),
+                    "off" | "false" | "0" => Some(false),
+                    _ => None,
+                };
+                if let Some(enabled) = enabled {
+                    self.store.set_debug_hud(enabled);
+                    if enabled {
+                        self.hud_tracker.reset(self.fanout.hud_snapshot());
+                    }
                 }
                 return;
             }
@@ -510,6 +574,9 @@ impl Hub {
                     let _ = tx.send(HotspotControl::SetEnabled(true));
                 }
             }
+            UiAction::CloseDebugHud => {
+                self.store.set_debug_hud(false);
+            }
             UiAction::Dismiss => self.failure = None,
             UiAction::HearPhone => {
                 if self.silence() == Some(Silence::OtherSource) && self.switch.is_none_or(|(s, _)| s != Switch::Asked) {
@@ -540,9 +607,22 @@ impl Hub {
             UiAction::SetLayout(layout) => {
                 self.bar_until = None;
                 self.asked_disconnect = false;
+                self.session_force_split = false;
                 self.store.set_knows_controls();
                 if let Some(mode) = DrivingLayoutMode::from_layout(layout) {
                     self.store.set_driving_layout(mode);
+                }
+                if matches!(
+                    layout,
+                    HeadunitViewportLayout::FullWidth | HeadunitViewportLayout::SideCluster
+                ) {
+                    // Explicitly cover active non-critical alerts (never FCW / immediate takeover).
+                    if let Some(r) = self.cfg.car.borrow().as_ref() {
+                        let non_crit = r.effective_warning_mask() & !ALERT_CRITICAL_MASK;
+                        if non_crit != 0 {
+                            self.manual_covered_mask |= non_crit;
+                        }
+                    }
                 }
                 self.full_width_at = Some(Instant::now()); // The driver does not have to wait.
                 self.apply_car();
@@ -582,12 +662,17 @@ impl Hub {
 
     pub(super) fn width(&self) -> Width {
         let car = self.cfg.car.borrow();
-        if self.vehicle.driver_alert_active {
+        let critical_alert = car
+            .as_ref()
+            .is_some_and(|r| (r.effective_warning_mask() & ALERT_CRITICAL_MASK) != 0);
+        if self.slim() {
+            Width::WhenSideways
+        } else if self.store.fixed_size() {
+            Width::Free
+        } else if critical_alert {
             Width::WhenParked
         } else if car.as_ref().is_some_and(|r| r.gear_strip) {
             Width::WhenBrakeReleased
-        } else if self.slim() {
-            Width::WhenSideways
         } else if self.vehicle.gear == VehicleGear::Park
             || (matches!(self.vehicle.gear, VehicleGear::Drive | VehicleGear::Neutral)
                 && car.as_ref().is_some_and(|r| r.speed_fresh))

@@ -89,6 +89,17 @@ struct Counts {
     since: Option<Instant>,
 }
 
+/// Monotonic totals sampled by the real-time Debug HUD without resetting `Fanout::playback()`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct HudRawCounters {
+    pub arrived: u64,
+    pub bytes: u64,
+    pub decoded: u64,
+    pub shown: u64,
+    pub dropped: u64,
+    pub latency_ms: f64,
+}
+
 /// The frames one presenter is busy with, by when they arrived.
 #[derive(Default)]
 struct InFlight {
@@ -122,6 +133,7 @@ pub struct Fanout {
     pub presenter_layout: watch::Sender<Option<Bytes>>,
     clients: AtomicU64,
     counts: Mutex<Counts>,
+    hud_totals: Mutex<HudRawCounters>,
     waiting: AtomicU64,
     can_ask: AtomicBool,
 }
@@ -141,6 +153,7 @@ impl Default for Fanout {
             presenter_layout: watch::channel(None).0,
             clients: AtomicU64::new(0),
             counts: Mutex::default(),
+            hud_totals: Mutex::default(),
             waiting: AtomicU64::new(0),
             can_ask: AtomicBool::new(false),
         }
@@ -161,6 +174,10 @@ impl Fanout {
             let mut counts = self.counts.lock().unwrap();
             counts.arrived += 1;
             counts.bytes += bytes.len() as u64;
+            drop(counts);
+            let mut hud = self.hud_totals.lock().unwrap();
+            hud.arrived += 1;
+            hud.bytes += bytes.len() as u64;
         }
         let _ = self.video.send(MediaPacket { kind, bytes, at: Instant::now() });
     }
@@ -228,12 +245,23 @@ impl Fanout {
         }
     }
 
+    /// Non-destructive monotonic video stats snapshot for the real-time Debug HUD.
+    pub fn hud_snapshot(&self) -> HudRawCounters {
+        *self.hud_totals.lock().unwrap()
+    }
+
     fn done(&self, in_flight: &InFlight, shown: bool) {
         if let Some(arrived) = in_flight.arrived.lock().unwrap().pop_front() {
+            let elapsed_ms = arrived.elapsed().as_secs_f64() * 1000.0;
             let mut counts = self.counts.lock().unwrap();
             counts.decoded += 1;
             counts.shown += u64::from(shown);
-            counts.latency_ms += arrived.elapsed().as_secs_f64() * 1000.0;
+            counts.latency_ms += elapsed_ms;
+            drop(counts);
+            let mut hud = self.hud_totals.lock().unwrap();
+            hud.decoded += 1;
+            hud.shown += u64::from(shown);
+            hud.latency_ms += elapsed_ms;
         }
         in_flight.done.notify_one();
     }
@@ -450,6 +478,7 @@ async fn write_presenter(
                         PacketKind::DeltaFrame => {
                             if waiting_since.is_some_and(|t| t.elapsed() < MAX_KEYFRAME_WAIT) {
                                 fanout.counts.lock().unwrap().dropped += 1;
+                                fanout.hud_totals.lock().unwrap().dropped += 1;
                                 if can_ask && asked.elapsed() > ASK_AGAIN_AFTER {
                                     asked = Instant::now();
                                     let _ = events.send(ClientEvent::NeedKeyFrame);
@@ -472,6 +501,8 @@ async fn write_presenter(
                         let mut counts = fanout.counts.lock().unwrap();
                         counts.dropped += skipped;
                         counts.recoveries += 1;
+                        drop(counts);
+                        fanout.hud_totals.lock().unwrap().dropped += skipped;
                     }
                     let _ = events.send(ClientEvent::NeedKeyFrame);
                     continue;

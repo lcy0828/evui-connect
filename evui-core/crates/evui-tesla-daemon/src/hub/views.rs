@@ -221,6 +221,12 @@ impl Hub {
             }
             (Some((switch, _)), _) => OverlayView::Switch(switch),
             (None, Some(silence)) if self.silence_until.is_some() => OverlayView::Silence(silence),
+            _ if self.store.debug_hud() => match &self.active {
+                Some(a) if a.phase == Phase::Playing => {
+                    OverlayView::DebugHud(self.hud_tracker.stats(a.phone.protocol, self.link()))
+                }
+                _ => OverlayView::Hidden,
+            },
             _ => OverlayView::Hidden,
         }
     }
@@ -725,6 +731,10 @@ impl Hub {
             default_layout,
             active_layout,
             layout_note,
+            fixed_size: self.store.fixed_size(),
+            auto_restore: self.store.auto_restore(),
+            restore_delay_secs: self.store.restore_delay_secs(),
+            debug_hud: self.store.debug_hud(),
             carplay_scale: self.store.carplay_scale().as_str(),
             ui_style: self.store.ui_style().as_str(),
             hotspot: HotspotInfo::from_status(

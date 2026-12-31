@@ -110,6 +110,27 @@ pub enum EdgeView {
     Cluster(SideCluster),
 }
 
+/// Live telemetry snapshot rendered onto the top-right `SURFACE_OVERLAY` Debug HUD card.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DebugHudStats {
+    pub fps: u8,
+    pub latency_ms: u16,
+    /// Bitrate in tenths of Mbps (e.g. `48` = `4.8 Mbps`).
+    pub bitrate_tenths_mbps: u16,
+    pub dropped_pct: u8,
+    pub width: u16,
+    pub height: u16,
+    pub codec_hevc: bool,
+    /// 0 = CarPlay, 1 = Android Auto, 2 = EVUI, 3 = CarLife.
+    pub protocol: u8,
+    /// 0 = Good, 1 = Weak, 2 = Silent.
+    pub link_health: u8,
+    /// Rolling 10s FPS history (20 × 500 ms buckets, oldest first).
+    pub fps_hist: [u8; 20],
+    /// Rolling 10s latency history in ms (clamped to `0..=255`, oldest first).
+    pub lat_hist: [u8; 20],
+}
+
 /// Notes over the picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayView {
@@ -118,6 +139,8 @@ pub enum OverlayView {
     Switch(Switch),
     /// The picture stands still because the phone does not answer.
     NoAnswer,
+    /// Real-time FPS / latency / decoder performance HUD in the top-right corner.
+    DebugHud(DebugHudStats),
 }
 
 /// Why the phone is not heard in the car.
@@ -229,6 +252,7 @@ pub enum UiAction {
     Minimize,
     Restore,
     EnableHotspot,
+    CloseDebugHud,
     Key(Key),
 }
 
@@ -1266,7 +1290,112 @@ pub fn render_overlay(view: OverlayView, dark: bool) -> Rendered {
         OverlayView::Silence(silence) => render_silence(silence, t),
         OverlayView::Switch(switch) => render_switch(switch, t),
         OverlayView::NoAnswer => render_note(Glyph::Waves, t.warning, NO_ANSWER, &[], t),
+        OverlayView::DebugHud(stats) => render_debug_hud(stats, t),
     }
+}
+
+fn render_debug_hud(s: DebugHudStats, t: &Theme) -> Rendered {
+    let (w, h) = (324.0f32, 178.0f32);
+    let mut c = Canvas::new(w as u32, h as u32);
+
+    // Translucent frosted telemetry card (always high-contrast dark slate so it reads cleanly over bright maps)
+    let bg = Color::from_rgba8(14, 18, 26, 224);
+    let panel = Color::from_rgba8(255, 255, 255, 16);
+    let border = Color::from_rgba8(255, 255, 255, 36);
+    let fg = rgb(0xF3, 0xF5, 0xFA);
+    let muted = rgb(0x98, 0xA2, 0xB3);
+    c.fill(&rounded(1.0, 1.0, w - 2.0, h - 2.0, 20.0), bg);
+    c.stroke(&rounded(1.0, 1.0, w - 2.0, h - 2.0, 20.0), border, 1.5);
+
+    // Header row: protocol pill + VA-API + codec/res + Close pill
+    let proto = match s.protocol {
+        0 => "CarPlay",
+        1 => "AA",
+        3 => "CarLife",
+        _ => "EVUI",
+    };
+    let codec = if s.codec_hevc { "H.265" } else { "H.264" };
+    let res = if s.width > 0 && s.height > 0 {
+        format!("{codec} {}×{}", s.width, s.height)
+    } else {
+        format!("{codec} VA-API")
+    };
+    c.fill(&rounded(12.0, 10.0, 74.0, 24.0, 8.0), with_alpha(*BRAND, 0.85));
+    c.label(proto, 14.0, [12.0, 10.0, 74.0, 24.0], Color::WHITE);
+    c.text(&format!("VA-API · {res}"), 94.0, 13.0, 14.0, muted);
+
+    // Close tap button (generous hit area in top-right)
+    c.fill(&rounded(w - 50.0, 8.0, 38.0, 28.0, 9.0), Color::from_rgba8(255, 255, 255, 24));
+    c.label("×", 20.0, [w - 50.0, 8.0, 38.0, 28.0], fg);
+    c.hits.push((Rect::from_xywh(w - 58.0, 0.0, 58.0, 44.0).expect("hud close"), UiAction::CloseDebugHud));
+
+    // Helper for 20-sample sparkline chart
+    let draw_spark = |c: &mut Canvas, x: f32, y: f32, sw: f32, sh: f32, samples: &[u8; 20], max_v: f32, color: Color| {
+        c.fill(&rounded(x, y, sw, sh, 8.0), panel);
+        let step = (sw - 12.0) / 19.0;
+        let mut pb = PathBuilder::new();
+        for (i, &val) in samples.iter().enumerate() {
+            let px = x + 6.0 + i as f32 * step;
+            let norm = (f32::from(val) / max_v).clamp(0.0, 1.0);
+            let py = y + sh - 5.0 - norm * (sh - 10.0);
+            if i == 0 {
+                pb.move_to(px, py);
+            } else {
+                pb.line_to(px, py);
+            }
+        }
+        if let Some(path) = pb.finish() {
+            c.stroke(&path, color, 2.4);
+        }
+    };
+
+    // Row 1: FPS readout + 10s sparkline
+    let fps_color = if s.fps >= 50 {
+        rgb(0x34, 0xD3, 0x99)
+    } else if s.fps >= 28 {
+        rgb(0xFB, 0xBF, 0x24)
+    } else {
+        t.danger
+    };
+    c.text(&format!("{}", s.fps), 14.0, 44.0, 30.0, fps_color);
+    c.text("fps", 58.0, 56.0, 14.0, muted);
+    c.text("帧率 10s", 14.0, 77.0, 12.5, muted);
+    draw_spark(&mut c, 108.0, 44.0, w - 120.0, 44.0, &s.fps_hist, 65.0, fps_color);
+
+    // Row 2: Latency readout + 10s sparkline
+    let lat_color = if s.latency_ms <= 45 {
+        rgb(0x60, 0xA5, 0xFA)
+    } else if s.latency_ms <= 100 {
+        rgb(0xFB, 0xBF, 0x24)
+    } else {
+        t.danger
+    };
+    c.text(&format!("{}", s.latency_ms), 14.0, 96.0, 28.0, lat_color);
+    c.text("ms", 64.0, 107.0, 14.0, muted);
+    c.text("延迟 10s", 14.0, 128.0, 12.5, muted);
+    draw_spark(&mut c, 108.0, 96.0, w - 120.0, 42.0, &s.lat_hist, 150.0, lat_color);
+
+    // Footer bar: bitrate, drop%, link status
+    let link_txt = match s.link_health {
+        0 => "链路优",
+        1 => "信号弱",
+        _ => "无响应",
+    };
+    let link_col = match s.link_health {
+        0 => rgb(0x34, 0xD3, 0x99),
+        1 => rgb(0xFB, 0xBF, 0x24),
+        _ => t.danger,
+    };
+    let foot = format!(
+        "码率 {}.{} Mbps · 丢帧 {}%",
+        s.bitrate_tenths_mbps / 10,
+        s.bitrate_tenths_mbps % 10,
+        s.dropped_pct
+    );
+    c.text(&foot, 14.0, 150.0, 14.0, muted);
+    let lw = text_width(link_txt, 14.0);
+    c.text(link_txt, w - 14.0 - lw, 150.0, 14.0, link_col);
+    c.finish()
 }
 
 /// How much of the screen the window takes, drawn as a small screen.
@@ -1794,6 +1923,23 @@ mod tests {
                 save(format!("{name}-{light}"), &render_overlay(OverlayView::Switch(switch), dark));
             }
             save(format!("no-answer-{light}"), &render_overlay(OverlayView::NoAnswer, dark));
+            let hud = DebugHudStats {
+                fps: 60,
+                latency_ms: 19,
+                bitrate_tenths_mbps: 54,
+                dropped_pct: 0,
+                width: 1920,
+                height: 1040,
+                codec_hevc: true,
+                protocol: 0,
+                link_health: 0,
+                fps_hist: [60; 20],
+                lat_hist: [18; 20],
+            };
+            let hud_r = render_overlay(OverlayView::DebugHud(hud), dark);
+            assert_eq!((hud_r.width, hud_r.height), (324, 178));
+            assert_eq!(hit(&hud_r.hits, hud_r.width - 20, 20), Some(UiAction::CloseDebugHud));
+            save(format!("debug-hud-{light}"), &hud_r);
         }
         let choices = |bar| render_edge(EdgeView::Bar(bar), true).hits;
         let cluster = UiAction::SetLayout(HeadunitViewportLayout::SideCluster);

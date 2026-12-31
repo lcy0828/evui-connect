@@ -295,6 +295,14 @@ struct StoredState {
     ui_style: UiStyle,
     /// Whether anonymized crash/error reports upload automatically to the EVUI backend (`None` defaults to `true`).
     auto_error_upload: Option<bool>,
+    /// Keep user's chosen window size without auto-shrinking during alerts/driving (R-gear/camera/popup still yield).
+    fixed_size: bool,
+    /// Automatically restore user's saved layout (`full_width`/`side_cluster`/`right_split`) when a new ride starts (`None` defaults to `true`).
+    auto_restore: Option<bool>,
+    /// Seconds to wait after alert/camera clears before expanding back to wide layout (`1..=10`, default `5`).
+    restore_delay_secs: Option<u8>,
+    /// Show live top-right FPS / latency / decoder performance Debug HUD over projection video.
+    debug_hud: bool,
 }
 
 pub struct DeviceStore {
@@ -563,6 +571,51 @@ impl DeviceStore {
         }
     }
 
+    pub fn fixed_size(&self) -> bool {
+        self.state.fixed_size
+    }
+
+    pub fn set_fixed_size(&mut self, enabled: bool) {
+        if self.state.fixed_size != enabled {
+            self.state.fixed_size = enabled;
+            self.save();
+        }
+    }
+
+    pub fn auto_restore(&self) -> bool {
+        self.state.auto_restore.unwrap_or(true)
+    }
+
+    pub fn set_auto_restore(&mut self, enabled: bool) {
+        if self.state.auto_restore != Some(enabled) {
+            self.state.auto_restore = Some(enabled);
+            self.save();
+        }
+    }
+
+    pub fn restore_delay_secs(&self) -> u8 {
+        self.state.restore_delay_secs.unwrap_or(5).clamp(1, 10)
+    }
+
+    pub fn set_restore_delay_secs(&mut self, secs: u8) {
+        let clamped = secs.clamp(1, 10);
+        if self.state.restore_delay_secs != Some(clamped) {
+            self.state.restore_delay_secs = Some(clamped);
+            self.save();
+        }
+    }
+
+    pub fn debug_hud(&self) -> bool {
+        self.state.debug_hud
+    }
+
+    pub fn set_debug_hud(&mut self, enabled: bool) {
+        if self.state.debug_hud != enabled {
+            self.state.debug_hud = enabled;
+            self.save();
+        }
+    }
+
     /// The driver has opened or moved the tab once.
     pub fn knows_tab(&self) -> bool {
         self.state.knows_tab
@@ -754,12 +807,24 @@ mod tests {
         a.set_carplay_scale(CarPlayScale::Large);
         a.set_driving_layout(DrivingLayoutMode::SideCluster);
         a.set_ui_style(UiStyle::Tactile);
+        assert!(!a.fixed_size());
+        assert!(a.auto_restore());
+        assert_eq!(a.restore_delay_secs(), 5);
+        assert!(!a.debug_hud());
+        a.set_fixed_size(true);
+        a.set_auto_restore(false);
+        a.set_restore_delay_secs(12);
+        a.set_debug_hud(true);
         let b = DeviceStore::open(&dir);
         assert_eq!(b.projection_mode(), ProjectionMode::CarPlay);
         assert!(b.auto_hotspot());
         assert_eq!(b.carplay_scale(), CarPlayScale::Large);
         assert_eq!(b.driving_layout(), DrivingLayoutMode::SideCluster);
         assert_eq!(b.ui_style(), UiStyle::Tactile);
+        assert!(b.fixed_size());
+        assert!(!b.auto_restore());
+        assert_eq!(b.restore_delay_secs(), 10);
+        assert!(b.debug_hud());
         assert_eq!(UiStyle::default(), UiStyle::HyperOs);
         assert_eq!(UiStyle::parse("hyperos"), Some(UiStyle::HyperOs));
         assert_eq!(UiStyle::parse("studio"), Some(UiStyle::Studio));

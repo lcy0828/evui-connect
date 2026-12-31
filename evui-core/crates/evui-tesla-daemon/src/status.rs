@@ -114,6 +114,10 @@ pub struct AppStatus {
     /// Optional human-readable notice when driving fullscreen temporarily yielded (e.g. speed heartbeat timeout).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub layout_note: Option<String>,
+    pub fixed_size: bool,
+    pub auto_restore: bool,
+    pub restore_delay_secs: u8,
+    pub debug_hud: bool,
     pub carplay_scale: &'static str,
     pub ui_style: &'static str,
     pub hotspot: HotspotInfo,
@@ -191,6 +195,10 @@ pub enum Request {
     SetShareCellular(String),
     SetAutoHotspot(String),
     SetDefaultLayout(String),
+    SetFixedSize(String),
+    SetAutoRestore(String),
+    SetRestoreDelay(String),
+    SetDebugHud(String),
     SetCarplayScale(String),
     SetCarplayFps(String),
     SetCarplayCodec(String),
@@ -224,7 +232,7 @@ impl Request {
             UiAction::Minimize => Self::Hide,
             UiAction::Restore => Self::Open,
             UiAction::EnableHotspot => Self::SetHotspotEnabled("on".into()),
-            UiAction::OpenBar | UiAction::CloseBar | UiAction::Key(_) | UiAction::SetLayout(_) | UiAction::AskDisconnect | UiAction::KnowSilence => return None,
+            UiAction::OpenBar | UiAction::CloseBar | UiAction::Key(_) | UiAction::SetLayout(_) | UiAction::AskDisconnect | UiAction::KnowSilence | UiAction::CloseDebugHud => return None,
         })
     }
 }
@@ -498,6 +506,14 @@ mod tests {
         assert_eq!(requests.take(), Some(Request::SetShareCellular("on".into())));
         std::fs::write(&path, r#"{"do":"set_default_layout","phone":"right_split"}"#).unwrap();
         assert_eq!(requests.take(), Some(Request::SetDefaultLayout("right_split".into())));
+        std::fs::write(&path, r#"{"do":"set_fixed_size","phone":"on"}"#).unwrap();
+        assert_eq!(requests.take(), Some(Request::SetFixedSize("on".into())));
+        std::fs::write(&path, r#"{"do":"set_auto_restore","phone":"off"}"#).unwrap();
+        assert_eq!(requests.take(), Some(Request::SetAutoRestore("off".into())));
+        std::fs::write(&path, r#"{"do":"set_restore_delay","phone":"3"}"#).unwrap();
+        assert_eq!(requests.take(), Some(Request::SetRestoreDelay("3".into())));
+        std::fs::write(&path, r#"{"do":"set_debug_hud","phone":"on"}"#).unwrap();
+        assert_eq!(requests.take(), Some(Request::SetDebugHud("on".into())));
         std::fs::write(&path, r#"{"do":"set_carplay_scale","phone":"large"}"#).unwrap();
         assert_eq!(requests.take(), Some(Request::SetCarplayScale("large".into())));
         std::fs::write(&path, r#"{"do":"set_ui_style","phone":"studio"}"#).unwrap();

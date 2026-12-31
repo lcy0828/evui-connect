@@ -33,7 +33,7 @@ use crate::vehicle::{Bluetooth, CarReading, Sound, Source};
 
 const WINDOW: (u16, u16) = (1920, 1040);
 const NAME: &str = "小米 17";
-const PARKED: CarReading = CarReading { gear: VehicleGear::Park, camera_showing: false, camera_on_the_left: false, gear_strip: false, warning: false, ui_popup: false, os_overlay: false, dark_mode: true, right_hand_drive: false, bluetooth: Bluetooth::Unknown, sound: Sound { source: Source::Unknown, phone_plays: false, native_playing: false }, telemetry: evui_media_bus::VehicleTelemetry { gear: VehicleGear::Park, speed_mps: None, soc_percent: None, rated_range_km: None, energy_wh: None, capacity_wh: None, charging: None, outside_c: None, inside_c: None, gps: None, left_turn_signal: false, right_turn_signal: false, autopilot_active: false, cruise_set_kph: None, speed_limit_kph: None, power_kw: None, speed_unit_mph: false }, speed_fresh: false };
+const PARKED: CarReading = CarReading { gear: VehicleGear::Park, camera_showing: false, camera_on_the_left: false, gear_strip: false, warning: false, warning_mask: 0, ui_popup: false, os_overlay: false, dark_mode: true, right_hand_drive: false, bluetooth: Bluetooth::Unknown, sound: Sound { source: Source::Unknown, phone_plays: false, native_playing: false }, telemetry: evui_media_bus::VehicleTelemetry { gear: VehicleGear::Park, speed_mps: None, soc_percent: None, rated_range_km: None, energy_wh: None, capacity_wh: None, charging: None, outside_c: None, inside_c: None, gps: None, left_turn_signal: false, right_turn_signal: false, autopilot_active: false, cruise_set_kph: None, speed_limit_kph: None, power_kw: None, speed_unit_mph: false }, speed_fresh: false };
 const FULL: HeadunitViewportLayout = HeadunitViewportLayout::FullWidth;
 
 struct Bench {
@@ -1308,6 +1308,53 @@ async fn native_tesla_popup_yields_window_and_voice_long_reaches_phone() {
     b.window_becomes(HeadunitViewportLayout::RightSplit).await;
     b.car.send_replace(Some(PARKED));
     b.window_becomes(FULL).await;
+}
+
+#[tokio::test]
+async fn graded_alerts_fixed_size_and_debug_hud_work_end_to_end() {
+    use crate::vehicle::{ALERT_FCW, ALERT_HANDS_ON};
+    let b = Bench::start_as(true, true).await;
+    let dir = b.dir.clone();
+    let send_req = |req: &str| {
+        std::fs::write(dir.join("new"), req).unwrap();
+        std::fs::rename(dir.join("new"), dir.join("request.json")).unwrap();
+    };
+    b.phone_appears().await;
+    b.plays().await;
+    b.window_becomes(FULL).await;
+
+    // Non-critical Hands-On alert yields to RightSplit; tapping FullWidth in edge bar manually covers it!
+    b.car.send_replace(Some(CarReading { warning: true, warning_mask: ALERT_HANDS_ON, ..PARKED }));
+    b.window_becomes(HeadunitViewportLayout::RightSplit).await;
+    let bar = Bar { layout: HeadunitViewportLayout::RightSplit, width: Width::Free, disconnect: Disconnect::Offered, hint: None, hint_switches: false };
+    b.choose_in_bar(bar, UiAction::SetLayout(FULL)).await;
+    b.window_becomes(FULL).await;
+
+    // Critical FCW alert still forces RightSplit and cannot be manually dismissed!
+    b.car.send_replace(Some(CarReading { warning: true, warning_mask: ALERT_HANDS_ON | ALERT_FCW, ..PARKED }));
+    b.window_becomes(HeadunitViewportLayout::RightSplit).await;
+
+    // Fixed window size prevents auto-shrink during driving/alerts, yet Reverse gear ALWAYS hides!
+    send_req(r#"{"do":"set_fixed_size","phone":"on"}"#);
+    b.window_becomes(FULL).await;
+    b.car.send_replace(Some(CarReading { gear: VehicleGear::Reverse, ..PARKED }));
+    b.window_becomes(HeadunitViewportLayout::Hidden).await;
+    b.car.send_replace(Some(PARKED));
+    b.window_becomes(FULL).await;
+
+    // Enabling Debug HUD renders a non-empty SURFACE_OVERLAY while video is playing.
+    send_req(r#"{"do":"set_debug_hud","phone":"on"}"#);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        let mut rx = b.fanout.overlay.subscribe();
+        loop {
+            if rx.borrow_and_update().len() > 20 {
+                break;
+            }
+            let _ = rx.changed().await;
+        }
+    })
+    .await
+    .expect("debug HUD overlay should render onto SURFACE_OVERLAY");
 }
 
 #[tokio::test]

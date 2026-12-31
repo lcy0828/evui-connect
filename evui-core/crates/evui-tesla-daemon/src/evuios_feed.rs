@@ -193,6 +193,8 @@ enum FeedEvent {
         #[serde(default)]
         driver_alert: Option<bool>,
         #[serde(default)]
+        driver_alert_mask: Option<u32>,
+        #[serde(default)]
         gps: Option<WireGps>,
         #[serde(default)]
         cabin: Option<WireCabin>,
@@ -402,6 +404,7 @@ async fn serve_connection(
                             day_mode,
                             ui_popup,
                             driver_alert,
+                            driver_alert_mask,
                             gps,
                             cabin,
                             os_overlay,
@@ -466,12 +469,15 @@ async fn serve_connection(
                                     .map(|v| v.round().clamp(-999.0, 999.0) as i16),
                                 speed_unit_mph: c.speed_unit_mph,
                             };
+                            let warning_mask = driver_alert_mask
+                                .unwrap_or_else(|| if driver_alert.unwrap_or(false) { 1 } else { 0 });
                             let reading = CarReading {
                                 gear: parsed_gear,
                                 camera_showing: c.camera_showing,
                                 camera_on_the_left: c.camera_on_the_left,
                                 gear_strip: c.gear_strip,
-                                warning: driver_alert.unwrap_or(false),
+                                warning: warning_mask != 0 || driver_alert.unwrap_or(false),
+                                warning_mask,
                                 ui_popup: ui_popup.unwrap_or(false),
                                 os_overlay,
                                 dark_mode: !day_mode.unwrap_or(false),

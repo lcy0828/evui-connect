@@ -40,7 +40,7 @@ use crate::carplay_bt::{AaBtStatus, CarPlayBtControl, CarPlayBtStatus};
 use crate::diagnostics::LogRingBuffer;
 use crate::error_report::ErrorReporter;
 use crate::evuios_feed::WheelControlState;
-use crate::fanout::{ClientEvent, Fanout};
+use crate::fanout::{ClientEvent, Fanout, HudRawCounters};
 use crate::keyboard::{Key, Keyboard, KeyboardView, Stage};
 use crate::link_scan::{FoundPhone, Scan};
 use crate::mfi_manager::SharedMfi;
@@ -50,7 +50,7 @@ use crate::softap::{HotspotControl, HotspotStatus};
 use crate::status::{Request, RequestFile, StatusFile};
 use crate::store::{DeviceStore, RememberedPhone};
 use crate::trouble::Trouble;
-use crate::ui::{EdgeView, FullView, OverlayView, Silence, Switch, UiAction};
+use crate::ui::{DebugHudStats, EdgeView, FullView, OverlayView, Silence, Switch, UiAction};
 use crate::vehicle::{CarReading, Source, decide};
 
 /// A phone out of sight this long has left the car; the next time it appears it may connect by itself again.
@@ -197,6 +197,100 @@ struct Failure {
     at: Instant,
 }
 
+/// Rolling 10s (20 × 500 ms) video performance telemetry tracker for the real-time Debug HUD.
+#[derive(Default)]
+pub(super) struct DebugHudTracker {
+    prev: HudRawCounters,
+    last_sample: Option<Instant>,
+    pub(super) fps: u8,
+    pub(super) latency_ms: u16,
+    pub(super) bitrate_tenths_mbps: u16,
+    pub(super) dropped_pct: u8,
+    pub(super) width: u16,
+    pub(super) height: u16,
+    pub(super) codec_hevc: bool,
+    pub(super) fps_hist: [u8; 20],
+    pub(super) lat_hist: [u8; 20],
+}
+
+impl DebugHudTracker {
+    pub(super) fn reset(&mut self, baseline: HudRawCounters) {
+        *self = Self {
+            prev: baseline,
+            last_sample: Some(Instant::now()),
+            ..Self::default()
+        };
+    }
+
+    pub(super) fn sample_if_due(&mut self, cur: HudRawCounters) {
+        let now = Instant::now();
+        let Some(prev_at) = self.last_sample else {
+            self.prev = cur;
+            self.last_sample = Some(now);
+            return;
+        };
+        let dt = now.saturating_duration_since(prev_at);
+        if dt < Duration::from_millis(480) {
+            return;
+        }
+        let secs = dt.as_secs_f64().max(0.1);
+        let d_shown = cur.shown.saturating_sub(self.prev.shown);
+        let d_decoded = cur.decoded.saturating_sub(self.prev.decoded);
+        let d_arrived = cur.arrived.saturating_sub(self.prev.arrived);
+        let d_dropped = cur.dropped.saturating_sub(self.prev.dropped);
+        let d_bytes = cur.bytes.saturating_sub(self.prev.bytes);
+        let d_lat = (cur.latency_ms - self.prev.latency_ms).max(0.0);
+
+        let frames = if d_shown > 0 { d_shown } else { d_arrived };
+        self.fps = ((frames as f64) / secs).round().clamp(0.0, 120.0) as u8;
+        self.latency_ms = if d_decoded > 0 {
+            (d_lat / d_decoded as f64).round().clamp(0.0, 999.0) as u16
+        } else {
+            0
+        };
+        let mbps_tenths = ((d_bytes as f64 * 8.0) / 1_000_000.0 / secs * 10.0)
+            .round()
+            .clamp(0.0, 999.0) as u16;
+        self.bitrate_tenths_mbps = mbps_tenths;
+        self.dropped_pct = if d_arrived > 0 {
+            ((d_dropped as f64 * 100.0) / d_arrived as f64).round().clamp(0.0, 100.0) as u8
+        } else {
+            0
+        };
+        self.fps_hist.copy_within(1.., 0);
+        self.fps_hist[19] = self.fps;
+        self.lat_hist.copy_within(1.., 0);
+        self.lat_hist[19] = self.latency_ms.min(u16::from(u8::MAX)) as u8;
+        self.prev = cur;
+        self.last_sample = Some(now);
+    }
+
+    pub(super) fn stats(&self, protocol: ProtocolKind, link: LinkHealth) -> DebugHudStats {
+        DebugHudStats {
+            fps: self.fps,
+            latency_ms: self.latency_ms,
+            bitrate_tenths_mbps: self.bitrate_tenths_mbps,
+            dropped_pct: self.dropped_pct,
+            width: self.width,
+            height: self.height,
+            codec_hevc: self.codec_hevc,
+            protocol: match protocol {
+                ProtocolKind::CarPlay => 0,
+                ProtocolKind::AndroidAuto => 1,
+                ProtocolKind::Evui => 2,
+                ProtocolKind::CarLife => 3,
+            },
+            link_health: match link {
+                LinkHealth::Good => 0,
+                LinkHealth::Weak => 1,
+                LinkHealth::Silent => 2,
+            },
+            fps_hist: self.fps_hist,
+            lat_hist: self.lat_hist,
+        }
+    }
+}
+
 pub struct Hub {
     cfg: HubConfig,
     store: DeviceStore,
@@ -229,6 +323,12 @@ pub struct Hub {
     cabin_audio_live: Arc<AtomicBool>,
     last_native_pause_at: Option<Instant>,
     full_width_at: Option<Instant>,
+    /// Active non-critical driver alert bits explicitly covered by tapping FullWidth/SideCluster.
+    manual_covered_mask: u32,
+    /// When `auto_restore == false`, new rides start in `RightSplit` until the driver taps a wider layout.
+    session_force_split: bool,
+    /// Rolling 10s performance HUD sampler.
+    hud_tracker: DebugHudTracker,
     /// The presenter sees the screen of a phone held upright.
     upright: bool,
     was_slim: bool,
@@ -322,6 +422,9 @@ impl Hub {
             cabin_audio_live: Arc::new(AtomicBool::new(initial_cabin)),
             last_native_pause_at: None,
             full_width_at: None,
+            manual_covered_mask: 0,
+            session_force_split: false,
+            hud_tracker: DebugHudTracker::default(),
             upright: false,
             was_slim: false,
             page_open: false,
@@ -472,6 +575,9 @@ impl Hub {
         self.apply_car();
         self.watch_switch();
         self.watch_silence();
+        if self.store.debug_hud() && self.active.as_ref().is_some_and(|a| a.phase == Phase::Playing) {
+            self.hud_tracker.sample_if_due(self.fanout.hud_snapshot());
+        }
         let now = Instant::now();
         if self.bar_until.take_if(|t| now >= *t).is_some() {
             self.asked_disconnect = false;
@@ -847,10 +953,15 @@ impl Hub {
                 let interrupted = self.retries.remove(&active.phone.device_id).is_some();
                 if !std::mem::replace(&mut active.was_playing, true) && !interrupted {
                     self.minimized = false;
+                    self.session_force_split = !self.store.auto_restore();
+                    if self.session_force_split {
+                        self.apply_car();
+                    }
                     if !self.store.knows_controls() {
                         self.hint_until = Some(Instant::now() + HINT_SHOWN);
                     }
                 }
+                self.hud_tracker.reset(self.fanout.hud_snapshot());
             }
             SessionEvent::Token(token) => {
                 let phone = RememberedPhone {
@@ -909,6 +1020,11 @@ impl Hub {
             }
             SessionEvent::NowPlaying(now_playing) => {
                 self.now_playing = now_playing;
+            }
+            SessionEvent::VideoFormat { codec_hevc, width, height } => {
+                self.hud_tracker.codec_hevc = codec_hevc;
+                self.hud_tracker.width = width;
+                self.hud_tracker.height = height;
             }
             SessionEvent::Ended(end) => self.on_ended(end),
         }
@@ -1055,6 +1171,8 @@ impl Hub {
         self.guidance = None;
         self.now_playing = None;
         self.prompt_until = None;
+        self.session_force_split = false;
+        self.hud_tracker.reset(self.fanout.hud_snapshot());
         self.close_keyboard();
         let _ = self.busy.send(false);
         self.sync_wheel_state();

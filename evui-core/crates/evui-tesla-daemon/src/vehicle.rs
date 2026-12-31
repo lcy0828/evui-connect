@@ -16,6 +16,23 @@ use evui_media_bus::{HeadunitViewportLayout, VehicleGear, VehicleStateSnapshot, 
 /// full-width / side-cluster modes MUST yield back to `RightSplit` so the native Tesla cluster is exposed.
 pub const SPEED_STALE_AFTER: Duration = Duration::from_millis(1200);
 
+/// Graded driver-alert bitmask flags matching `evuios_vehicle::Snapshot::driver_alert_mask`.
+pub const ALERT_PARK_ASSIST: u32 = 1 << 0;
+#[allow(dead_code)]
+pub const ALERT_IMAGE: u32 = 1 << 1;
+#[allow(dead_code)]
+pub const ALERT_TAKEOVER: u32 = 1 << 2;
+pub const ALERT_TAKEOVER_NOW: u32 = 1 << 3;
+#[allow(dead_code)]
+pub const ALERT_HANDS_ON: u32 = 1 << 4;
+pub const ALERT_FCW: u32 = 1 << 5;
+#[allow(dead_code)]
+pub const ALERT_DISTRACTION: u32 = 1 << 6;
+#[allow(dead_code)]
+pub const ALERT_DROWSINESS: u32 = 1 << 7;
+/// High-severity alerts (FCW & immediate AP takeover) that cannot be manually dismissed/covered.
+pub const ALERT_CRITICAL_MASK: u32 = ALERT_FCW | ALERT_TAKEOVER_NOW;
+
 /// Tesla's numeric identifier for phone Bluetooth audio in `MediaSourceUtils`.
 const PHONE_SOURCE: &str = "8";
 /// Named Tesla native media sources from `MediaSourceUtils`.
@@ -84,6 +101,8 @@ pub struct CarReading {
     pub gear_strip: bool,
     /// Active ADAS / FCW / Park Assist / ADDW / DDAW alert requiring the left cluster.
     pub warning: bool,
+    /// Graded bitmask of active driver alerts (`ALERT_*` constants).
+    pub warning_mask: u32,
     /// Native Tesla popup / HVAC / Controls / Voice overlay that the projection must yield to.
     pub ui_popup: bool,
     /// True when an `EvuiOS` dropdown quick-control panel or web app window is open above us.
@@ -97,16 +116,58 @@ pub struct CarReading {
     pub speed_fresh: bool,
 }
 
+impl CarReading {
+    /// Returns the effective graded alert bitmask, falling back to bit 0 when only legacy `warning: true` is set.
+    pub fn effective_warning_mask(&self) -> u32 {
+        if self.warning_mask != 0 {
+            self.warning_mask
+        } else if self.warning {
+            ALERT_PARK_ASSIST
+        } else {
+            0
+        }
+    }
+}
+
+/// Optional user overrides & per-alert manual dismissal state layered onto [`decide_with_opts`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LayoutPolicyOpts {
+    /// Keep user's preferred window size without auto-shrinking during driving/alerts/blind-spot/gear-strip.
+    /// Reverse gear, unknown gear, `camera_showing` (reversing/front camera), and `ui_popup` ALWAYS hide.
+    pub fixed_size: bool,
+    /// Non-critical active alert bits the driver manually tapped back to wide layout during the current alert.
+    pub manual_covered_mask: u32,
+}
+
 /// Decides where the projection window may be shown given the driver's `preferred` layout.
 pub fn decide(reading: Option<&CarReading>, preferred: HeadunitViewportLayout) -> VehicleStateSnapshot {
+    decide_with_opts(reading, preferred, LayoutPolicyOpts::default())
+}
+
+/// Decides viewport layout with graded alert-mask deduplication, manual non-critical alert cover,
+/// and optional fixed-window-size override.
+pub fn decide_with_opts(
+    reading: Option<&CarReading>,
+    preferred: HeadunitViewportLayout,
+    opts: LayoutPolicyOpts,
+) -> VehicleStateSnapshot {
     let gear = reading.map_or(VehicleGear::Unknown, |r| r.gear);
+    let unhandled_alert_mask = reading.map_or(0, |r| {
+        let raw = r.effective_warning_mask();
+        let non_critical = (raw & !ALERT_CRITICAL_MASK) & !opts.manual_covered_mask;
+        let critical = raw & ALERT_CRITICAL_MASK;
+        non_critical | critical
+    });
+    let effective_warning = !opts.fixed_size && unhandled_alert_mask != 0;
     let layout = match reading {
         Some(r) if !r.camera_showing && !r.ui_popup => match r.gear {
-            VehicleGear::Park if !r.warning && !r.camera_on_the_left && !r.gear_strip => preferred,
+            VehicleGear::Reverse | VehicleGear::Unknown => HeadunitViewportLayout::Hidden,
+            VehicleGear::Park | VehicleGear::Neutral | VehicleGear::Drive if opts.fixed_size => preferred,
+            VehicleGear::Park if !effective_warning && !r.camera_on_the_left && !r.gear_strip => preferred,
             // While driving (or in Neutral), allow SideCluster / FullWidth ONLY when safety alerts, blind spot,
             // and gear strip are all clear AND live speed telemetry heartbeat is fresh.
             VehicleGear::Drive | VehicleGear::Neutral
-                if !r.warning
+                if !effective_warning
                     && !r.camera_on_the_left
                     && !r.gear_strip
                     && r.speed_fresh
@@ -115,7 +176,6 @@ pub fn decide(reading: Option<&CarReading>, preferred: HeadunitViewportLayout) -
                 preferred
             }
             VehicleGear::Park | VehicleGear::Neutral | VehicleGear::Drive => HeadunitViewportLayout::RightSplit,
-            VehicleGear::Reverse | VehicleGear::Unknown => HeadunitViewportLayout::Hidden,
         },
         _ => HeadunitViewportLayout::Hidden,
     };
@@ -123,7 +183,7 @@ pub fn decide(reading: Option<&CarReading>, preferred: HeadunitViewportLayout) -
         gear,
         layout,
         dark_mode: reading.is_none_or(|r| r.dark_mode),
-        driver_alert_active: reading.is_some_and(|r| r.warning),
+        driver_alert_active: effective_warning,
         ..VehicleStateSnapshot::default()
     }
 }
@@ -187,6 +247,7 @@ mod tests {
             camera_on_the_left: false,
             gear_strip: false,
             warning: false,
+            warning_mask: 0,
             ui_popup: false,
             os_overlay: false,
             dark_mode: false,
@@ -302,5 +363,34 @@ mod tests {
         for unknown in [None, Some(""), Some("unknown"), Some("<invalid>"), Some("false"), Some("0"), Some("disconnected")] {
             assert_eq!(parse_bluetooth(unknown, None), Bluetooth::Unknown, "{unknown:?}");
         }
+    }
+
+    #[test]
+    fn graded_alerts_allow_manual_cover_for_non_critical_but_never_fcw_and_fixed_size_still_hides_reverse() {
+        let drive_fresh = CarReading {
+            speed_fresh: true,
+            ..car("D")
+        };
+
+        // Non-critical Hands-On alert yields by default, can be manually covered, and a new Distraction alert yields again.
+        let hands_on = CarReading { warning: true, warning_mask: ALERT_HANDS_ON, ..drive_fresh.clone() };
+        assert_eq!(decide(Some(&hands_on), FullWidth).layout, RightSplit);
+        let covered = LayoutPolicyOpts { fixed_size: false, manual_covered_mask: ALERT_HANDS_ON };
+        assert_eq!(decide_with_opts(Some(&hands_on), FullWidth, covered).layout, FullWidth);
+        let new_alert = CarReading { warning: true, warning_mask: ALERT_HANDS_ON | ALERT_DISTRACTION, ..drive_fresh.clone() };
+        assert_eq!(decide_with_opts(Some(&new_alert), FullWidth, covered).layout, RightSplit);
+
+        // Critical FCW / immediate takeover can NEVER be suppressed by manual_covered_mask.
+        let fcw = CarReading { warning: true, warning_mask: ALERT_FCW, ..drive_fresh.clone() };
+        let try_cover_all = LayoutPolicyOpts { fixed_size: false, manual_covered_mask: u32::MAX };
+        assert_eq!(decide_with_opts(Some(&fcw), FullWidth, try_cover_all).layout, RightSplit);
+
+        // Fixed size prevents auto-shrinking while driving/alert/blind-spot, yet ALWAYS hides for R-gear, camera_showing, ui_popup.
+        let fixed = LayoutPolicyOpts { fixed_size: true, manual_covered_mask: 0 };
+        assert_eq!(decide_with_opts(Some(&CarReading { speed_fresh: false, warning: true, warning_mask: ALERT_HANDS_ON, camera_on_the_left: true, ..car("D") }), FullWidth, fixed).layout, FullWidth);
+        assert_eq!(decide_with_opts(Some(&car("R")), FullWidth, fixed).layout, Hidden);
+        assert_eq!(decide_with_opts(Some(&CarReading { camera_showing: true, ..drive_fresh.clone() }), FullWidth, fixed).layout, Hidden);
+        assert_eq!(decide_with_opts(Some(&CarReading { ui_popup: true, ..drive_fresh }), FullWidth, fixed).layout, Hidden);
+        assert_eq!(decide_with_opts(None, FullWidth, fixed).layout, Hidden);
     }
 }

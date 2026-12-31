@@ -1742,6 +1742,10 @@ function deriveModel(payload) {
     audioMode: s.audio_mode || 'cabin_pipewire',
     defLayout: s.default_layout || 'full_width',
     layoutNote: s.layout_note || '',
+    fixedSize: Boolean(s.fixed_size),
+    autoRestore: s.auto_restore !== false,
+    restoreDelaySecs: Number.isFinite(Number(s.restore_delay_secs)) ? Math.max(1, Math.min(10, Number(s.restore_delay_secs))) : 5,
+    debugHud: Boolean(s.debug_hud),
     cpScale: s.carplay_scale || 'standard',
     autoHotspot: Boolean(s.auto_hotspot),
     guidance: (running && s.guidance && s.guidance.active) ? s.guidance : null,
@@ -2641,6 +2645,40 @@ function renderSettingsSheet(m) {
         <div class="sheet-row">
           <div class="sheet-label"><b>启动投屏时自动开热点</b><small>关闭投屏不会中断热点</small></div>
           ${segHtml([{ id: 'off', label: '关闭' }, { id: 'on', label: '开启' }], m.autoHotspot ? 'on' : 'off', (id) => send({ do: 'set_auto_hotspot', phone: id }))}
+        </div>`);
+    }
+
+    if (running) {
+      const decDelay = regCustom(() => { if (m.restoreDelaySecs > 1) send({ do: 'set_restore_delay', phone: String(m.restoreDelaySecs - 1) }); });
+      const incDelay = regCustom(() => { if (m.restoreDelaySecs < 10) send({ do: 'set_restore_delay', phone: String(m.restoreDelaySecs + 1) }); });
+      rows.push(`
+        <div class="sheet-row" style="display:grid;gap:10px">
+          <div class="mfi-panel">
+            <div class="sheet-label">
+              <b>窗口避让与恢复策略</b>
+              <small>非严重警示期间可手动点全屏覆盖；倒车、盲区/前后摄像头与原车弹窗始终安全隐藏</small>
+            </div>
+            <div class="cp-tune-row">
+              <span>固定窗口大小<small>开启后行车与一般警示不自动收窄（倒车与原车弹窗仍自动隐藏）</small></span>
+              ${segHtml([{ id: 'off', label: '智能避让' }, { id: 'on', label: '固定大小' }], m.fixedSize ? 'on' : 'off', (id) => send({ do: 'set_fixed_size', phone: id }))}
+            </div>
+            <div class="cp-tune-row">
+              <span>上车自动恢复窗口<small>关闭后每次新上车默认从原车半屏开始，防止误遮左侧仪表面板</small></span>
+              ${segHtml([{ id: 'on', label: '自动恢复' }, { id: 'off', label: '默认分屏' }], m.autoRestore ? 'on' : 'off', (id) => send({ do: 'set_auto_restore', phone: id }))}
+            </div>
+            <div class="cp-tune-row">
+              <span>恢复全屏延时<small>倒车或驾驶警示结束后等待几秒自动恢复宽屏（1–10 秒）</small></span>
+              <div class="evui-row" style="gap:8px;align-items:center">
+                <button type="button" data-act="${decDelay}" class="btn sm" ${busy || m.restoreDelaySecs <= 1 ? 'disabled' : ''}>−</button>
+                <span class="mfi-chip evui-num" style="min-width:54px;text-align:center">${m.restoreDelaySecs} 秒</span>
+                <button type="button" data-act="${incDelay}" class="btn sm" ${busy || m.restoreDelaySecs >= 10 ? 'disabled' : ''}>+</button>
+              </div>
+            </div>
+            <div class="cp-tune-row">
+              <span>实时性能调试 HUD<small>在画面右上角悬浮显示 FPS / 延迟 10 秒实时曲线、硬解编码与码率</small></span>
+              ${segHtml([{ id: 'off', label: '关闭' }, { id: 'on', label: '开启' }], m.debugHud ? 'on' : 'off', (id) => send({ do: 'set_debug_hud', phone: id }))}
+            </div>
+          </div>
         </div>`);
     }
   }
