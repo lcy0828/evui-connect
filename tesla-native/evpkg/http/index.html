@@ -2684,20 +2684,53 @@ function renderSettingsSheet(m) {
   }
 
   if (running && settingsTab === 'carplay') {
+    const cpDpi = Number((cp && cp.dpi) || (m.cpScale === 'large' ? 185 : m.cpScale === 'compact' ? 110 : 142));
+    const cpDock = (cp && cp.dock_position) || 'auto';
     const cpFps = String((cp && cp.fps) || 60);
     const cpCodec = (cp && cp.hevc === false) ? 'h264' : 'hevc';
     const cpNight = (cp && cp.night_mode) || 'auto';
     const cpGps = (cp && cp.gps_mode) || 'auto';
+    const dpiTag = cpDpi <= 124 ? '紧凑' : cpDpi <= 164 ? '标准' : cpDpi <= 198 ? '大图标' : '超大';
+    const isCpLive = Boolean(m.isPlaying && m.phone && m.phone.protocol === 'carplay');
+    const reconnectCpAct = regCustom(() => send({ do: 'reconnect_carplay' }));
     rows.push(`
       <div class="sheet-row" style="display:grid;gap:10px">
         <div class="mfi-panel">
-          <div class="sheet-label">
-            <b>画质、外观与定位</b>
-            <small>图标大小、帧率与编码下次重连生效；夜间模式与车顶 GPS 立即生效</small>
+          <div class="evui-row evui-wrap" style="justify-content:space-between;gap:8px">
+            <div class="sheet-label">
+              <b>画质、外观与定位</b>
+              <small>DPI 缩放、Dock 位置、帧率与编码重连后生效；夜间模式与车顶 GPS 立即生效</small>
+            </div>
+            ${isCpLive ? `<button type="button" data-act="${reconnectCpAct}" class="btn sm primary" ${busy ? 'disabled' : ''}>重连 CarPlay 生效</button>` : ''}
+          </div>
+          <div class="cp-tune-row" style="display:grid;gap:8px">
+            <div class="evui-row evui-wrap" style="justify-content:space-between;gap:8px">
+              <span>显示密度 / DPI 缩放<small>数值越大图标和字体越大（100–220 DPI），投屏中也可通过「快捷设置」微调</small></span>
+              <span class="mfi-chip evui-num" id="cp-dpi-readout">${cpDpi} DPI · ${dpiTag}</span>
+            </div>
+            <div class="evui-row" style="gap:10px;align-items:center">
+              <input id="cp-dpi-slider" type="range" min="100" max="220" step="2" value="${cpDpi}" style="flex:1;accent-color:var(--evui-accent);cursor:pointer" ${busy ? 'disabled' : ''}>
+            </div>
+            <div class="evui-row evui-wrap" style="gap:6px">
+              ${[
+                { v: 110, label: '紧凑 110' },
+                { v: 142, label: '标准 142' },
+                { v: 185, label: '大图标 185' },
+                { v: 210, label: '超大 210' },
+              ].map((p) => {
+                const act = regCustom(() => send({ do: 'set_carplay_dpi', phone: String(p.v) }));
+                return `<button type="button" data-act="${act}" class="btn sm ${cpDpi === p.v ? 'primary' : ''}" ${busy ? 'disabled' : ''}>${p.label}</button>`;
+              }).join('')}
+            </div>
           </div>
           <div class="cp-tune-row">
-            <span>图标大小</span>
-            ${segHtml([{ id: 'large', label: '大图标' }, { id: 'standard', label: '标准' }, { id: 'compact', label: '紧凑' }], m.cpScale, (id) => send({ do: 'set_carplay_scale', phone: id }))}
+            <span>Dock 栏位置<small>可手动固定靠左/靠右，或尝试底部横向 Dock（受 iOS 版本与宽高比影响）</small></span>
+            ${segHtml([
+              { id: 'auto', label: '跟随左右舵' },
+              { id: 'left', label: '靠左' },
+              { id: 'right', label: '靠右' },
+              { id: 'bottom', label: '底部(实验)' },
+            ], cpDock, (id) => send({ do: 'set_carplay_dock', phone: id }))}
           </div>
           <div class="cp-tune-row">
             <span>画面帧率<small>老款 iPhone 发热或弱干扰环境可选 30 fps</small></span>
@@ -3215,6 +3248,21 @@ async function exportDiagnosticsBundle() {
     if (lastPayload) show(lastPayload);
   }
 }
+
+$('sheet-body').addEventListener('input', (ev) => {
+  if (ev.target && ev.target.id === 'cp-dpi-slider') {
+    const v = Number(ev.target.value);
+    const tag = v <= 124 ? '紧凑' : v <= 164 ? '标准' : v <= 198 ? '大图标' : '超大';
+    const el = $('cp-dpi-readout');
+    if (el) el.textContent = `${v} DPI · ${tag}`;
+  }
+});
+
+$('sheet-body').addEventListener('change', (ev) => {
+  if (ev.target && ev.target.id === 'cp-dpi-slider') {
+    send({ do: 'set_carplay_dpi', phone: String(ev.target.value) });
+  }
+});
 
 $('mfi-key-input').addEventListener('change', (ev) => {
   const f = ev.target.files && ev.target.files[0];

@@ -5,7 +5,7 @@ pub mod keyboard;
 
 use std::sync::{LazyLock, OnceLock};
 
-use evui_media_bus::{HeadunitViewportLayout, VehicleGear};
+use evui_media_bus::{AutopilotMode, HeadunitViewportLayout, VehicleGear};
 use fontdue::{Font, FontSettings};
 use qrcodegen::{QrCode, QrCodeEcc};
 use tiny_skia::{
@@ -16,6 +16,7 @@ use tiny_skia::{
 use crate::keyboard::Key;
 use crate::softap::HotspotStatus;
 use crate::status::{Page, PageButton, PagePhone, Request};
+use crate::store::{CarPlayDockPosition, CarPlayNightMode, MAX_CARPLAY_DPI, MIN_CARPLAY_DPI};
 use crate::trouble::{Advice, Trouble};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -86,6 +87,7 @@ pub struct SideCluster {
     pub left_turn_signal: bool,
     pub right_turn_signal: bool,
     pub autopilot_active: bool,
+    pub autopilot_mode: AutopilotMode,
     pub cruise_set: Option<u16>,
     pub speed_limit: Option<u16>,
     pub soc_percent: Option<u8>,
@@ -131,6 +133,18 @@ pub struct DebugHudStats {
     pub lat_hist: [u8; 20],
 }
 
+/// Live state rendered inside the in-projection floating Quick Settings overlay (`SURFACE_OVERLAY`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QuickSettingsView {
+    pub layout: HeadunitViewportLayout,
+    pub width: Width,
+    pub night_mode: CarPlayNightMode,
+    pub dpi: u32,
+    pub dock: CarPlayDockPosition,
+    pub is_carplay: bool,
+    pub reconnect_needed: bool,
+}
+
 /// Notes over the picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayView {
@@ -139,6 +153,8 @@ pub enum OverlayView {
     Switch(Switch),
     /// The picture stands still because the phone does not answer.
     NoAnswer,
+    /// Floating Quick Settings drawer directly over CarPlay/projection (no need to exit).
+    QuickSettings(QuickSettingsView),
     /// Real-time FPS / latency / decoder performance HUD in the top-right corner.
     DebugHud(DebugHudStats),
 }
@@ -253,6 +269,12 @@ pub enum UiAction {
     Restore,
     EnableHotspot,
     CloseDebugHud,
+    ToggleQuickSettings,
+    CloseQuickSettings,
+    SetNightMode(CarPlayNightMode),
+    SetCarplayDpi(u32),
+    SetCarplayDock(CarPlayDockPosition),
+    ReconnectCarplay,
     Key(Key),
 }
 
@@ -512,6 +534,12 @@ impl Canvas {
             Glyph::Away => {
                 self.stroke(&screen, color, line);
                 self.fill(&rounded(x + 40.0, y + 14.0, 9.0, 16.0, 3.0), color);
+            }
+            Glyph::Settings => {
+                for (ry, kx) in [(14.0f32, 18.0f32), (30.0f32, 34.0f32)] {
+                    self.fill(&rounded(x + 6.0, y + ry - 1.8, 40.0, 3.6, 1.8), with_alpha(color, 0.72));
+                    self.fill(&rounded(x + kx - 5.5, y + ry - 5.5, 11.0, 11.0, 5.5), color);
+                }
             }
             Glyph::PhoneOff => {
                 self.stroke(&rounded(x + 15.0, y + 3.0, 22.0, 38.0, 6.0), color, line);
@@ -1290,8 +1318,201 @@ pub fn render_overlay(view: OverlayView, dark: bool) -> Rendered {
         OverlayView::Silence(silence) => render_silence(silence, t),
         OverlayView::Switch(switch) => render_switch(switch, t),
         OverlayView::NoAnswer => render_note(Glyph::Waves, t.warning, NO_ANSWER, &[], t),
+        OverlayView::QuickSettings(qs) => render_quick_settings(qs, t),
         OverlayView::DebugHud(stats) => render_debug_hud(stats, t),
     }
+}
+
+fn render_quick_settings(qs: QuickSettingsView, t: &Theme) -> Rendered {
+    let (w, h) = (472.0f32, 548.0f32);
+    let mut c = Canvas::new(w as u32, h as u32);
+    let bg = with_alpha(t.card, 0.96);
+    let border = with_alpha(t.text, 0.16);
+    let seg_bg = with_alpha(t.text, 0.07);
+    let pad = 20.0f32;
+    let inner_w = w - pad * 2.0;
+
+    c.fill(&rounded(1.0, 1.0, w - 2.0, h - 2.0, 24.0), bg);
+    c.stroke(&rounded(1.0, 1.0, w - 2.0, h - 2.0, 24.0), border, 1.5);
+
+    // Header + Close X
+    c.text("投屏快捷设置", pad, 18.0, 26.0, t.text);
+    let close_rect = Rect::from_xywh(w - pad - 44.0, 14.0, 44.0, 38.0).expect("qs close");
+    c.fill(&rounded(close_rect.left(), close_rect.top(), close_rect.width(), close_rect.height(), 12.0), seg_bg);
+    c.label("×", 26.0, [close_rect.left(), close_rect.top(), close_rect.width(), close_rect.height()], t.muted);
+    c.hits.push((close_rect, UiAction::CloseQuickSettings));
+
+    let draw_seg_row = |c: &mut Canvas,
+                        y: f32,
+                        items: &[(&str, bool, Option<UiAction>)],
+                        row_h: f32| {
+        let gap = 8.0f32;
+        let count = items.len() as f32;
+        let bw = (inner_w - gap * (count - 1.0)) / count;
+        for (i, (label, active, act)) in items.iter().enumerate() {
+            let bx = pad + i as f32 * (bw + gap);
+            let fill = if *active {
+                *BRAND
+            } else if act.is_none() {
+                with_alpha(t.text, 0.04)
+            } else {
+                seg_bg
+            };
+            let fg = if *active {
+                Color::WHITE
+            } else if act.is_none() {
+                with_alpha(t.text, 0.34)
+            } else {
+                t.text
+            };
+            c.fill(&rounded(bx, y, bw, row_h, 13.0), fill);
+            c.label(label, 19.0, [bx, y, bw, row_h], fg);
+            if let Some(a) = act {
+                c.hits.push((Rect::from_xywh(bx, y, bw, row_h).expect("qs seg"), a.clone()));
+            }
+        }
+    };
+
+    // 1. Display Layout (live)
+    c.text("显示方式（即时生效）", pad, 68.0, 17.0, t.muted);
+    let can_wide = qs.width == Width::Free;
+    draw_seg_row(
+        &mut c,
+        94.0,
+        &[
+            (
+                "纯净全屏",
+                qs.layout == HeadunitViewportLayout::FullWidth,
+                can_wide.then_some(UiAction::SetLayout(HeadunitViewportLayout::FullWidth)),
+            ),
+            (
+                "侧栏仪表",
+                qs.layout == HeadunitViewportLayout::SideCluster,
+                can_wide.then_some(UiAction::SetLayout(HeadunitViewportLayout::SideCluster)),
+            ),
+            (
+                "原车分屏",
+                qs.layout == HeadunitViewportLayout::RightSplit,
+                Some(UiAction::SetLayout(HeadunitViewportLayout::RightSplit)),
+            ),
+        ],
+        48.0,
+    );
+
+    // 2. Day / Night Mode (live)
+    c.text("外观日夜（即时生效）", pad, 158.0, 17.0, t.muted);
+    draw_seg_row(
+        &mut c,
+        184.0,
+        &[
+            ("跟随车机", qs.night_mode == CarPlayNightMode::Auto, Some(UiAction::SetNightMode(CarPlayNightMode::Auto))),
+            ("始终浅色", qs.night_mode == CarPlayNightMode::Light, Some(UiAction::SetNightMode(CarPlayNightMode::Light))),
+            ("始终深色", qs.night_mode == CarPlayNightMode::Dark, Some(UiAction::SetNightMode(CarPlayNightMode::Dark))),
+        ],
+        48.0,
+    );
+
+    // 3. CarPlay DPI Scaling (- / value / + + quick presets)
+    let dpi_tag = if qs.dpi <= 124 {
+        "紧凑"
+    } else if qs.dpi <= 164 {
+        "标准"
+    } else if qs.dpi <= 198 {
+        "大图标"
+    } else {
+        "超大"
+    };
+    c.text("显示缩放 / DPI（重连 CarPlay 生效）", pad, 248.0, 17.0, t.muted);
+    let step_y = 274.0f32;
+    let step_h = 46.0f32;
+    let btn_w = 76.0f32;
+    let minus_dpi = qs.dpi.saturating_sub(10).max(MIN_CARPLAY_DPI);
+    let plus_dpi = (qs.dpi + 10).min(MAX_CARPLAY_DPI);
+    c.fill(&rounded(pad, step_y, btn_w, step_h, 13.0), seg_bg);
+    c.label("−", 26.0, [pad, step_y, btn_w, step_h], t.text);
+    c.hits.push((Rect::from_xywh(pad, step_y, btn_w, step_h).expect("dpi minus"), UiAction::SetCarplayDpi(minus_dpi)));
+
+    let mid_x = pad + btn_w + 10.0;
+    let mid_w = inner_w - (btn_w + 10.0) * 2.0;
+    c.fill(&rounded(mid_x, step_y, mid_w, step_h, 13.0), with_alpha(t.text, 0.05));
+    let dpi_str = format!("{} DPI · {}", qs.dpi, dpi_tag);
+    c.label(&dpi_str, 20.0, [mid_x, step_y, mid_w, step_h], t.text);
+
+    let plus_x = w - pad - btn_w;
+    c.fill(&rounded(plus_x, step_y, btn_w, step_h, 13.0), seg_bg);
+    c.label("+", 26.0, [plus_x, step_y, btn_w, step_h], t.text);
+    c.hits.push((Rect::from_xywh(plus_x, step_y, btn_w, step_h).expect("dpi plus"), UiAction::SetCarplayDpi(plus_dpi)));
+
+    draw_seg_row(
+        &mut c,
+        328.0,
+        &[
+            ("紧凑 110", qs.dpi == 110, Some(UiAction::SetCarplayDpi(110))),
+            ("标准 142", qs.dpi == 142, Some(UiAction::SetCarplayDpi(142))),
+            ("大图标 185", qs.dpi == 185, Some(UiAction::SetCarplayDpi(185))),
+            ("超大 210", qs.dpi == 210, Some(UiAction::SetCarplayDpi(210))),
+        ],
+        38.0,
+    );
+
+    // 4. CarPlay Dock Position
+    c.text("CarPlay Dock 栏位置（重连 CarPlay 生效）", pad, 382.0, 17.0, t.muted);
+    draw_seg_row(
+        &mut c,
+        408.0,
+        &[
+            ("跟随", qs.dock == CarPlayDockPosition::Auto, Some(UiAction::SetCarplayDock(CarPlayDockPosition::Auto))),
+            ("靠左", qs.dock == CarPlayDockPosition::Left, Some(UiAction::SetCarplayDock(CarPlayDockPosition::Left))),
+            ("靠右", qs.dock == CarPlayDockPosition::Right, Some(UiAction::SetCarplayDock(CarPlayDockPosition::Right))),
+            ("底部", qs.dock == CarPlayDockPosition::Bottom, Some(UiAction::SetCarplayDock(CarPlayDockPosition::Bottom))),
+        ],
+        46.0,
+    );
+
+    // 5. Footer Actions: Reconnect CarPlay / Full Settings
+    let foot_y = 474.0f32;
+    let foot_h = 54.0f32;
+    if qs.is_carplay {
+        let left_w = 236.0f32;
+        let right_w = inner_w - left_w - 10.0;
+        let btn_style = if qs.reconnect_needed { Button::Primary } else { Button::Quiet };
+        c.button_sized(
+            if qs.reconnect_needed { "重连 CarPlay 生效" } else { "重连 CarPlay" },
+            20.0,
+            pad,
+            foot_y,
+            left_w,
+            foot_h,
+            btn_style,
+            t,
+            UiAction::ReconnectCarplay,
+        );
+        c.button_sized(
+            "打开完整设置",
+            20.0,
+            pad + left_w + 10.0,
+            foot_y,
+            right_w,
+            foot_h,
+            Button::Quiet,
+            t,
+            UiAction::Minimize,
+        );
+    } else {
+        c.button_sized(
+            "收起并打开完整设置",
+            21.0,
+            pad,
+            foot_y,
+            inner_w,
+            foot_h,
+            Button::Quiet,
+            t,
+            UiAction::Minimize,
+        );
+    }
+
+    c.finish()
 }
 
 fn render_debug_hud(s: DebugHudStats, t: &Theme) -> Rendered {
@@ -1405,6 +1626,7 @@ enum Glyph {
     Cluster,
     Split,
     Away,
+    Settings,
     PhoneOff,
     Mute,
     Sound,
@@ -1466,6 +1688,7 @@ fn render_bar(bar: Bar, t: &Theme) -> Rendered {
         Width::WhenSideways => cells.push(later("横屏可用")),
     }
     cells.push((Glyph::Split, "半屏", idle(split), split.then_some(*BRAND), Some(UiAction::SetLayout(HeadunitViewportLayout::RightSplit))));
+    cells.push((Glyph::Settings, "设置", t.text, None, Some(UiAction::ToggleQuickSettings)));
     cells.push((Glyph::Away, "收起", t.text, None, Some(UiAction::Minimize)));
     let divider_at = cells.len();
     match bar.disconnect {
@@ -1585,21 +1808,42 @@ fn render_side_cluster(sc: SideCluster, t: &Theme) -> Rendered {
     let sub_color = if sc.power_kw.is_some_and(|k| k < 0) { t.good } else { t.muted };
     c.label(&sub_line, 18.0, [0.0, 204.0, w, 26.0], sub_color);
 
-    // 4. Side-by-side circular Autopilot & Speed-Limit badges (`y = 296..364`)
+    // 4. Side-by-side circular Autopilot / FSD & Speed-Limit badges (`y = 296..396`)
+    let eff_ap = if sc.autopilot_mode.is_engaged() {
+        sc.autopilot_mode
+    } else if sc.autopilot_active {
+        AutopilotMode::Autosteer
+    } else {
+        AutopilotMode::Off
+    };
     let has_limit = sc.speed_limit.is_some();
     let ap_cx = if has_limit { 58.0 } else { w / 2.0 };
-    let lim_cx = if sc.autopilot_active || sc.cruise_set.is_some() { 132.0 } else { w / 2.0 };
+    let lim_cx = if eff_ap.is_engaged() || sc.cruise_set.is_some() { 132.0 } else { w / 2.0 };
     let badge_cy = 330.0;
 
-    // Autopilot circle (filled sapphire when engaged with cruise speed, subtle ring when manual)
+    // Autopilot / FSD circle (cyan for FSD, sapphire for AP/ACC, subtle wheel ring when manual)
     let wr = 27.0;
-    if sc.autopilot_active {
-        c.fill(&rounded(ap_cx - wr, badge_cy - wr, wr * 2.0, wr * 2.0, wr), *BRAND);
+    let fsd_col = rgb(0x06, 0xB6, 0xD4);
+    if eff_ap.is_engaged() {
+        let badge_col = if eff_ap == AutopilotMode::Fsd { fsd_col } else { *BRAND };
+        c.fill(&rounded(ap_cx - wr, badge_cy - wr, wr * 2.0, wr * 2.0, wr), badge_col);
         if let Some(set) = sc.cruise_set {
             c.label(&set.to_string(), 22.0, [ap_cx - wr, badge_cy - wr, wr * 2.0, wr * 2.0], Color::WHITE);
         } else {
-            c.label("AP", 20.0, [ap_cx - wr, badge_cy - wr, wr * 2.0, wr * 2.0], Color::WHITE);
+            let short = match eff_ap {
+                AutopilotMode::Fsd => "FSD",
+                AutopilotMode::Tacc => "ACC",
+                _ => "AP",
+            };
+            c.label(short, 18.0, [ap_cx - wr, badge_cy - wr, wr * 2.0, wr * 2.0], Color::WHITE);
         }
+        let pill_txt = match eff_ap {
+            AutopilotMode::Fsd => "FSD 领航",
+            AutopilotMode::Tacc => "ACC 定速",
+            _ => "AP 巡航",
+        };
+        c.fill(&rounded(28.0, 372.0, w - 56.0, 28.0, 14.0), with_alpha(badge_col, 0.18));
+        c.label(pill_txt, 15.0, [28.0, 372.0, w - 56.0, 28.0], badge_col);
     } else {
         let ring = with_alpha(t.text, 0.20);
         c.stroke(&rounded(ap_cx - 21.0, badge_cy - 21.0, 42.0, 42.0, 21.0), ring, 3.0);
@@ -1651,9 +1895,15 @@ fn render_side_cluster(sc: SideCluster, t: &Theme) -> Rendered {
     }
 
     if sc.link_weak {
-        c.fill(&rounded(24.0, 790.0, w - 48.0, 32.0, 10.0), with_alpha(t.warning, 0.14));
-        c.label("无线信号较弱", 16.0, [24.0, 790.0, w - 48.0, 32.0], t.warning);
+        c.fill(&rounded(24.0, 730.0, w - 48.0, 32.0, 10.0), with_alpha(t.warning, 0.14));
+        c.label("无线信号较弱", 16.0, [24.0, 730.0, w - 48.0, 32.0], t.warning);
     }
+
+    // Direct in-projection Quick Settings button (`y = 776..828`)
+    let tile_bg = with_alpha(t.text, 0.07);
+    c.fill(&rounded(16.0, 776.0, 158.0, 52.0, 15.0), tile_bg);
+    c.label("快捷设置", 18.0, [16.0, 776.0, 158.0, 52.0], t.text);
+    c.hits.push((Rect::from_xywh(16.0, 776.0, 158.0, 52.0).expect("cluster settings"), UiAction::ToggleQuickSettings));
 
     // 6. Sleek 2x2 Tactile Icon Dock (`y = 842..1008`) — replaces the 4 stacked boxy debug buttons
     let draw_dock_tile = |c: &mut Canvas,
@@ -1673,6 +1923,7 @@ fn render_side_cluster(sc: SideCluster, t: &Theme) -> Rendered {
     };
 
     let tile_bg = with_alpha(t.text, 0.07);
+    let _ = tile_bg;
     draw_dock_tile(
         &mut c,
         16.0,
@@ -2015,6 +2266,7 @@ mod tests {
             left_turn_signal: true,
             right_turn_signal: false,
             autopilot_active: true,
+            autopilot_mode: AutopilotMode::Fsd,
             cruise_set: Some(90),
             speed_limit: Some(80),
             soc_percent: Some(72),
@@ -2039,7 +2291,24 @@ mod tests {
                 assert!(r.hits.iter().any(|(_, a)| *a == UiAction::SetLayout(HeadunitViewportLayout::FullWidth)));
                 assert!(r.hits.iter().any(|(_, a)| *a == UiAction::Minimize));
                 assert!(r.hits.iter().any(|(_, a)| *a == UiAction::AskDisconnect));
+                assert!(r.hits.iter().any(|(_, a)| *a == UiAction::ToggleQuickSettings));
             }
         }
+        let qs = QuickSettingsView {
+            layout: HeadunitViewportLayout::FullWidth,
+            width: Width::Free,
+            night_mode: CarPlayNightMode::Auto,
+            dpi: 142,
+            dock: CarPlayDockPosition::Auto,
+            is_carplay: true,
+            reconnect_needed: true,
+        };
+        let r = render_overlay(OverlayView::QuickSettings(qs), true);
+        assert_eq!((r.width, r.height), (472, 548));
+        assert!(r.hits.iter().any(|(_, a)| *a == UiAction::CloseQuickSettings));
+        assert!(r.hits.iter().any(|(_, a)| *a == UiAction::SetCarplayDpi(132)));
+        assert!(r.hits.iter().any(|(_, a)| *a == UiAction::SetCarplayDpi(152)));
+        assert!(r.hits.iter().any(|(_, a)| *a == UiAction::SetCarplayDock(CarPlayDockPosition::Bottom)));
+        assert!(r.hits.iter().any(|(_, a)| *a == UiAction::ReconnectCarplay));
     }
 }

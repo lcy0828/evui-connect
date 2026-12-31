@@ -59,6 +59,8 @@ pub struct CarPlayInfo {
     pub mfi_upload: Option<MfiUploadSessionInfo>,
     pub fps: u32,
     pub hevc: bool,
+    pub dpi: u32,
+    pub dock_position: &'static str,
     pub night_mode: &'static str,
     pub gps_mode: &'static str,
     pub iphones: Vec<CarPlayIphoneInfo>,
@@ -200,6 +202,8 @@ pub enum Request {
     SetRestoreDelay(String),
     SetDebugHud(String),
     SetCarplayScale(String),
+    SetCarplayDpi(String),
+    SetCarplayDock(String),
     SetCarplayFps(String),
     SetCarplayCodec(String),
     SetCarplayNightMode(String),
@@ -217,6 +221,7 @@ pub enum Request {
     ExportDiagnostics,
     SetAutoErrorUpload(String),
     UploadDiagnostics,
+    ToggleQuickSettings,
     Key(SemanticKey),
 }
 
@@ -232,7 +237,19 @@ impl Request {
             UiAction::Minimize => Self::Hide,
             UiAction::Restore => Self::Open,
             UiAction::EnableHotspot => Self::SetHotspotEnabled("on".into()),
-            UiAction::OpenBar | UiAction::CloseBar | UiAction::Key(_) | UiAction::SetLayout(_) | UiAction::AskDisconnect | UiAction::KnowSilence | UiAction::CloseDebugHud => return None,
+            UiAction::OpenBar
+            | UiAction::CloseBar
+            | UiAction::Key(_)
+            | UiAction::SetLayout(_)
+            | UiAction::AskDisconnect
+            | UiAction::KnowSilence
+            | UiAction::CloseDebugHud
+            | UiAction::ToggleQuickSettings
+            | UiAction::CloseQuickSettings
+            | UiAction::SetNightMode(_)
+            | UiAction::SetCarplayDpi(_)
+            | UiAction::SetCarplayDock(_)
+            | UiAction::ReconnectCarplay => return None,
         })
     }
 }

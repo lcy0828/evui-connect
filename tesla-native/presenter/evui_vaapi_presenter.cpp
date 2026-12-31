@@ -1489,7 +1489,7 @@ int main(int argc, char** argv) {
     bool check_mic = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--version") || !std::strcmp(argv[i], "-V")) {
-            std::puts("0.11.1 (x11-vaapi-pipewire)");
+            std::puts("0.11.2 (x11-vaapi-pipewire)");
             return 0;
         } else if (!std::strcmp(argv[i], "--check-vaapi")) {
             check_only = true;

@@ -253,6 +253,31 @@ pub struct GpsFix {
     pub course_deg: Option<f32>,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AutopilotMode {
+    #[default]
+    Off,
+    Tacc,
+    Autosteer,
+    Fsd,
+}
+
+impl AutopilotMode {
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "fsd" | "noa" | "navigate" => Self::Fsd,
+            "autosteer" | "ap" | "active" => Self::Autosteer,
+            "tacc" | "acc" | "cruise" => Self::Tacc,
+            _ => Self::Off,
+        }
+    }
+
+    pub const fn is_engaged(self) -> bool {
+        !matches!(self, Self::Off)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct VehicleTelemetry {
     pub gear: VehicleGear,
@@ -268,6 +293,7 @@ pub struct VehicleTelemetry {
     pub left_turn_signal: bool,
     pub right_turn_signal: bool,
     pub autopilot_active: bool,
+    pub autopilot_mode: AutopilotMode,
     pub cruise_set_kph: Option<u16>,
     pub speed_limit_kph: Option<u16>,
     pub power_kw: Option<i16>,

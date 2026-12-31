@@ -13,11 +13,14 @@ use crate::fanout::ClientEvent;
 use crate::ipc::{PresenterInboundEvent, SURFACE_EDGE, SURFACE_OVERLAY};
 use crate::softap::{HotspotControl, HotspotStatus};
 use crate::status::Request;
-use crate::store::{CarPlayNightMode, CarPlayScale, DrivingLayoutMode, MfiPolicy, ProjectionMode, UiStyle};
+use crate::store::{
+    CarPlayDockPosition, CarPlayNightMode, CarPlayScale, DrivingLayoutMode, MfiPolicy,
+    ProjectionMode, UiStyle,
+};
 use crate::ui::{self, Silence, Switch, UiAction, Width};
 use crate::vehicle::{ALERT_CRITICAL_MASK, LayoutPolicyOpts, decide_with_opts};
 
-use super::{BAR_TIMEOUT, FULL_WIDTH_AFTER, Hub, Phase, SWITCH_TAKES};
+use super::{BAR_TIMEOUT, FULL_WIDTH_AFTER, Hub, Phase, QUICK_SETTINGS_TIMEOUT, SWITCH_TAKES};
 
 impl Hub {
     pub(super) fn on_client(&mut self, event: ClientEvent) {
@@ -35,6 +38,7 @@ impl Hub {
                 PresenterInboundEvent::Touch(t) => {
                     if t.phase == TouchPhase::Down {
                         self.bar_until = None; // The driver went on with the phone; that tap counts there.
+                        self.quick_settings_until = None;
                         self.asked_disconnect = false;
                     }
                     self.router.touch(t);
@@ -342,6 +346,21 @@ impl Hub {
             Request::SetCarplayScale(val) => {
                 if let Some(scale) = CarPlayScale::parse(&val) {
                     self.store.set_carplay_scale(scale);
+                    self.quick_settings_reconnect_needed = true;
+                }
+                return;
+            }
+            Request::SetCarplayDpi(val) => {
+                if let Ok(dpi) = val.trim().parse::<u32>() {
+                    self.store.set_carplay_dpi(dpi);
+                    self.quick_settings_reconnect_needed = true;
+                }
+                return;
+            }
+            Request::SetCarplayDock(val) => {
+                if let Some(dock) = CarPlayDockPosition::parse(&val) {
+                    self.store.set_carplay_dock(dock);
+                    self.quick_settings_reconnect_needed = true;
                 }
                 return;
             }
@@ -443,6 +462,10 @@ impl Hub {
             Request::UploadDiagnostics => {
                 let status_snap = self.app_status();
                 self.cfg.error_reporter.trigger_manual_upload(&status_snap);
+                return;
+            }
+            Request::ToggleQuickSettings => {
+                self.on_action(UiAction::ToggleQuickSettings);
                 return;
             }
             Request::SetUiStyle(val) => {
@@ -556,6 +579,7 @@ impl Hub {
             }
             UiAction::Minimize => {
                 self.bar_until = None;
+                self.quick_settings_until = None;
                 self.hint_until = None;
                 self.router.cancel_touches();
                 self.lift_keys();
@@ -576,6 +600,55 @@ impl Hub {
             }
             UiAction::CloseDebugHud => {
                 self.store.set_debug_hud(false);
+            }
+            UiAction::ToggleQuickSettings => {
+                self.bar_until = None;
+                self.asked_disconnect = false;
+                if self.quick_settings_until.is_some() {
+                    self.quick_settings_until = None;
+                } else if !self.minimized && self.active.is_some() {
+                    self.quick_settings_until = Some(Instant::now() + QUICK_SETTINGS_TIMEOUT);
+                }
+            }
+            UiAction::CloseQuickSettings => {
+                self.quick_settings_until = None;
+            }
+            UiAction::SetNightMode(mode) => {
+                let prev_dark = self.effective_dark_mode();
+                self.store.set_carplay_night_mode(mode);
+                let next_dark = self.effective_dark_mode();
+                if next_dark != prev_dark {
+                    self.router.dark_mode(next_dark);
+                }
+                if self.quick_settings_until.is_some() {
+                    self.quick_settings_until = Some(Instant::now() + QUICK_SETTINGS_TIMEOUT);
+                }
+            }
+            UiAction::SetCarplayDpi(dpi) => {
+                self.store.set_carplay_dpi(dpi);
+                self.quick_settings_reconnect_needed = true;
+                if self.quick_settings_until.is_some() {
+                    self.quick_settings_until = Some(Instant::now() + QUICK_SETTINGS_TIMEOUT);
+                }
+            }
+            UiAction::SetCarplayDock(dock) => {
+                self.store.set_carplay_dock(dock);
+                self.quick_settings_reconnect_needed = true;
+                if self.quick_settings_until.is_some() {
+                    self.quick_settings_until = Some(Instant::now() + QUICK_SETTINGS_TIMEOUT);
+                }
+            }
+            UiAction::ReconnectCarplay => {
+                self.quick_settings_until = None;
+                self.quick_settings_reconnect_needed = false;
+                if self.active.as_ref().is_some_and(|a| a.phone.protocol == evui_media_bus::ProtocolKind::CarPlay) {
+                    self.router.disconnect();
+                    if let Some(active) = self.active.take() {
+                        active.task.abort();
+                        self.release_session();
+                    }
+                }
+                let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectNow);
             }
             UiAction::Dismiss => self.failure = None,
             UiAction::HearPhone => {
@@ -625,6 +698,9 @@ impl Hub {
                     }
                 }
                 self.full_width_at = Some(Instant::now()); // The driver does not have to wait.
+                if self.quick_settings_until.is_some() {
+                    self.quick_settings_until = Some(Instant::now() + QUICK_SETTINGS_TIMEOUT);
+                }
                 self.apply_car();
             }
         }

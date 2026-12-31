@@ -17,7 +17,7 @@ use std::time::Duration;
 
 use evui_android_auto::{AndroidAutoError, AndroidAutoSessionConfig, run_android_auto_session};
 use evui_carlife::{CarLifeError, CarLifeFormat, run_wireless_carlife_session_with_cmd};
-use evui_carplay::airplay_info::EnhancedCarPlayDisplaySpec;
+use evui_carplay::airplay_info::{CarPlayStatusBarEdge, EnhancedCarPlayDisplaySpec};
 use evui_carplay::crypto::AccessoryIdentity;
 use evui_carplay::pairing::PairingStore;
 use evui_carplay::rtsp::{CarPlayRtspOptions, CarPlaySessionCommand, run_carplay_rtsp_session_with_options};
@@ -48,7 +48,7 @@ use crate::mfi_upload::MfiUploadHandle;
 use crate::session::{Router, SessionCommands, SessionEnd, SessionEvent, SessionId, SessionSink};
 use crate::softap::{HotspotControl, HotspotStatus};
 use crate::status::{Request, RequestFile, StatusFile};
-use crate::store::{DeviceStore, RememberedPhone};
+use crate::store::{CarPlayDockPosition, DeviceStore, RememberedPhone};
 use crate::trouble::Trouble;
 use crate::ui::{DebugHudStats, EdgeView, FullView, OverlayView, Silence, Switch, UiAction};
 use crate::vehicle::{CarReading, Source, decide};
@@ -64,6 +64,7 @@ const SWITCH_TAKES: Duration = Duration::from_millis(if cfg!(test) { 600 } else 
 const SWITCH_DONE_SHOWN: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 2500 });
 const SILENCE_SHOWN: Duration = Duration::from_millis(if cfg!(test) { 1000 } else { 12_000 });
 const BAR_TIMEOUT: Duration = Duration::from_secs(6);
+const QUICK_SETTINGS_TIMEOUT: Duration = Duration::from_secs(25);
 /// What the grip is for. It covers little, so it stays while the driver gets going with the phone.
 const HINT_SHOWN: Duration = Duration::from_millis(if cfg!(test) { 1000 } else { 12_000 });
 /// Trouble is spelled out this long while the projection is put away, then the tab is small again.
@@ -340,6 +341,8 @@ pub struct Hub {
     tab_label: Option<(&'static str, Instant)>,
     shown_window: Option<bytes::Bytes>,
     bar_until: Option<Instant>,
+    quick_settings_until: Option<Instant>,
+    quick_settings_reconnect_needed: bool,
     hint_until: Option<Instant>,
     asked_disconnect: bool,
     silence_since: Option<(Silence, Instant)>,
@@ -434,6 +437,8 @@ impl Hub {
             tab_label: None,
             shown_window: None,
             bar_until: None,
+            quick_settings_until: None,
+            quick_settings_reconnect_needed: false,
             hint_until: None,
             asked_disconnect: false,
             silence_since: None,
@@ -582,6 +587,7 @@ impl Hub {
         if self.bar_until.take_if(|t| now >= *t).is_some() {
             self.asked_disconnect = false;
         }
+        self.quick_settings_until.take_if(|t| now >= *t);
         self.hint_until.take_if(|t| now >= *t);
         if self.prompt_until.take_if(|t| now >= *t).is_some() {
             self.sync_wheel_state();
@@ -749,8 +755,15 @@ impl Hub {
             last_prompt_notify_ms: AtomicU64::new(0),
             last_media_notify_ms: AtomicU64::new(0),
         });
-        let right_hand_drive = self.cfg.car.borrow().as_ref().is_some_and(|r| r.right_hand_drive);
-        let (width_mm, height_mm) = self.store.carplay_scale().physical_mm();
+        let car_rhd = self.cfg.car.borrow().as_ref().is_some_and(|r| r.right_hand_drive);
+        let (right_hand_drive, status_bar_edge) = match self.store.carplay_dock() {
+            CarPlayDockPosition::Auto => (car_rhd, CarPlayStatusBarEdge::Auto),
+            CarPlayDockPosition::Left => (false, CarPlayStatusBarEdge::Left),
+            CarPlayDockPosition::Right => (true, CarPlayStatusBarEdge::Right),
+            CarPlayDockPosition::Bottom => (car_rhd, CarPlayStatusBarEdge::Bottom),
+        };
+        let (width_mm, height_mm) = self.store.carplay_physical_mm();
+        self.quick_settings_reconnect_needed = false;
         let spec = EnhancedCarPlayDisplaySpec {
             device_id: self.cfg.carplay_identity.device_id.clone(),
             pi: self.cfg.carplay_identity.accessory_id.clone(),
@@ -763,6 +776,7 @@ impl Hub {
             bluetooth_audio_passthrough: !cabin_audio,
             supports_microphone: cabin_audio,
             right_hand_drive,
+            status_bar_edge,
             initial_layout: self.vehicle.layout,
             parked_video_enabled: self.vehicle.parked_video_allowed(),
             ..EnhancedCarPlayDisplaySpec::default()
@@ -1165,6 +1179,8 @@ impl Hub {
         self.fanout.stop_audio();
         self.fanout.clear_video();
         self.bar_until = None;
+        self.quick_settings_until = None;
+        self.quick_settings_reconnect_needed = false;
         self.asked_disconnect = false;
         self.hint_until = None;
         self.phone_state = PhoneCallState::None;

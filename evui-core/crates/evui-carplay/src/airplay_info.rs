@@ -19,6 +19,20 @@ pub const SOURCE_VERSION: &str = "950.7.1";
 pub const PROTO_VERSION: &str = "1.1";
 pub const CARPLAY_FEATURES: u64 = 0x61_5653_AEE2;
 
+/// Preferred CarPlay status bar / Dock edge reported inside `viewAreas[*].viewAreaStatusBarEdge`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CarPlayStatusBarEdge {
+    /// Follow driver position (`right_hand_drive` -> Right, LHD -> Left).
+    #[default]
+    Auto,
+    /// Horizontal dock pinned along the bottom edge (experimental; depends on iOS & aspect ratio).
+    Bottom,
+    /// Vertical dock pinned along the left edge.
+    Left,
+    /// Vertical dock pinned along the right edge.
+    Right,
+}
+
 #[derive(Clone, Debug)]
 pub struct EnhancedCarPlayDisplaySpec {
     pub name: String,
@@ -44,6 +58,7 @@ pub struct EnhancedCarPlayDisplaySpec {
     pub supports_microphone: bool,
     pub parked_video_enabled: bool,
     pub right_hand_drive: bool,
+    pub status_bar_edge: CarPlayStatusBarEdge,
     /// Optional CarPlay Home/Dock OEM icon label (e.g. `"EVUI"`). When set, advertises `oemIconVisible` + `oemIcons`.
     pub oem_icon_label: Option<String>,
     pub features: u64,
@@ -72,6 +87,7 @@ impl Default for EnhancedCarPlayDisplaySpec {
             supports_microphone: false,
             parked_video_enabled: false,
             right_hand_drive: false,
+            status_bar_edge: CarPlayStatusBarEdge::Auto,
             oem_icon_label: Some("EVUI".to_owned()),
             features: CARPLAY_FEATURES,
         }
@@ -232,7 +248,13 @@ fn hid_device_entry(uuid: &str, name: &str, descriptor: Vec<u8>) -> PlistValue {
     ])
 }
 
-fn view_area_entry(width: u32, height: u32, split_enabled: bool) -> PlistValue {
+fn view_area_entry(
+    width: u32,
+    height: u32,
+    split_enabled: bool,
+    edge: CarPlayStatusBarEdge,
+    right_hand_drive: bool,
+) -> PlistValue {
     let mut entries = vec![
         ("widthPixels".into(), PlistValue::Uint(u64::from(width))),
         ("heightPixels".into(), PlistValue::Uint(u64::from(height))),
@@ -249,8 +271,15 @@ fn view_area_entry(width: u32, height: u32, split_enabled: bool) -> PlistValue {
             ]),
         ),
     ];
-    if split_enabled {
-        entries.push(("viewAreaStatusBarEdge".into(), PlistValue::Uint(2)));
+    let edge_val = match edge {
+        CarPlayStatusBarEdge::Bottom => Some(1u64),
+        CarPlayStatusBarEdge::Left if split_enabled => Some(2u64),
+        CarPlayStatusBarEdge::Right if split_enabled => Some(3u64),
+        CarPlayStatusBarEdge::Auto if split_enabled => Some(if right_hand_drive { 3u64 } else { 2u64 }),
+        _ => None,
+    };
+    if let Some(v) = edge_val {
+        entries.push(("viewAreaStatusBarEdge".into(), PlistValue::Uint(v)));
     }
     PlistValue::Dict(entries)
 }
@@ -279,12 +308,30 @@ pub fn build_enhanced_airplay_info_bplist(spec: &EnhancedCarPlayDisplaySpec) -> 
         && spec.side_cluster_width != spec.split_width
         && spec.side_cluster_height <= spec.height;
 
-    let mut areas = vec![view_area_entry(spec.width, spec.height, has_split)];
+    let mut areas = vec![view_area_entry(
+        spec.width,
+        spec.height,
+        has_split,
+        spec.status_bar_edge,
+        spec.right_hand_drive,
+    )];
     if has_split {
-        areas.push(view_area_entry(spec.split_width, spec.split_height, true));
+        areas.push(view_area_entry(
+            spec.split_width,
+            spec.split_height,
+            true,
+            spec.status_bar_edge,
+            spec.right_hand_drive,
+        ));
     }
     if has_side_cluster {
-        areas.push(view_area_entry(spec.side_cluster_width, spec.side_cluster_height, true));
+        areas.push(view_area_entry(
+            spec.side_cluster_width,
+            spec.side_cluster_height,
+            true,
+            spec.status_bar_edge,
+            spec.right_hand_drive,
+        ));
     }
 
     let initial_idx = match spec.initial_layout {

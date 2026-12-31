@@ -145,6 +145,8 @@ struct WireCabin {
     #[serde(default)]
     autopilot_active: bool,
     #[serde(default)]
+    autopilot_mode: Option<String>,
+    #[serde(default)]
     cruise_set_kph: Option<u16>,
     #[serde(default)]
     speed_limit_kph: Option<u16>,
@@ -460,7 +462,25 @@ async fn serve_connection(
                                 gps: gps_fix,
                                 left_turn_signal: c.left_turn_signal,
                                 right_turn_signal: c.right_turn_signal,
-                                autopilot_active: c.autopilot_active,
+                                autopilot_active: c.autopilot_active
+                                    || c.autopilot_mode
+                                        .as_deref()
+                                        .map(evui_media_bus::AutopilotMode::parse)
+                                        .is_some_and(evui_media_bus::AutopilotMode::is_engaged),
+                                autopilot_mode: {
+                                    let parsed = c
+                                        .autopilot_mode
+                                        .as_deref()
+                                        .map(evui_media_bus::AutopilotMode::parse)
+                                        .unwrap_or(evui_media_bus::AutopilotMode::Off);
+                                    if parsed.is_engaged() {
+                                        parsed
+                                    } else if c.autopilot_active {
+                                        evui_media_bus::AutopilotMode::Autosteer
+                                    } else {
+                                        evui_media_bus::AutopilotMode::Off
+                                    }
+                                },
                                 cruise_set_kph: c.cruise_set_kph,
                                 speed_limit_kph: c.speed_limit_kph,
                                 power_kw: c

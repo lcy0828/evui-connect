@@ -1,6 +1,6 @@
 //! View-model projection, UI bitmap rendering, and `status.json` snapshot construction.
 
-use evui_media_bus::{HeadunitViewportLayout, LinkHealth, ProtocolKind, VehicleGear, VehicleTelemetry};
+use evui_media_bus::{AutopilotMode, HeadunitViewportLayout, LinkHealth, ProtocolKind, VehicleGear, VehicleTelemetry};
 use tokio::sync::watch;
 use tokio::time::Instant;
 
@@ -18,8 +18,8 @@ use crate::status::{
 use crate::store::DrivingLayoutMode;
 use crate::trouble::Trouble;
 use crate::ui::{
-    self, Bar, Disconnect, EdgeView, Effort, FullView, Lamp, OverlayView, PhoneRow, Rendered,
-    SideCluster, Silence, Switch, Wait,
+    self, Bar, Disconnect, EdgeView, Effort, FullView, Lamp, OverlayView, PhoneRow,
+    QuickSettingsView, Rendered, SideCluster, Silence, Switch, Wait,
 };
 use crate::vehicle::Bluetooth;
 
@@ -221,6 +221,18 @@ impl Hub {
             }
             (Some((switch, _)), _) => OverlayView::Switch(switch),
             (None, Some(silence)) if self.silence_until.is_some() => OverlayView::Silence(silence),
+            _ if self.quick_settings_until.is_some() => match &self.active {
+                Some(a) if a.phase == Phase::Playing => OverlayView::QuickSettings(QuickSettingsView {
+                    layout: self.vehicle.layout,
+                    width: self.width(),
+                    night_mode: self.store.carplay_night_mode(),
+                    dpi: self.store.carplay_dpi(),
+                    dock: self.store.carplay_dock(),
+                    is_carplay: a.phone.protocol == ProtocolKind::CarPlay,
+                    reconnect_needed: self.quick_settings_reconnect_needed,
+                }),
+                _ => OverlayView::Hidden,
+            },
             _ if self.store.debug_hud() => match &self.active {
                 Some(a) if a.phase == Phase::Playing => {
                     OverlayView::DebugHud(self.hud_tracker.stats(a.phone.protocol, self.link()))
@@ -254,7 +266,14 @@ impl Hub {
             speed_unit_mph: t.speed_unit_mph,
             left_turn_signal: t.left_turn_signal,
             right_turn_signal: t.right_turn_signal,
-            autopilot_active: t.autopilot_active,
+            autopilot_active: t.autopilot_active || t.autopilot_mode.is_engaged(),
+            autopilot_mode: if t.autopilot_mode.is_engaged() {
+                t.autopilot_mode
+            } else if t.autopilot_active {
+                AutopilotMode::Autosteer
+            } else {
+                AutopilotMode::Off
+            },
             cruise_set: t.cruise_set_kph.map(convert_kph),
             speed_limit: t.speed_limit_kph.map(convert_kph),
             soc_percent: t.soc_percent.map(|s| s.round().clamp(0.0, 100.0) as u8),
@@ -582,6 +601,8 @@ impl Hub {
                 }),
                 fps: self.store.carplay_fps(),
                 hevc: self.store.carplay_hevc(),
+                dpi: self.store.carplay_dpi(),
+                dock_position: self.store.carplay_dock().as_str(),
                 night_mode: self.store.carplay_night_mode().as_str(),
                 gps_mode: self.store.carplay_gps_mode().as_str(),
                 iphones,

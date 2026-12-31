@@ -188,11 +188,81 @@ impl CarPlayScale {
         }
     }
 
+    pub const fn default_dpi(self) -> u32 {
+        match self {
+            Self::Compact => 111,
+            Self::Standard => 142,
+            Self::Large => 200,
+        }
+    }
+
+    pub const fn from_dpi(dpi: u32) -> Self {
+        if dpi <= 124 {
+            Self::Compact
+        } else if dpi >= 165 {
+            Self::Large
+        } else {
+            Self::Standard
+        }
+    }
+
+    #[cfg(test)]
     pub const fn physical_mm(self) -> (u32, u32) {
         match self {
             Self::Standard => (344, 186),
             Self::Large => (244, 132),
             Self::Compact => (440, 238),
+        }
+    }
+}
+
+pub const MIN_CARPLAY_DPI: u32 = 100;
+pub const MAX_CARPLAY_DPI: u32 = 220;
+
+/// Converts a target CarPlay display density (`100..=220 DPI`) into virtual physical dimensions (mm)
+/// preserving Tesla's `1920×1040` viewport aspect ratio.
+pub const fn dpi_to_physical_mm(dpi: u32) -> (u32, u32) {
+    let d = if dpi < MIN_CARPLAY_DPI {
+        MIN_CARPLAY_DPI
+    } else if dpi > MAX_CARPLAY_DPI {
+        MAX_CARPLAY_DPI
+    } else {
+        dpi
+    };
+    let w_mm = (1920 * 254 + d * 5) / (d * 10);
+    let h_mm = (1040 * 254 + d * 5) / (d * 10);
+    (w_mm, h_mm)
+}
+
+/// User-selectable CarPlay Dock / sidebar placement.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CarPlayDockPosition {
+    /// Follow vehicle LHD/RHD configuration automatically.
+    #[default]
+    Auto,
+    Left,
+    Right,
+    Bottom,
+}
+
+impl CarPlayDockPosition {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Left => "left",
+            Self::Right => "right",
+            Self::Bottom => "bottom",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" | "follow" => Some(Self::Auto),
+            "left" | "lhd" => Some(Self::Left),
+            "right" | "rhd" => Some(Self::Right),
+            "bottom" | "down" => Some(Self::Bottom),
+            _ => None,
         }
     }
 }
@@ -279,6 +349,10 @@ struct StoredState {
     driving_layout: Option<DrivingLayoutMode>,
     /// CarPlay display scaling preset (maps to AirPlay `widthPhysical`/`heightPhysical`).
     carplay_scale: CarPlayScale,
+    /// Fine-grained custom CarPlay DPI (`100..=220`); when `None`, derives from `carplay_scale`.
+    carplay_dpi: Option<u32>,
+    /// CarPlay Dock bar position (`auto`, `left`, `right`, `bottom`).
+    carplay_dock: CarPlayDockPosition,
     /// Preferred CarPlay frame rate (`30` or `60`; `0` in legacy files defaults to `60`).
     carplay_fps: u32,
     /// Whether CarPlay advertises H.265/HEVC (`None` defaults to `true`; `Some(false)` forces H.264).
@@ -439,8 +513,42 @@ impl DeviceStore {
     }
 
     pub fn set_carplay_scale(&mut self, scale: CarPlayScale) {
-        if self.state.carplay_scale != scale {
+        let dpi = scale.default_dpi();
+        if self.state.carplay_scale != scale || self.state.carplay_dpi != Some(dpi) {
             self.state.carplay_scale = scale;
+            self.state.carplay_dpi = Some(dpi);
+            self.save();
+        }
+    }
+
+    pub fn carplay_dpi(&self) -> u32 {
+        self.state
+            .carplay_dpi
+            .unwrap_or_else(|| self.state.carplay_scale.default_dpi())
+            .clamp(MIN_CARPLAY_DPI, MAX_CARPLAY_DPI)
+    }
+
+    pub fn set_carplay_dpi(&mut self, dpi: u32) {
+        let clamped = dpi.clamp(MIN_CARPLAY_DPI, MAX_CARPLAY_DPI);
+        let scale = CarPlayScale::from_dpi(clamped);
+        if self.state.carplay_dpi != Some(clamped) || self.state.carplay_scale != scale {
+            self.state.carplay_dpi = Some(clamped);
+            self.state.carplay_scale = scale;
+            self.save();
+        }
+    }
+
+    pub fn carplay_physical_mm(&self) -> (u32, u32) {
+        dpi_to_physical_mm(self.carplay_dpi())
+    }
+
+    pub fn carplay_dock(&self) -> CarPlayDockPosition {
+        self.state.carplay_dock
+    }
+
+    pub fn set_carplay_dock(&mut self, dock: CarPlayDockPosition) {
+        if self.state.carplay_dock != dock {
+            self.state.carplay_dock = dock;
             self.save();
         }
     }

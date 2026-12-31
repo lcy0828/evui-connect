@@ -33,7 +33,7 @@ use crate::vehicle::{Bluetooth, CarReading, Sound, Source};
 
 const WINDOW: (u16, u16) = (1920, 1040);
 const NAME: &str = "小米 17";
-const PARKED: CarReading = CarReading { gear: VehicleGear::Park, camera_showing: false, camera_on_the_left: false, gear_strip: false, warning: false, warning_mask: 0, ui_popup: false, os_overlay: false, dark_mode: true, right_hand_drive: false, bluetooth: Bluetooth::Unknown, sound: Sound { source: Source::Unknown, phone_plays: false, native_playing: false }, telemetry: evui_media_bus::VehicleTelemetry { gear: VehicleGear::Park, speed_mps: None, soc_percent: None, rated_range_km: None, energy_wh: None, capacity_wh: None, charging: None, outside_c: None, inside_c: None, gps: None, left_turn_signal: false, right_turn_signal: false, autopilot_active: false, cruise_set_kph: None, speed_limit_kph: None, power_kw: None, speed_unit_mph: false }, speed_fresh: false };
+const PARKED: CarReading = CarReading { gear: VehicleGear::Park, camera_showing: false, camera_on_the_left: false, gear_strip: false, warning: false, warning_mask: 0, ui_popup: false, os_overlay: false, dark_mode: true, right_hand_drive: false, bluetooth: Bluetooth::Unknown, sound: Sound { source: Source::Unknown, phone_plays: false, native_playing: false }, telemetry: evui_media_bus::VehicleTelemetry { gear: VehicleGear::Park, speed_mps: None, soc_percent: None, rated_range_km: None, energy_wh: None, capacity_wh: None, charging: None, outside_c: None, inside_c: None, gps: None, left_turn_signal: false, right_turn_signal: false, autopilot_active: false, autopilot_mode: evui_media_bus::AutopilotMode::Off, cruise_set_kph: None, speed_limit_kph: None, power_kw: None, speed_unit_mph: false }, speed_fresh: false };
 const FULL: HeadunitViewportLayout = HeadunitViewportLayout::FullWidth;
 
 struct Bench {
@@ -1533,6 +1533,7 @@ async fn driving_side_cluster_and_pure_fullscreen_enforce_speed_fail_safe() {
         left_turn_signal: true,
         right_turn_signal: false,
         autopilot_active: true,
+        autopilot_mode: evui_media_bus::AutopilotMode::Autosteer,
         cruise_set: Some(90),
         speed_limit: Some(80),
         soc_percent: Some(72),
@@ -1890,6 +1891,10 @@ async fn carplay_advanced_settings_multi_iphone_and_diagnostics_export() {
     wait_status(Box::new(|v| v["carplay"]["fps"] == 30)).await;
     std::fs::write(b.dir.join("request.json"), r#"{"do":"set_carplay_codec","phone":"h264"}"#).unwrap();
     wait_status(Box::new(|v| v["carplay"]["hevc"] == false)).await;
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"set_carplay_dpi","phone":"180"}"#).unwrap();
+    wait_status(Box::new(|v| v["carplay"]["dpi"] == 180)).await;
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"set_carplay_dock","phone":"right"}"#).unwrap();
+    wait_status(Box::new(|v| v["carplay"]["dock_position"] == "right")).await;
     std::fs::write(b.dir.join("request.json"), r#"{"do":"set_carplay_night_mode","phone":"dark"}"#).unwrap();
     wait_status(Box::new(|v| v["carplay"]["night_mode"] == "dark")).await;
     std::fs::write(b.dir.join("request.json"), r#"{"do":"set_carplay_gps_mode","phone":"gcj02"}"#).unwrap();
