@@ -231,14 +231,88 @@ impl Hub {
             }
             Request::SetProjectionMode(mode) => {
                 if let Some(parsed) = ProjectionMode::parse(&mode) {
+                    let prev_mode = self.store.projection_mode();
                     self.store.set_projection_mode(parsed);
                     self.cfg.carplay_enabled.send_replace(parsed.allows_carplay());
                     self.cfg
                         .android_auto_enabled
                         .send_replace(parsed.allows_android_auto());
+                    self.cfg.scan_mode.send_replace(parsed);
+                    // Stop any active session whose protocol is no longer allowed by the new mode.
+                    if let Some(active_proto) = self.active.as_ref().map(|a| a.phone.protocol)
+                        && !parsed.allows_phone(active_proto)
+                    {
+                        self.router.disconnect();
+                        if let Some(active) = self.active.take() {
+                            active.task.abort();
+                            self.release_session();
+                        }
+                    }
+                    // Drop stale discovered phones and clear holdback/retries for newly enabled protocols.
+                    self.phones.retain(|p| parsed.allows_phone(p.protocol));
+                    self.held_back.clear();
+                    self.retries.clear();
+                    self.failure = None;
+                    if parsed != prev_mode {
+                        self.protocol_notice = None;
+                        self.protocol_notice_ms = None;
+                        if parsed == ProjectionMode::CarPlay {
+                            let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectNow);
+                        } else if parsed == ProjectionMode::AndroidAuto {
+                            let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectAndroidAuto);
+                        }
+                    }
                     if self.active.is_none() {
                         self.connect_automatically();
                     }
+                }
+                return;
+            }
+            Request::RestartProtocol(raw) => {
+                let norm = raw.trim().to_ascii_lowercase();
+                let target = match norm.as_str() {
+                    "carplay" => Some(evui_media_bus::ProtocolKind::CarPlay),
+                    "android_auto" | "android-auto" | "aa" => Some(evui_media_bus::ProtocolKind::AndroidAuto),
+                    "evui" => Some(evui_media_bus::ProtocolKind::Evui),
+                    "carlife" | "carwith" => Some(evui_media_bus::ProtocolKind::CarLife),
+                    _ => None,
+                };
+                if let Some(proto) = target {
+                    // Abort active session if it belongs to the protocol being restarted.
+                    if self.active.as_ref().is_some_and(|a| a.phone.protocol == proto) {
+                        self.router.disconnect();
+                        if let Some(active) = self.active.take() {
+                            active.task.abort();
+                            self.release_session();
+                        }
+                    }
+                    self.held_back.clear();
+                    self.retries.clear();
+                    self.failure = None;
+                    let notice = match proto {
+                        evui_media_bus::ProtocolKind::CarPlay => {
+                            self.cfg.carplay_restart.send_modify(|g| *g = g.wrapping_add(1));
+                            let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::RestartCarPlay);
+                            "已重启无线 CarPlay 服务（mDNS 广播与蓝牙 iAP2 已重新注册）"
+                        }
+                        evui_media_bus::ProtocolKind::AndroidAuto => {
+                            let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::RestartAndroidAuto);
+                            "已重启无线 Android Auto 服务（蓝牙 RFCOMM 通道已重新注册）"
+                        }
+                        evui_media_bus::ProtocolKind::Evui => {
+                            self.phones.retain(|p| p.protocol != evui_media_bus::ProtocolKind::Evui);
+                            self.cfg.scan_restart.send_modify(|g| *g = g.wrapping_add(1));
+                            "已重启 EVUI 投屏扫描通道，正在重新探测设备"
+                        }
+                        evui_media_bus::ProtocolKind::CarLife => {
+                            self.phones.retain(|p| p.protocol != evui_media_bus::ProtocolKind::CarLife);
+                            self.cfg.scan_restart.send_modify(|g| *g = g.wrapping_add(1));
+                            "已重启 CarLife / CarWith 无线通道（UDP 发现端口已重新监听）"
+                        }
+                    };
+                    tracing::info!(?proto, "restarted protocol stack on user request");
+                    self.protocol_notice = Some(notice.to_owned());
+                    self.protocol_notice_ms = Some(now_epoch_ms());
                 }
                 return;
             }

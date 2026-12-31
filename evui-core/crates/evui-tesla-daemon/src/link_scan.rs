@@ -15,7 +15,10 @@ use serde::Deserialize;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 use tokio::sync::{mpsc, watch};
+use tokio::task::AbortHandle;
 use tokio::time::Instant;
+
+use crate::store::ProjectionMode;
 
 pub const EVUI_DISCOVERY_PORT: u16 = 8786;
 const PROBE_INTERVAL: Duration = Duration::from_millis(2500);
@@ -96,25 +99,100 @@ struct Manifest {
 }
 
 /// `leases` is the live set of hotspot clients. While `busy` is true (a session is running) nothing is probed.
+/// Probing and UDP `:7999` CarLife listening are strictly gated by `mode` so disabled protocols stay completely idle;
+/// bumping `restart` resets cached beacons, rebinds UDP `:7999`, and triggers an immediate eager rescan.
 pub async fn run_link_scan(
     mut leases: watch::Receiver<BTreeSet<Ipv4Addr>>,
     busy: watch::Receiver<bool>,
+    mut mode: watch::Receiver<ProjectionMode>,
+    mut restart: watch::Receiver<u64>,
     found: mpsc::Sender<Scan>,
 ) {
     let (beacon_tx, mut beacon_rx) = mpsc::unbounded_channel::<Ipv4Addr>();
-    tokio::spawn(listen_carlife_beacons(beacon_tx));
+    let mut beacon_task: Option<AbortHandle> = None;
+
+    let sync_beacon_listener = |carlife_on: bool, force_rebind: bool, task: &mut Option<AbortHandle>| {
+        if force_rebind || !carlife_on {
+            if let Some(h) = task.take() {
+                h.abort();
+            }
+        }
+        if carlife_on && task.is_none() {
+            *task = Some(tokio::spawn(listen_carlife_beacons(beacon_tx.clone())).abort_handle());
+        }
+    };
+
+    let init_mode = *mode.borrow();
+    sync_beacon_listener(init_mode.allows_phone(ProtocolKind::CarLife), false, &mut beacon_task);
 
     let mut carlife_beacons: HashMap<Ipv4Addr, Instant> = HashMap::new();
     let mut eager_until = Instant::now() + EAGER_FOR;
     let mut next = Instant::now();
+
     loop {
+        let cur_mode = *mode.borrow();
+        let evui_on = cur_mode.allows_phone(ProtocolKind::Evui);
+        let carlife_on = cur_mode.allows_phone(ProtocolKind::CarLife);
+
+        if !evui_on && !carlife_on {
+            carlife_beacons.clear();
+            while beacon_rx.try_recv().is_ok() {}
+            let leased = leases.borrow().clone();
+            let neighbours = std::fs::read_to_string("/proc/net/arp").unwrap_or_default();
+            let joined = parse_neighbours(&neighbours).iter().any(|ip| leased.contains(ip));
+            if found.send(Scan { phones: Vec::new(), joined }).await.is_err() {
+                if let Some(h) = beacon_task.take() {
+                    h.abort();
+                }
+                return;
+            }
+            tokio::select! {
+                r = mode.changed() => {
+                    if r.is_err() { break; }
+                    let m = *mode.borrow_and_update();
+                    sync_beacon_listener(m.allows_phone(ProtocolKind::CarLife), false, &mut beacon_task);
+                    eager_until = Instant::now() + EAGER_FOR;
+                    next = Instant::now();
+                }
+                r = restart.changed() => {
+                    if r.is_err() { break; }
+                    let _ = restart.borrow_and_update();
+                    let m = *mode.borrow();
+                    sync_beacon_listener(m.allows_phone(ProtocolKind::CarLife), true, &mut beacon_task);
+                    eager_until = Instant::now() + EAGER_FOR;
+                    next = Instant::now();
+                }
+                r = leases.changed() => {
+                    if r.is_err() { break; }
+                }
+            }
+            continue;
+        }
+
         tokio::select! {
             () = tokio::time::sleep_until(next) => {}
             Ok(()) = leases.changed() => {
                 eager_until = Instant::now() + EAGER_FOR;
                 tokio::time::sleep(ADDRESS_SETTLES).await;
             }
-            Some(ip) = beacon_rx.recv() => {
+            Ok(()) = mode.changed() => {
+                let m = *mode.borrow_and_update();
+                sync_beacon_listener(m.allows_phone(ProtocolKind::CarLife), false, &mut beacon_task);
+                if !m.allows_phone(ProtocolKind::CarLife) {
+                    carlife_beacons.clear();
+                    while beacon_rx.try_recv().is_ok() {}
+                }
+                eager_until = Instant::now() + EAGER_FOR;
+            }
+            Ok(()) = restart.changed() => {
+                let _ = restart.borrow_and_update();
+                carlife_beacons.clear();
+                while beacon_rx.try_recv().is_ok() {}
+                let m = *mode.borrow();
+                sync_beacon_listener(m.allows_phone(ProtocolKind::CarLife), true, &mut beacon_task);
+                eager_until = Instant::now() + EAGER_FOR;
+            }
+            Some(ip) = beacon_rx.recv(), if carlife_on => {
                 let is_new = !carlife_beacons.contains_key(&ip);
                 carlife_beacons.insert(ip, Instant::now());
                 while let Ok(more_ip) = beacon_rx.try_recv() {
@@ -126,26 +204,42 @@ pub async fn run_link_scan(
                 eager_until = Instant::now() + EAGER_FOR;
             }
         }
-        while let Ok(ip) = beacon_rx.try_recv() {
-            carlife_beacons.insert(ip, Instant::now());
+        let cur_mode = *mode.borrow();
+        let evui_on = cur_mode.allows_phone(ProtocolKind::Evui);
+        let carlife_on = cur_mode.allows_phone(ProtocolKind::CarLife);
+        if !evui_on && !carlife_on {
+            continue;
         }
-        let now = Instant::now();
-        carlife_beacons.retain(|_, seen| now.duration_since(*seen) <= CARLIFE_BEACON_TTL);
+        if carlife_on {
+            while let Ok(ip) = beacon_rx.try_recv() {
+                carlife_beacons.insert(ip, Instant::now());
+            }
+            let now = Instant::now();
+            carlife_beacons.retain(|_, seen| now.duration_since(*seen) <= CARLIFE_BEACON_TTL);
+        } else {
+            carlife_beacons.clear();
+            while beacon_rx.try_recv().is_ok() {}
+        }
 
+        let now = Instant::now();
         next = now + if now < eager_until { EAGER_INTERVAL } else { PROBE_INTERVAL };
         if *busy.borrow() {
             continue;
         }
         let leased = leases.borrow().clone();
         let mut candidates = leased.clone();
-        candidates.extend(wifi_gateways());
-        candidates.extend(carlife_beacons.keys().copied());
+        if evui_on {
+            candidates.extend(wifi_gateways());
+        }
+        if carlife_on {
+            candidates.extend(carlife_beacons.keys().copied());
+        }
         let probes: Vec<_> = candidates
             .into_iter()
             .map(|ip| {
-                let has_beacon = carlife_beacons.contains_key(&ip);
+                let has_beacon = carlife_on && carlife_beacons.contains_key(&ip);
                 let on_hotspot = leased.contains(&ip);
-                tokio::spawn(probe_phone(ip, on_hotspot, has_beacon))
+                tokio::spawn(probe_phone(ip, on_hotspot, has_beacon, evui_on, carlife_on))
             })
             .collect();
         let mut phones = Vec::new();
@@ -157,10 +251,13 @@ pub async fn run_link_scan(
         // Leases stay after a phone has left. Probing just made the kernel look for each one, so its table is current.
         let neighbours = std::fs::read_to_string("/proc/net/arp").unwrap_or_default();
         let joined = parse_neighbours(&neighbours).iter().any(|ip| leased.contains(ip))
-            || !carlife_beacons.is_empty();
+            || (carlife_on && !carlife_beacons.is_empty());
         if found.send(Scan { phones, joined }).await.is_err() {
-            return;
+            break;
         }
+    }
+    if let Some(h) = beacon_task.take() {
+        h.abort();
     }
 }
 
@@ -188,13 +285,22 @@ async fn listen_carlife_beacons(out: mpsc::UnboundedSender<Ipv4Addr>) {
     }
 }
 
-async fn probe_phone(ip: Ipv4Addr, on_hotspot: bool, has_carlife_beacon: bool) -> Option<FoundPhone> {
-    if let Some(phone) = probe_evui(ip, EVUI_DISCOVERY_PORT).await {
-        return Some(phone);
-    }
-    // Prefer passive UDP `:7999` `"CarlifeHost"` discovery so we never open-and-drop `:7240` before
-    // `run_wireless_carlife_session` connects.
-    if has_carlife_beacon {
+async fn probe_phone(
+    ip: Ipv4Addr,
+    on_hotspot: bool,
+    has_carlife_beacon: bool,
+    evui_on: bool,
+    carlife_on: bool,
+) -> Option<FoundPhone> {
+    // When a passive UDP `:7999` `"CarlifeHost"` beacon was just observed from `ip`, avoid stalling
+    // for the full 900ms EVUI probe timeout before connecting CarLife / CarWith.
+    if carlife_on && has_carlife_beacon {
+        if evui_on
+            && let Ok(Some(phone)) =
+                tokio::time::timeout(Duration::from_millis(180), probe_evui(ip, EVUI_DISCOVERY_PORT)).await
+        {
+            return Some(phone);
+        }
         return Some(FoundPhone {
             ip,
             protocol: ProtocolKind::CarLife,
@@ -206,22 +312,25 @@ async fn probe_phone(ip: Ipv4Addr, on_hotspot: bool, has_carlife_beacon: bool) -
             preconnected_cmd: PreconnectedSocket::default(),
         });
     }
+    if evui_on && let Some(phone) = probe_evui(ip, EVUI_DISCOVERY_PORT).await {
+        return Some(phone);
+    }
     // Fallback for hotspot clients that suppress UDP broadcasts: keep the connected `:7240` socket alive
     // inside `PreconnectedSocket` so `Hub::start` adopts it without triggering a premature EOF teardown.
-    let addr = SocketAddr::new(IpAddr::V4(ip), PORT_COMMAND);
-    if on_hotspot
-        && let Ok(Ok(stream)) = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(addr)).await
-    {
-        return Some(FoundPhone {
-            ip,
-            protocol: ProtocolKind::CarLife,
-            device_id: format!("carlife-{ip}"),
-            name: "CarLife / CarWith 手机".to_owned(),
-            signal_port: PORT_COMMAND,
-            casting_enabled: true,
-            clock_offset_ms: 0,
-            preconnected_cmd: PreconnectedSocket::new(stream),
-        });
+    if carlife_on && on_hotspot {
+        let addr = SocketAddr::new(IpAddr::V4(ip), PORT_COMMAND);
+        if let Ok(Ok(stream)) = tokio::time::timeout(PROBE_TIMEOUT, TcpStream::connect(addr)).await {
+            return Some(FoundPhone {
+                ip,
+                protocol: ProtocolKind::CarLife,
+                device_id: format!("carlife-{ip}"),
+                name: "CarLife / CarWith 手机".to_owned(),
+                signal_port: PORT_COMMAND,
+                casting_enabled: true,
+                clock_offset_ms: 0,
+                preconnected_cmd: PreconnectedSocket::new(stream),
+            });
+        }
     }
     None
 }
@@ -373,8 +482,10 @@ mod tests {
     async fn a_phone_that_joins_is_looked_for_at_once() {
         let (leases, seen) = watch::channel(BTreeSet::new());
         let (_busy, busy) = watch::channel(false);
-        let (found, mut scans) = mpsc::channel(1);
-        tokio::spawn(run_link_scan(seen, busy, found));
+        let (mode_tx, mode_rx) = watch::channel(ProjectionMode::Auto);
+        let (restart_tx, restart_rx) = watch::channel(0u64);
+        let (found, mut scans) = mpsc::channel(2);
+        tokio::spawn(run_link_scan(seen, busy, mode_rx, restart_rx, found));
         scans.recv().await.unwrap();
         for _ in 0..2 {
             // The second time it comes back to the address it had.
@@ -385,6 +496,15 @@ mod tests {
             scans.recv().await.unwrap();
             assert!(joined.elapsed() < Duration::from_millis(900), "{:?}", joined.elapsed());
         }
+        // Switching to CarPlay pauses active probing and emits an empty scan cleanly.
+        mode_tx.send_replace(ProjectionMode::CarPlay);
+        let paused = tokio::time::timeout(Duration::from_secs(2), scans.recv()).await.unwrap().unwrap();
+        assert!(paused.phones.is_empty());
+        // Switching back to EVUI and triggering restart immediately triggers a fresh scan.
+        mode_tx.send_replace(ProjectionMode::Evui);
+        let _ = tokio::time::timeout(Duration::from_secs(2), scans.recv()).await.unwrap().unwrap();
+        restart_tx.send_modify(|g| *g += 1);
+        let _ = tokio::time::timeout(Duration::from_secs(2), scans.recv()).await.unwrap().unwrap();
     }
 
     #[test]

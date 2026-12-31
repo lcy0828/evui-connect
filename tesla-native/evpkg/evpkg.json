@@ -1,7 +1,7 @@
 {
   "schema": "evuios-evpkg/v2",
   "app_id": "evui.connect",
-  "version": "0.11.2",
+  "version": "0.11.3",
   "name": "EVUI 投屏",
   "author": "EvuiOS",
   "summary": "车机原生支持无线 CarPlay、无线 Android Auto、EVUI 与 CarLife / CarWith，支持车机混音、车顶 GPS 与智驾告警避让",
@@ -20,6 +20,6 @@
   },
   "store": {
     "description": "车机原生多协议投屏引擎，支持 iPhone 无线 CarPlay、安卓无线 Android Auto（蓝牙 RFCOMM 无线触发 + 纯 Rust mTLS + AAP 音视频/触控/方向盘按键/夜间模式/车速与车顶 GPS 透传）、Android EVUI 及 CarLife / CarWith（兼容小米 CarWith、OPPO Car+、vivo Jovi InCar），复用独立「车机热点」。\n\n支持原车蓝牙声音或车机直出混音（导航播报自动压低原车音乐混音 + 播报时滚轮独立调导航音量 + 车内麦克风语音助手）、方向盘长按语音键唤醒 Siri/Google 助手及来电长按接听/挂断；倒车、摄像头、原车空调/控制/语音弹窗出现时自动避让隐藏，前碰/分心/疲劳/泊车辅助等智驾告警出现时自动缩至右半屏并在消除后恢复。",
-    "changelog": "新增 CarPlay 画质/兼容/定位精细开关（30/60fps 帧率、H.265/H.264 编码、日夜模式策略、车顶 GPS 开关与国内 GCJ-02 纠偏）、多台 iPhone 列表与一键切换/防抢连、iAP2 Now Playing 正在播放元数据与切歌控制回传、一键导出脱敏诊断包，以及 CarPlay MFi 认证证书三通道热导入（手机扫码/U 盘/远程浏览器）；完整支持无线 Android Auto 与 5 协议实时指引"
+    "changelog": "重构投屏协议模式切换与独立重启：首页顶部五档标签直接控制后端真实运行协议（自动全部 / 仅 CarPlay / 仅 Android Auto / 仅 EVUI / 仅 CarLife·CarWith），切换为单一模式时实时关闭其余协议的 mDNS 广播、BlueZ RFCOMM 注册与局域网/UDP 发现扫描并自动断开不匹配会话；支持按协议独立一键重启（CarPlay / Android Auto / EVUI / CarLife）而不断开 5 GHz 热点或重启整个服务；延续支持纯净全屏顶栏驾驶 HUD、自定义 DPI 缩放、Dock 位置与投屏内快捷设置悬浮面板"
   }
 }

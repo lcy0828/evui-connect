@@ -76,10 +76,11 @@ pub struct CarLifeFormat {
 impl CarLifeFormat {
     /// Selects a 16-macroblock-aligned 16:9 H.264 encoder resolution safe for Android hardware
     /// `MediaCodec` (`c2.qti.avc.encoder`) in both Baidu CarLife and Xiaomi `com.baidu.carlife.xiaomi`.
-    /// Non-16-aligned widths such as `1180` (`RightSplit`) or `1730` (`SideCluster`) cause Qualcomm
-    /// AVC encoders inside CarLife to fail silently after `VIDEO_READY`.
+    /// Tesla's 1040px-tall projection area (both 1180×1040 split and 1920×1040 fullscreen) looks
+    /// noticeably blurry when fed 720p; always negotiate crisp 1920×1080 unless the target viewport
+    /// itself is genuinely sub-HD (`<= 800px` wide).
     pub const fn for_headunit_viewport(viewport_w: u32, _viewport_h: u32, fps: u32) -> Self {
-        if viewport_w <= 1360 {
+        if viewport_w <= 800 {
             Self { width: 1280, height: 720, fps }
         } else {
             Self { width: 1920, height: 1080, fps }
@@ -278,12 +279,43 @@ pub fn decode_md_peer_name(bytes: &[u8]) -> Option<String> {
     }
 }
 
+/// Encode `MSG_FEATURE_CONFIG_RESPONSE` (`0x00010052`, `CarlifeFeatureConfigList`) so Xiaomi CarWith
+/// and Baidu CarLife receive explicit HD/focus/audio capability flags instead of an empty payload.
+fn encode_feature_config_response() -> Bytes {
+    const ENTRIES: [(&str, u32); 4] = [
+        ("FOCUS_UI", 1),
+        ("CONTENT_ENCRYPTION", 0),
+        ("AUDIO_TRANSMISSION_MODE", 0),
+        ("MEDIA_SAMPLE_RATE", 48_000),
+    ];
+    let mut list = BytesMut::with_capacity(128);
+    // field 1: int32 cnt = ENTRIES.len()
+    put_pb_varint(&mut list, 1 << 3);
+    put_pb_varint(&mut list, ENTRIES.len() as u64);
+    for (key, val) in ENTRIES {
+        let mut entry = BytesMut::with_capacity(32);
+        put_pb_string(&mut entry, 1, key);
+        put_pb_varint(&mut entry, 2 << 3);
+        put_pb_varint(&mut entry, u64::from(val));
+        // field 2: repeated CarlifeFeatureConfig featureConfig
+        put_pb_varint(&mut list, (2 << 3) | 2);
+        put_pb_varint(&mut list, entry.len() as u64);
+        list.put_slice(&entry);
+    }
+    let mut out = BytesMut::with_capacity(8 + list.len());
+    out.put_u16(list.len() as u16);
+    out.put_u16(0);
+    out.put_u32(MSG_FEATURE_CONFIG_RESPONSE);
+    out.put_slice(&list);
+    out.freeze()
+}
+
 /// Generates automatic HU replies for wireless CarLife control packets (`MD_AUTHEN_RESPONSE`,
 /// `FEATURE_CONFIG_REQUEST`, `VIDEO_HEARTBEAT`).
 fn auto_command_reply(msg_type: u32) -> Option<Bytes> {
     match msg_type {
         MSG_MD_AUTHEN_RESPONSE => Some(encode_varint_message(MSG_HU_AUTHEN_RESULT, &[1])),
-        MSG_FEATURE_CONFIG_REQUEST => Some(encode_varint_message(MSG_FEATURE_CONFIG_RESPONSE, &[])),
+        MSG_FEATURE_CONFIG_REQUEST => Some(encode_feature_config_response()),
         MSG_VIDEO_HEARTBEAT => Some(encode_varint_message(MSG_VIDEO_HEARTBEAT, &[])),
         _ => None,
     }
@@ -616,30 +648,36 @@ pub async fn run_wireless_carlife_session_with_cmd(
     };
     let (mut cmd_rd, mut cmd_wr) = cmd_stream.into_split();
 
-    // Connect secondary channels (`:8240..:9440`) concurrently with `:7240` protocol negotiation:
-    // some wireless CarLife / CarWith builds only bind `:8240..:9440` after `:7240` receives `MSG_VERSION`,
-    // while others require all 7 sockets connected before answering `VIDEO_READY`.
+    // Connect critical video (`:8240`) and touch (`:9340`) channels in parallel with `:7240` negotiation.
+    // Spawn audio (`:9240`, `:9241`) and VR/data drain (`:9242`, `:9440`) channels asynchronously so
+    // CarWith / HyperOS builds that delay or omit auxiliary ports never block video startup for 10s.
     let started = Instant::now();
     let sink_for_aux = sink.clone();
-    let connect_secondary = async move {
-        let video_stream = connect_channel_with_retry(phone_ip, PORT_VIDEO, deadline).await?;
-        let touch_stream = connect_channel_with_retry(phone_ip, PORT_TOUCH, deadline).await?;
+    let connect_critical = async move {
+        let (video_stream, touch_stream) = tokio::try_join!(
+            connect_channel_with_retry(phone_ip, PORT_VIDEO, deadline),
+            connect_channel_with_retry(phone_ip, PORT_TOUCH, deadline),
+        )?;
         let mut aux_tasks = tokio::task::JoinSet::new();
         for (port, role) in [
             (PORT_AUDIO_MEDIA, AudioChannelRole::Media),
             (PORT_AUDIO_TTS, AudioChannelRole::NavigationTts),
         ] {
-            let stream = connect_channel_with_retry(phone_ip, port, deadline).await?;
             let sink_a = sink_for_aux.clone();
-            aux_tasks.spawn(pump_carlife_audio_channel(stream, role, sink_a, started));
+            aux_tasks.spawn(async move {
+                if let Ok(stream) = connect_channel_with_retry(phone_ip, port, deadline).await {
+                    pump_carlife_audio_channel(stream, role, sink_a, started).await;
+                }
+            });
         }
         for port in PORTS_DRAIN_ONLY {
-            let mut aux = connect_channel_with_retry(phone_ip, port, deadline).await?;
             aux_tasks.spawn(async move {
-                let mut trash = [0u8; 8192];
-                while let Ok(n) = aux.read(&mut trash).await {
-                    if n == 0 {
-                        break;
+                if let Ok(mut aux) = connect_channel_with_retry(phone_ip, port, deadline).await {
+                    let mut trash = [0u8; 8192];
+                    while let Ok(n) = aux.read(&mut trash).await {
+                        if n == 0 {
+                            break;
+                        }
                     }
                 }
             });
@@ -648,7 +686,7 @@ pub async fn run_wireless_carlife_session_with_cmd(
     };
 
     let ((mut video_stream, mut touch_stream, mut aux_tasks), (format, initial_peer)) = tokio::try_join!(
-        connect_secondary,
+        connect_critical,
         async {
             match tokio::time::timeout(
                 Duration::from_secs(10),
@@ -860,6 +898,10 @@ mod tests {
         assert_eq!(req, CarLifeFormat { width: 1920, height: 1080, fps: 60 });
         assert_eq!(
             CarLifeFormat::for_headunit_viewport(1180, 1040, 60),
+            CarLifeFormat { width: 1920, height: 1080, fps: 60 }
+        );
+        assert_eq!(
+            CarLifeFormat::for_headunit_viewport(800, 480, 60),
             CarLifeFormat { width: 1280, height: 720, fps: 60 }
         );
         let (fmt, peer) = negotiate_carlife_2_0_with_peer(&mut rd, &mut wr, req).await.unwrap();

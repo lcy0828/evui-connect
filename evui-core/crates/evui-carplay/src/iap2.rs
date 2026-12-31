@@ -67,8 +67,7 @@ const HEADER_BYTES: usize = 9;
 const CHECKSUM_BYTES: usize = 1;
 const MARKER_RESEND_MS: u64 = 1000;
 const SYNC_RESEND_MS: u64 = 500;
-const AIRPLAY_RETRY_MS: u64 = 3000;
-const AIRPLAY_RETRY_MAX: u8 = 2;
+const AIRPLAY_RETRY_DELAYS_MS: [u64; 6] = [3000, 3000, 5000, 8000, 12000, 15000];
 
 /// Compute standard iAP2 two's-complement byte checksum (`sum(bytes) + checksum == 0 mod 256`).
 pub fn iap2_checksum(bytes: &[u8]) -> u8 {
@@ -766,7 +765,7 @@ impl WirelessTriggerConfig {
             name: "EVUI Tesla".to_owned(),
             model: "EVUITesla1,1".to_owned(),
             manufacturer: "EVUI".to_owned(),
-            serial: "EVUI-TESLA-01".to_owned(),
+            serial: device_id.clone(),
             firmware: "1.0.0".to_owned(),
             hardware: "1.0.0".to_owned(),
             language: "zh".to_owned(),
@@ -793,6 +792,7 @@ pub enum TriggerStage {
     Authenticated,
     WifiConfigSent,
     StartSessionSent,
+    WaitingPhone,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -968,6 +968,7 @@ where
     let mut start_sent = false;
     let mut start_sent_at_ms = 0u64;
     let mut airplay_retries = 0u8;
+    let mut waiting_notified = false;
     let mut phone_seen = false;
 
     on_stage(TriggerStage::Starting);
@@ -998,13 +999,20 @@ where
             if airplay_connected.load(Ordering::Acquire) {
                 phone_seen = true;
                 tracing::info!(elapsed_ms = t.saturating_sub(start_sent_at_ms), "iPhone connected to AirPlay after 0x4301");
-            } else if t.saturating_sub(start_sent_at_ms) >= AIRPLAY_RETRY_MS && airplay_retries < AIRPLAY_RETRY_MAX {
-                airplay_retries += 1;
-                tracing::info!(attempt = airplay_retries, "iPhone did not dial AirPlay yet; resending 0x5703 + 0x4301");
-                send_wifi_config(&mut link, &cfg, t);
-                send_start_session(&mut link, &cfg, t);
-                start_sent_at_ms = t;
-                continue;
+            } else if let Some(&delay_ms) = AIRPLAY_RETRY_DELAYS_MS.get(usize::from(airplay_retries)) {
+                if t.saturating_sub(start_sent_at_ms) >= delay_ms {
+                    airplay_retries += 1;
+                    tracing::info!(attempt = airplay_retries, "iPhone did not dial AirPlay yet; resending 0x5703 + 0x4301");
+                    send_wifi_config(&mut link, &cfg, t);
+                    send_start_session(&mut link, &cfg, t);
+                    on_stage(TriggerStage::StartSessionSent);
+                    start_sent_at_ms = t;
+                    continue;
+                }
+            } else if !waiting_notified && t.saturating_sub(start_sent_at_ms) >= 6000 {
+                waiting_notified = true;
+                tracing::warn!("iPhone did not dial AirPlay after all iAP2 retries; waiting for user confirmation or 0x4E0D");
+                on_stage(TriggerStage::WaitingPhone);
             }
         }
 
@@ -1075,7 +1083,7 @@ where
                                 return Err("iPhone sent 0xAA04 AuthenticationFailed".to_owned());
                             }
                             MSG_REQUEST_WIFI_CONFIG => {
-                                let (used, limit) = if transport_seen { (post_transport_sends, 2) } else { (wifi_sends, 5) };
+                                let (used, limit) = if transport_seen { (post_transport_sends, 6) } else { (wifi_sends, 10) };
                                 if used < limit {
                                     send_wifi_config(&mut link, &cfg, t);
                                     wifi_sends += 1;
@@ -1084,12 +1092,18 @@ where
                                     } else {
                                         on_stage(TriggerStage::WifiConfigSent);
                                     }
+                                    if start_sent && !airplay_connected.load(Ordering::Acquire) {
+                                        send_start_session(&mut link, &cfg, t);
+                                        start_sent_at_ms = t;
+                                        airplay_retries = 0;
+                                        on_stage(TriggerStage::StartSessionSent);
+                                    }
                                 }
                             }
                             MSG_DEVICE_TRANSPORT_ID => {
                                 tracing::info!("iAP2 rx=0x4e0e DeviceTransportIdentifier");
                                 transport_seen = true;
-                                if post_transport_sends < 2 {
+                                if post_transport_sends < 6 {
                                     send_wifi_config(&mut link, &cfg, t);
                                     post_transport_sends += 1;
                                     wifi_sends += 1;
@@ -1100,11 +1114,21 @@ where
                                 send_start_session(&mut link, &cfg, t);
                                 start_sent = true;
                                 start_sent_at_ms = t;
+                                airplay_retries = 0;
                                 on_stage(TriggerStage::StartSessionSent);
                             }
                             MSG_WIRELESS_CARPLAY_UPDATE => {
                                 let avail = find_param(&params, 0).and_then(|v| v.first().copied());
                                 tracing::info!(available = ?avail, "iAP2 rx=0x4e0d WirelessCarPlayUpdate");
+                                if avail != Some(0) && !airplay_connected.load(Ordering::Acquire) {
+                                    send_wifi_config(&mut link, &cfg, t);
+                                    send_start_session(&mut link, &cfg, t);
+                                    start_sent = true;
+                                    start_sent_at_ms = t;
+                                    airplay_retries = 0;
+                                    waiting_notified = false;
+                                    on_stage(TriggerStage::StartSessionSent);
+                                }
                             }
                             other => {
                                 tracing::debug!(msg = format!("0x{other:04x}"), bytes = body.len(), "iAP2 rx unhandled");
@@ -1207,6 +1231,7 @@ mod tests {
                             send_csm_on_link(&mut phone_link, MSG_START_IDENTIFICATION, &[], 41);
                         }
                         MSG_IDENTIFICATION_INFO => {
+                            assert_eq!(find_param(&params, 3), Some(b"58:55:CA:1A:EE:01\0".as_slice()));
                             send_csm_on_link(&mut phone_link, MSG_IDENTIFICATION_ACCEPTED, &[], 50);
                             send_csm_on_link(&mut phone_link, MSG_REQUEST_WIFI_CONFIG, &[], 51);
                         }
@@ -1233,5 +1258,68 @@ mod tests {
         let _ = stop_tx.send(true);
         let started = acc_task.await.unwrap().unwrap();
         assert!(started);
+    }
+
+    #[tokio::test]
+    async fn wireless_carplay_update_retriggers_wifi_and_start_session() {
+        let sk = SigningKey::from_bytes(&[0x55u8; 32].into()).unwrap();
+        let pk8 = sk.to_pkcs8_der().unwrap();
+        let mfi = Arc::new(SoftwareP256Mfi::from_bytes(pk8.as_bytes(), b"FAKE-MFI-CERT").unwrap());
+
+        let (acc_io, mut phone_io) = tokio::io::duplex(16 * 1024);
+        let cfg = WirelessTriggerConfig::for_evui_tesla(
+            "AA:BB:CC:DD:EE:FF".into(),
+            "EVUI-TEST".into(),
+            "1234567890".into(),
+            149,
+            Ipv4Addr::new(192, 168, 49, 1),
+            7000,
+            "58:55:CA:1A:EE:01".into(),
+            "ab".repeat(32),
+            mfi,
+        );
+        let connected = Arc::new(AtomicBool::new(false));
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let acc_task = tokio::spawn(async move {
+            run_wireless_carplay_trigger(acc_io, cfg, connected, stop_rx, |_| {}).await
+        });
+
+        let mut marker = [0u8; 6];
+        phone_io.read_exact(&mut marker).await.unwrap();
+        phone_io.write_all(&IAP2_DETECT_MARKER).await.unwrap();
+
+        let mut phone_link = LinkEngine::new();
+        phone_link.start(0);
+        let _ = phone_link.take_output();
+        phone_link.feed(&IAP2_DETECT_MARKER, 1);
+
+        let mut phone_framer = CsmFramer::default();
+        let mut buf = [0u8; 4096];
+        let mut sent_update = false;
+        let mut got_start = false;
+        while !got_start {
+            let out = phone_link.take_output();
+            if !out.is_empty() {
+                phone_io.write_all(&out).await.unwrap();
+            }
+            let n = phone_io.read(&mut buf).await.unwrap();
+            assert!(n > 0);
+            phone_link.feed(&buf[..n], 10);
+            if !sent_update && phone_link.is_ready() {
+                sent_update = true;
+                let upd = Params::new().u8(0, 1).encode();
+                send_csm_on_link(&mut phone_link, MSG_WIRELESS_CARPLAY_UPDATE, &upd, 20);
+            }
+            while let Some(ctrl) = phone_link.next_control() {
+                phone_framer.feed(&ctrl);
+                while let Some((msg_id, _)) = phone_framer.next_message() {
+                    if msg_id == MSG_START_WIRELESS_CARPLAY {
+                        got_start = true;
+                    }
+                }
+            }
+        }
+        let _ = stop_tx.send(true);
+        assert!(acc_task.await.unwrap().unwrap());
     }
 }

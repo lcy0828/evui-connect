@@ -538,6 +538,66 @@
     background: color-mix(in srgb, var(--evui-warning) 8%, var(--well));
     color: var(--evui-text);
   }
+  .notice-bar.ok {
+    border-color: color-mix(in srgb, var(--evui-success) 38%, var(--line));
+    background: color-mix(in srgb, var(--evui-success) 9%, var(--well));
+    color: var(--evui-text);
+  }
+  .head-acts {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .btn-ico {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  /* Auto-mode 4-protocol overview grid */
+  .auto-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  .auto-card {
+    padding: 13px 14px;
+    border-radius: var(--r-well);
+    background: var(--well);
+    border: 1px solid var(--line);
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    gap: 10px;
+    min-width: 0;
+  }
+  .auto-card-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .auto-card-title {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 14.5px;
+    font-weight: 700;
+    color: var(--evui-text);
+    min-width: 0;
+  }
+  .auto-card-desc {
+    font-size: 12.5px;
+    color: var(--evui-muted);
+    line-height: 1.48;
+  }
+  .auto-card-acts {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    flex-wrap: wrap;
+  }
 
   /* Remembered Device Strip */
   .device-strip {
@@ -1272,6 +1332,7 @@
     .shell { padding: 14px 16px 22px; }
     .cockpit { grid-template-columns: 1fr; }
     .guide-body { grid-template-columns: 1fr; }
+    .auto-grid { grid-template-columns: 1fr; }
     .progress-rail, .session-meta { grid-template-columns: 1fr; }
     .mfi-files, .mfi-qr-box { grid-template-columns: 1fr; }
     .mfi-qr-box .qr-frame { justify-self: center; }
@@ -1318,34 +1379,28 @@
 const $ = (id) => document.getElementById(id);
 
 const PROTO_ICONS = {
+  auto: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="13.5" width="7" height="7" rx="1.8"/></svg>`,
   carplay: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="4" width="19" height="14" rx="3"/><polygon points="10 8.5 15.5 11 10 13.5 10 8.5" fill="currentColor" stroke="none"/><line x1="8" y1="21" x2="16" y2="21"/></svg>`,
   android_auto: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><polygon points="12 3.5 20 19.5 12 16 4 19.5 12 3.5"/></svg>`,
-  carwith: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><rect x="3.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="13.5" y="3.5" width="7" height="7" rx="1.8"/><rect x="3.5" y="13.5" width="7" height="7" rx="1.8"/><circle cx="17" cy="17" r="3.4"/></svg>`,
   evui: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M2 16.5A5.5 5.5 0 0 1 7.5 22"/><path d="M2 12a10 10 0 0 1 10 10"/><path d="M2 7.5V6a2 2 0 0 1 2-2h16a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-4"/><circle cx="3" cy="21" r="1" fill="currentColor" stroke="none"/></svg>`,
   carlife: `<svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M10 13a5 5 0 0 0 7.07 0l2.12-2.12a5 5 0 0 0-7.07-7.07L10.7 5.2"/><path d="M14 11a5 5 0 0 0-7.07 0l-2.12 2.12a5 5 0 0 0 7.07 7.07l1.4-1.4"/></svg>`,
 };
 
 const INFO_ICON = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="9.5"/><line x1="12" y1="10.5" x2="12" y2="16.5"/><circle cx="12" cy="7.5" r=".8" fill="currentColor"/></svg>`;
+const RESTART_ICON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12a9 9 0 1 1-2.64-6.36"/><polyline points="21 3 21 9 15 9"/></svg>`;
 
-const GUIDE_TABS = [
-  { id: 'carplay', name: 'CarPlay', sub: 'iPhone 无线' },
-  { id: 'android_auto', name: 'Android Auto', sub: '安卓无线' },
-  { id: 'carwith', name: '小米 CarWith', sub: '小米 / 红米' },
-  { id: 'evui', name: 'EVUI 投屏', sub: '安卓全能' },
-  { id: 'carlife', name: 'CarLife', sub: '百度 / O / V' },
+const MODE_TABS = [
+  { id: 'auto', name: '自动全部', sub: '多协议兼容', short: '自动多协议' },
+  { id: 'carplay', name: 'CarPlay', sub: '仅 iPhone', short: '仅 CarPlay' },
+  { id: 'android_auto', name: 'Android Auto', sub: '仅安卓 AA', short: '仅 Android Auto' },
+  { id: 'evui', name: 'EVUI 投屏', sub: '安卓·含 CarWith', short: '仅 EVUI 投屏' },
+  { id: 'carlife', name: 'CarLife / CarWith', sub: '系统车联·O/V/米', short: '仅 CarLife / CarWith' },
 ];
 const STYLES = [
   { id: 'hyperos', label: '轻盈双栏' },
   { id: 'oem', label: '极简双栏' },
   { id: 'studio', label: '宽屏底栏' },
   { id: 'tactile', label: '经典仪表' },
-];
-const MODES = [
-  { id: 'auto', label: '自动识别' },
-  { id: 'carplay', label: '仅 CarPlay' },
-  { id: 'android_auto', label: '仅 Android Auto' },
-  { id: 'evui', label: '仅 EVUI' },
-  { id: 'carlife', label: '仅 CarLife / CarWith' },
 ];
 const PROTO_NAMES = {
   carplay: '无线 CarPlay',
@@ -1370,14 +1425,14 @@ let actionRegistry = new Map();
 let actionSeq = 0;
 
 let localStyle = readStore('evui.connect.ui_style');
-let activeGuide = readStore('evui.connect.guide_tab') || '';
-let userPickedGuide = Boolean(activeGuide);
-let carwithVia = readStore('evui.connect.carwith_via') || 'evui';
 
 let optimisticStyle = null;
 let optimisticStyleUntil = 0;
 let optimisticMode = null;
 let optimisticModeUntil = 0;
+let localProtoNotice = '';
+let localProtoNoticeUntil = 0;
+let dismissedNoticeMs = 0;
 
 let mfiDraftKey = null;
 let mfiDraftCert = null;
@@ -1627,7 +1682,8 @@ function deriveModel(payload) {
   if (optimisticMode && (optimisticMode === serverMode || Date.now() > optimisticModeUntil)) {
     optimisticMode = null;
   }
-  const mode = optimisticMode || serverMode;
+  const rawMode = optimisticMode || serverMode;
+  const mode = MODE_TABS.some((t) => t.id === rawMode) ? rawMode : 'auto';
 
   const hsState = hotspot.state || 'off';
   const hsReady = hsState === 'ready';
@@ -1648,23 +1704,12 @@ function deriveModel(payload) {
   const isSession = !running || s.state === 'error' || isPlaying || isHandshaking || isFailed;
   const minutes = page.since_ms ? Math.floor((Date.now() - page.since_ms) / 60000) : 0;
 
-  if (!userPickedGuide) {
-    if (mode === 'carplay') activeGuide = 'carplay';
-    else if (mode === 'android_auto') activeGuide = 'android_auto';
-    else if (mode === 'evui') activeGuide = 'evui';
-    else if (mode === 'carlife') activeGuide = 'carwith';
-    else if (devices.some((d) => d.present && d.protocol === 'carlife')) activeGuide = 'carwith';
-    else if (devices.some((d) => d.present && d.protocol === 'evui')) activeGuide = 'evui';
-    else if (aa && aa.connected_phone) activeGuide = 'android_auto';
-    else activeGuide = 'carplay';
-  }
-  if (!GUIDE_TABS.some((t) => t.id === activeGuide)) activeGuide = 'carplay';
-
   // Top status lead line
   let dotCls = '';
   let leadHtml = '';
   const aaTriggering = aa && ['aa_starting', 'aa_wifi_requested', 'aa_wifi_sent', 'aa_start_accepted', 'aa_wifi_connected'].includes(aa.stage);
-  const cpTriggering = cp && ['iap2_starting', 'iap2_identified', 'iap2_authenticated', 'wifi_sent', 'carplay_started'].includes(cp.stage);
+  const cpTriggering = cp && ['iap2_starting', 'iap2_identified', 'iap2_authenticated', 'wifi_sent', 'carplay_started', 'carplay_waiting_phone'].includes(cp.stage);
+  const modeMeta = MODE_TABS.find((t) => t.id === mode) || MODE_TABS[0];
 
   if (!running) {
     dotCls = s.state === 'unsupported' ? 'bad' : '';
@@ -1707,13 +1752,15 @@ function deriveModel(payload) {
     const presentDev = devices.find((d) => d.present);
     leadHtml = presentDev
       ? `<b>已发现 ${esc(presentDev.name)}</b> · ${presentDev.casting_enabled ? '可以连接' : '等待手机开始投屏'}`
-      : `<b>手机已连入热点</b> · 请在手机上发起投屏`;
+      : `<b>${esc(modeMeta.short)}</b> · 手机已连入热点，等待发起投屏`;
   } else if (hsReady) {
     dotCls = 'ok';
-    leadHtml = `<b>EVUI 投屏</b> · 等待手机接入`;
+    leadHtml = mode === 'auto'
+      ? `<b>自动多协议</b> · 4 协议同时待命，等待手机接入`
+      : `<b>${esc(modeMeta.short)}</b> · 其余协议已暂停，等待接入`;
   } else {
     dotCls = 'warn';
-    leadHtml = `<b>EVUI 投屏</b> · 请先开启 5 GHz 热点`;
+    leadHtml = `<b>${esc(modeMeta.short)}</b> · 请先开启 5 GHz 热点`;
   }
 
   return {
@@ -1752,31 +1799,92 @@ function deriveModel(payload) {
     nowPlaying: (running && s.now_playing && s.now_playing.active) ? s.now_playing : null,
     diagExportedMs: s.diagnostics_exported_ms || null,
     diagError: s.diagnostics_error || '',
+    protocolNotice: s.protocol_notice || '',
+    protocolNoticeMs: s.protocol_notice_ms || 0,
     errorReport: s.error_report || null,
     dotCls,
     leadHtml,
   };
 }
 
-function modeConflictFor(guideId, mode) {
-  if (mode === 'auto') return null;
-  if (guideId === 'carplay' && mode !== 'carplay') return '当前已锁定其他协议，暂不接收 CarPlay';
-  if (guideId === 'android_auto' && mode !== 'android_auto') return '当前已锁定其他协议，暂不接收 Android Auto';
-  if (guideId === 'evui' && mode !== 'evui') return '当前已锁定其他协议，暂不接收 EVUI 投屏';
-  if (guideId === 'carlife' && mode !== 'carlife') return '当前已锁定其他协议，暂不接收 CarLife';
-  if (guideId === 'carwith') {
-    if (carwithVia === 'evui' && mode !== 'evui') return 'EVUI 方式需要允许接收 EVUI 协议';
-    if (carwithVia === 'system' && mode !== 'carlife') return '系统无线 CarWith 需要允许接收 CarLife 协议';
+function switchProjectionMode(modeId) {
+  if (busy) return;
+  optimisticMode = modeId;
+  optimisticModeUntil = Date.now() + 4500;
+  localProtoNotice = '';
+  localProtoNoticeUntil = 0;
+  shownKey = '';
+  if (lastPayload) show(lastPayload);
+  send({ do: 'set_projection_mode', phone: modeId });
+}
+
+function restartProtocol(protoId) {
+  if (busy) return;
+  const label = PROTO_NAMES[protoId] || protoId;
+  localProtoNotice = `正在重启 ${label} 服务…`;
+  localProtoNoticeUntil = Date.now() + 6000;
+  dismissedNoticeMs = 0;
+  shownKey = '';
+  if (lastPayload) show(lastPayload);
+  send({ do: 'restart_protocol', phone: protoId });
+}
+
+function currentProtocolNotice(m) {
+  if (
+    m.protocolNotice &&
+    m.protocolNoticeMs &&
+    m.protocolNoticeMs !== dismissedNoticeMs &&
+    Math.abs(Date.now() - m.protocolNoticeMs) < 18000
+  ) {
+    return { text: m.protocolNotice, ms: m.protocolNoticeMs, pending: false };
+  }
+  if (localProtoNotice && Date.now() < localProtoNoticeUntil) {
+    return { text: localProtoNotice, ms: 0, pending: true };
   }
   return null;
 }
 
+function renderProtocolNoticeBar(m) {
+  const n = currentProtocolNotice(m);
+  if (!n) return '';
+  const dismissAct = regCustom(() => {
+    if (n.ms) dismissedNoticeMs = n.ms;
+    localProtoNotice = '';
+    localProtoNoticeUntil = 0;
+    shownKey = '';
+    if (lastPayload) show(lastPayload);
+  });
+  return `
+    <div class="notice-bar ${n.pending ? '' : 'ok'}">
+      <span>${esc(n.text)}</span>
+      <button type="button" data-act="${dismissAct}" class="btn sm">知道了</button>
+    </div>`;
+}
+
+function regRestartBtn(protoId, label, extraCls = 'sm', confirmText = null) {
+  const key = `restart:${protoId}`;
+  const sure = Boolean(confirmText && askingKey === key);
+  const id = `a_${++actionSeq}`;
+  actionRegistry.set(id, {
+    key,
+    confirm: confirmText,
+    sure,
+    onClick: () => restartProtocol(protoId),
+  });
+  const cls = sure ? 'sure' : '';
+  return `<button type="button" data-act="${id}" class="btn ${cls} ${extraCls} btn-ico" ${busy ? 'disabled' : ''}>${RESTART_ICON}<span>${esc(sure ? confirmText : label)}</span></button>`;
+}
+
 function tabDotClass(tabId, m) {
   const { hsReady, cp, aa, devices, hsJoined, mode } = m;
-  if (modeConflictFor(tabId, mode)) return 'warn';
+  if (tabId === 'auto') {
+    if (mode !== 'auto') return '';
+    return hsReady ? 'ok' : 'warn';
+  }
+  if (mode !== 'auto' && mode !== tabId) return '';
   if (tabId === 'carplay') {
     if (cp && cp.ready) return 'ok';
-    if (!hsReady || (cp && !cp.bluez_ready)) return 'warn';
+    if (!hsReady || (cp && (!cp.bluez_ready || !cp.mfi_ready))) return 'warn';
     return '';
   }
   if (tabId === 'android_auto') {
@@ -1788,8 +1896,8 @@ function tabDotClass(tabId, m) {
     if (devices.some((d) => d.present && d.protocol === 'evui')) return 'ok';
     return hsReady ? 'ok' : 'warn';
   }
-  if (tabId === 'carwith' || tabId === 'carlife') {
-    if (devices.some((d) => d.present && (d.protocol === 'carlife' || (tabId === 'carwith' && d.protocol === 'evui')))) return 'ok';
+  if (tabId === 'carlife') {
+    if (devices.some((d) => d.present && d.protocol === 'carlife')) return 'ok';
     return hsReady || hsJoined ? 'ok' : 'warn';
   }
   return '';
@@ -1920,21 +2028,8 @@ function buildBluezStep(m, requireMfi, s1Done) {
 }
 
 function buildGuideContent(m) {
-  const { hotspot, hsReady, hsJoined, cp, aa, devices, mode } = m;
-  const conflict = modeConflictFor(activeGuide, mode);
-  const conflictBar = conflict ? `
-    <div class="notice-bar warn">
-      <span>${esc(conflict)}</span>
-      ${regBtn({ label: '切换为自动识别', variant: 'primary', request: { do: 'set_projection_mode', phone: 'auto' } }, 'sm')}
-    </div>` : '';
-
-  let headTitle = '';
-  let headReady = { cls: '', text: '' };
-  let headRight = '';
-  let steps = [];
-  let companionHtml = '';
-  let footHtml = '';
-  let deviceListHtml = '';
+  const { hotspot, hsReady, hsJoined, cp, aa, devices, mode, canToggleHs } = m;
+  const noticeBar = renderProtocolNoticeBar(m);
 
   const presentEvui = devices.filter((d) => d.present && d.protocol === 'evui');
   const presentCarLife = devices.filter((d) => d.present && d.protocol === 'carlife');
@@ -1962,17 +2057,137 @@ function buildGuideContent(m) {
       </aside>`;
   };
 
-  if (activeGuide === 'carplay') {
+  if (mode === 'auto') {
+    const hsBanner = !hsReady ? `
+      <div class="notice-bar warn">
+        <span>${m.hsState === 'starting' ? '车机 5 GHz 热点正在启动中，请稍候…' : '开启车机 5 GHz 热点后，四个投屏协议即可同时接收手机接入'}</span>
+        ${canToggleHs && m.hsState === 'off'
+          ? regBtn({ label: '开启 5 GHz 热点', variant: 'primary', request: { do: 'set_hotspot_enabled', phone: 'on' } }, 'sm')
+          : ''}
+      </div>` : '';
+
+    const cpReady = Boolean(cp && cp.ready);
+    const cpBadge = !hsReady ? { cls: 'warn', text: '待开热点' }
+      : (cp && !cp.bluez_ready) ? { cls: 'warn', text: '待启蓝牙' }
+      : (cp && !cp.mfi_ready) ? { cls: 'warn', text: '缺少证书' }
+      : cpReady ? { cls: 'ok', text: '待命' }
+      : { cls: '', text: '检查中' };
+    const cpDesc = !hsReady
+      ? '需先开启车机 5 GHz 热点'
+      : (cp && !cp.bluez_ready)
+      ? '启用兼容蓝牙栈后，iPhone 连原车蓝牙自动拉起'
+      : (cp && !cp.mfi_ready)
+      ? '未检测到车载 MFi 芯片，可扫码或 U 盘导入证书'
+      : (cp && cp.connected_phone)
+      ? `蓝牙已连「${cp.connected_phone}」，等待拉起无线 CarPlay`
+      : 'iPhone 连车机蓝牙自动弹出，无需扫码或开手机热点';
+
+    const aaReady = Boolean(aa && aa.ready);
+    const aaBadge = !hsReady ? { cls: 'warn', text: '待开热点' }
+      : (aa && !aa.bluez_ready) ? { cls: 'warn', text: '待启蓝牙' }
+      : aaReady ? { cls: 'ok', text: '待命' }
+      : { cls: '', text: '检查中' };
+    const aaDesc = !hsReady
+      ? '需先开启车机 5 GHz 热点'
+      : (aa && !aa.bluez_ready)
+      ? '启用兼容蓝牙栈即可支持（无需 MFi 芯片）'
+      : (aa && aa.connected_phone)
+      ? `蓝牙已连「${aa.connected_phone}」，等待拉起无线 Android Auto`
+      : `Pixel / 三星 / 国际版安卓连蓝牙自动拉起（监听 :${(aa && aa.tcp_port) || 7019}）`;
+
+    const readyEvui = presentEvui.filter((d) => d.casting_enabled);
+    const evuiBadge = !hsReady ? { cls: 'warn', text: '待开热点' }
+      : readyEvui.length ? { cls: 'ok', text: '可连接' }
+      : presentEvui.length ? { cls: 'ok', text: '已发现手机' }
+      : { cls: 'ok', text: '扫描中' };
+    const evuiDesc = readyEvui.length
+      ? `已发现 ${readyEvui[0].name}，点击即可 60fps 投屏`
+      : presentEvui.length
+      ? `已发现「${presentEvui[0].name}」，请在手机 EVUI 点开始投屏`
+      : '手机连热点后打开 EVUI App（普通投屏或小米 CarWith 模式）';
+
+    const readyCarLife = presentCarLife.filter((d) => d.casting_enabled);
+    const clBadge = !hsReady ? { cls: 'warn', text: '待开热点' }
+      : presentCarLife.length ? { cls: 'ok', text: '已发现设备' }
+      : { cls: 'ok', text: '监听中' };
+    const clDesc = presentCarLife.length
+      ? `已发现 ${presentCarLife[0].name}，正在建立无线通道`
+      : '支持小米系统无线 CarWith、OPPO Car+、vivo Jovi 与百度 CarLife';
+
+    const makeCard = (id, title, badge, desc, extraBtns = []) => {
+      const onlyAct = regCustom(() => switchProjectionMode(id));
+      return `
+        <div class="auto-card">
+          <div>
+            <div class="auto-card-top">
+              <span class="auto-card-title"><span class="proto-ico">${PROTO_ICONS[id] || ''}</span><span>${esc(title)}</span></span>
+              <span class="ready-pill ${badge.cls}">${esc(badge.text)}</span>
+            </div>
+            <div class="auto-card-desc" style="margin-top:6px">${esc(desc)}</div>
+          </div>
+          <div class="auto-card-acts">
+            ${extraBtns.join('')}
+            <button type="button" data-act="${onlyAct}" class="btn sm" ${busy ? 'disabled' : ''}>切到单项</button>
+            ${regRestartBtn(id, '重启')}
+          </div>
+        </div>`;
+    };
+
+    const cpExtra = [];
+    if (cp && cp.bluez_ready && !cp.mfi_ready) {
+      cpExtra.push(regBtn({ label: '导入证书', variant: 'primary', onClick: openMfiQrUpload }, 'sm'));
+    } else if (cp && !cp.bluez_ready && cp.can_switch_bluez) {
+      cpExtra.push(regBtn({ label: '启用蓝牙栈', variant: 'primary', confirm: '确认切换', request: { do: 'enable_carplay_bt' } }, 'sm'));
+    }
+    const evuiExtra = readyEvui.length
+      ? [regBtn({ label: '立即连接', variant: 'primary', request: { do: 'connect', phone: readyEvui[0].device_id } }, 'sm')]
+      : [];
+    const clExtra = readyCarLife.length
+      ? [regBtn({ label: '立即连接', variant: 'primary', request: { do: 'connect', phone: readyCarLife[0].device_id } }, 'sm')]
+      : [];
+
+    const companionHtml = wifiQrCompanion();
+    return `
+      ${noticeBar}
+      ${hsBanner}
+      <div class="guide-head">
+        <div class="guide-head-left">
+          <h2>自动多协议</h2>
+          <span class="ready-pill ${hsReady ? 'ok' : 'warn'}">${hsReady ? '4 协议同时待命' : '等待热点'}</span>
+        </div>
+        <span class="mfi-chip">点击上方标签可锁定单一协议</span>
+      </div>
+      <div class="guide-body ${companionHtml ? '' : 'single'}">
+        <div class="auto-grid">
+          ${makeCard('carplay', '无线 CarPlay', cpBadge, cpDesc, cpExtra)}
+          ${makeCard('android_auto', 'Android Auto', aaBadge, aaDesc)}
+          ${makeCard('evui', 'EVUI 投屏', evuiBadge, evuiDesc, evuiExtra)}
+          ${makeCard('carlife', 'CarLife / CarWith', clBadge, clDesc, clExtra)}
+        </div>
+        ${companionHtml}
+      </div>
+      <div class="footnote">${INFO_ICON}<span>多台手机在车上防抢连，或希望降低后台广播与扫描干扰时，直接点上方对应协议标签即可切换为单协议模式；遇到单个协议异常可随时点「重启」，不会断开车机热点。</span></div>`;
+  }
+
+  let headTitle = '';
+  let headReady = { cls: '', text: '' };
+  let headRight = '';
+  let steps = [];
+  let companionHtml = '';
+  let footHtml = '';
+  let deviceListHtml = '';
+
+  if (mode === 'carplay') {
     headTitle = '无线 CarPlay';
     const s1 = buildHotspotStep(m, false);
     const s2 = buildBluezStep(m, true, s1.status === 'done');
-    const prereqReady = s1.status === 'done' && s2.status === 'done' && !conflict;
-    if (!prereqReady && !conflict) {
-      headReady = {
-        cls: 'warn',
-        text: s1.status !== 'done' ? '待开热点' : (cp && cp.bluez_ready && !cp.mfi_ready ? '缺少证书' : '待启用蓝牙'),
-      };
-    }
+    const prereqReady = s1.status === 'done' && s2.status === 'done';
+    headReady = prereqReady
+      ? { cls: 'ok', text: '仅 CarPlay 运行中' }
+      : {
+          cls: 'warn',
+          text: s1.status !== 'done' ? '待开热点' : (cp && cp.bluez_ready && !cp.mfi_ready ? '缺少证书' : '待启用蓝牙'),
+        };
 
     const cpFps = (cp && cp.fps) || 60;
     const cpCodec = (cp && cp.hevc === false) ? 'H.264' : 'H.265';
@@ -1985,9 +2200,13 @@ function buildGuideContent(m) {
       shownKey = '';
       if (lastPayload) show(lastPayload);
     });
-    headRight = `<button type="button" data-act="${openCpTuneAct}" class="mode-chip evui-num" title="调整 CarPlay 画质与定位">${cpFps} fps · ${cpCodec} · ${esc(cpGpsLabel)}</button>`;
+    headRight = `
+      <div class="head-acts">
+        <button type="button" data-act="${openCpTuneAct}" class="mode-chip evui-num" title="调整 CarPlay 画质与定位">${cpFps} fps · ${cpCodec} · ${esc(cpGpsLabel)}</button>
+        ${regRestartBtn('carplay', '重启 CarPlay')}
+      </div>`;
 
-    const iapActive = cp && ['iap2_starting', 'iap2_identified', 'iap2_authenticated', 'wifi_sent', 'carplay_started'].includes(cp.stage);
+    const iapActive = cp && ['iap2_starting', 'iap2_identified', 'iap2_authenticated', 'wifi_sent', 'carplay_started', 'carplay_waiting_phone'].includes(cp.stage);
     let s3;
     if (iapActive) {
       const stageMap = {
@@ -1996,12 +2215,21 @@ function buildGuideContent(m) {
         iap2_authenticated: '认证通过',
         wifi_sent: '已发热点',
         carplay_started: '等待画面',
+        carplay_waiting_phone: '等待手机确认',
       };
+      const allowRetry = cp.stage === 'carplay_started' || cp.stage === 'carplay_waiting_phone';
       s3 = {
         status: 'now',
-        title: cp.connected_phone ? `正在拉起 ${cp.connected_phone}` : '正在拉起无线 CarPlay',
+        title: cp.stage === 'carplay_waiting_phone'
+          ? (cp.connected_phone ? `等待 ${cp.connected_phone} 确认` : '等待 iPhone 确认 CarPlay')
+          : (cp.connected_phone ? `正在拉起 ${cp.connected_phone}` : '正在拉起无线 CarPlay'),
         badge: stageMap[cp.stage] || '连接中',
-        desc: `${cp.detail || '正在协商无线通道'}，请保持 iPhone 解锁`,
+        desc: cp.stage === 'carplay_waiting_phone'
+          ? (cp.detail || '请在 iPhone「设置 → 通用 → CarPlay 车载」点一下 EVUI Tesla 或点击下方重新拉起')
+          : `${cp.detail || '正在协商无线通道'}，请保持 iPhone 解锁`,
+        buttons: allowRetry
+          ? [{ label: '重新拉起', variant: cp.stage === 'carplay_waiting_phone' ? 'primary' : '', request: { do: 'reconnect_carplay' } }]
+          : [],
       };
     } else if (cp && cp.held_back && prereqReady) {
       s3 = {
@@ -2056,16 +2284,20 @@ function buildGuideContent(m) {
           <button type="button" data-act="${manageAct}" class="iphone-pill manage">管理 ›</button>
         </div>`;
     }
-  } else if (activeGuide === 'android_auto') {
+  } else if (mode === 'android_auto') {
     headTitle = '无线 Android Auto';
     const s1 = buildHotspotStep(m, false);
     const s2 = buildBluezStep(m, false, s1.status === 'done');
-    const prereqReady = s1.status === 'done' && s2.status === 'done' && !conflict;
-    if (!prereqReady && !conflict) {
-      headReady = { cls: 'warn', text: s1.status !== 'done' ? '待开热点' : '待启用蓝牙' };
-    }
+    const prereqReady = s1.status === 'done' && s2.status === 'done';
+    headReady = prereqReady
+      ? { cls: 'ok', text: '仅 Android Auto 运行中' }
+      : { cls: 'warn', text: s1.status !== 'done' ? '待开热点' : '待启用蓝牙' };
     const aaPort = (aa && aa.tcp_port) || 7019;
-    headRight = `<span class="mfi-chip evui-num">监听 :${aaPort}</span>`;
+    headRight = `
+      <div class="head-acts">
+        <span class="mfi-chip evui-num">监听 :${aaPort}</span>
+        ${regRestartBtn('android_auto', '重启 AA')}
+      </div>`;
 
     const aaActive = aa && ['aa_starting', 'aa_wifi_requested', 'aa_wifi_sent', 'aa_start_accepted', 'aa_wifi_connected'].includes(aa.stage);
     let s3;
@@ -2113,95 +2345,15 @@ function buildGuideContent(m) {
     }
     steps = [s1, s2, s3];
     footHtml = `<div class="footnote">${INFO_ICON}<span>支持 Pixel、三星、国际版安卓等自带 GMS 的手机；也可在手机连入热点后通过 Android Auto 开发者模式直连 <b class="evui-num">192.168.49.1:${aaPort}</b>。</span></div>`;
-  } else if (activeGuide === 'carwith') {
-    headTitle = '小米 CarWith';
-    const pickEvuiVia = regCustom(() => { carwithVia = 'evui'; writeStore('evui.connect.carwith_via', 'evui'); shownKey = ''; if (lastPayload) show(lastPayload); });
-    const pickSysVia = regCustom(() => { carwithVia = 'system'; writeStore('evui.connect.carwith_via', 'system'); shownKey = ''; if (lastPayload) show(lastPayload); });
-    headRight = `
-      <div class="sub-seg" role="group" aria-label="CarWith 连接方式">
-        <button type="button" data-act="${pickEvuiVia}" aria-pressed="${carwithVia === 'evui'}">EVUI 手机端（推荐）</button>
-        <button type="button" data-act="${pickSysVia}" aria-pressed="${carwithVia === 'system'}">系统无线 CarWith</button>
-      </div>`;
-
-    const s1 = buildHotspotStep(m, carwithVia === 'evui');
-    headReady = s1.status !== 'done'
-      ? { cls: 'warn', text: '待开热点' }
-      : (hsJoined ? { cls: 'ok', text: '手机已入网' } : { cls: '', text: '' });
-    const readyEvuiList = presentEvui.filter((d) => d.casting_enabled);
-
-    if (carwithVia === 'evui') {
-      const s2Done = hsJoined || presentEvui.length > 0;
-      const s2 = {
-        status: s2Done ? 'done' : (s1.status === 'done' ? 'now' : 'todo'),
-        title: presentEvui.length ? `已发现 ${presentEvui.map((d) => d.name).join('、')}` : '手机连入车机 5 GHz 热点',
-        badge: s2Done ? '已连入' : (s1.status === 'done' ? '扫码连接' : '等待前序'),
-        desc: s2Done ? '' : '手机扫右侧二维码加入热点（仅用于投屏，不影响手机 5G）',
-      };
-      let s3;
-      if (readyEvuiList.length) {
-        s3 = {
-          status: 'now',
-          title: readyEvuiList.length === 1 ? `${readyEvuiList[0].name} 已就绪` : `发现 ${readyEvuiList.length} 台可投屏手机`,
-          badge: '可连接',
-          desc: '点击立即开始 60fps 投屏',
-          buttons: readyEvuiList.map((d, i) => ({
-            label: readyEvuiList.length === 1 ? '立即连接' : `连接 ${d.name}`,
-            variant: i === 0 ? 'primary' : '',
-            request: { do: 'connect', phone: d.device_id },
-          })),
-        };
-      } else if (presentEvui.length) {
-        s3 = {
-          status: 'now',
-          title: `在「${presentEvui[0].name}」点开始投屏`,
-          badge: '等待手机',
-          desc: '打开手机 EVUI App → 选择「CarWith」模式 → 点「开始投屏」',
-        };
-      } else {
-        s3 = {
-          status: s2Done ? 'now' : 'todo',
-          title: '打开手机 EVUI 选择 CarWith',
-          badge: s2Done ? '下一步' : '等待前序',
-          desc: '在 EVUI App 内切到「CarWith」点「开始投屏」，流畅且不被百度 CarLife 抢占',
-        };
-      }
-      steps = [s1, s2, s3];
-    } else {
-      const s2Done = hsJoined || presentCarLife.length > 0;
-      const s2 = {
-        status: s2Done ? 'done' : (s1.status === 'done' ? 'now' : 'todo'),
-        title: '小米手机连入车机 5 GHz 热点',
-        badge: s2Done ? '已连入' : (s1.status === 'done' ? '扫码连接' : '等待前序'),
-        desc: s2Done ? '' : '用小米手机扫右侧二维码连入热点',
-      };
-      const s3 = presentCarLife.length
-        ? {
-            status: 'now',
-            title: '已发现 CarWith / CarLife 信号',
-            badge: '握手中',
-            desc: '正在自动建立无线通道，请在手机确认连接',
-            buttons: presentCarLife[0].casting_enabled
-              ? [{ label: '立即连接', variant: 'primary', request: { do: 'connect', phone: presentCarLife[0].device_id } }]
-              : [],
-          }
-        : {
-            status: s2Done ? 'now' : 'todo',
-            title: '从小米系统设置发起 CarWith',
-            badge: s2Done ? '下一步' : '等待前序',
-            desc: '打开手机「设置 → 更多连接 → CarWith → 连接汽车 → CarLife 连接」',
-          };
-      steps = [s1, s2, s3];
-      footHtml = `<div class="footnote">${INFO_ICON}<span>若手机装有独立版「百度 CarLife」App，会抢占端口导致黑屏或不跳转 CarWith；请先彻底关闭或卸载，或改用「EVUI 手机端」方式。</span></div>`;
-    }
-    companionHtml = wifiQrCompanion();
-  } else if (activeGuide === 'evui') {
-    headTitle = 'EVUI 投屏';
+  } else if (mode === 'evui') {
+    headTitle = 'EVUI 投屏（含小米 CarWith）';
     const s1 = buildHotspotStep(m, true);
     const s2Done = hsJoined || presentEvui.length > 0;
     const readyEvuiList = presentEvui.filter((d) => d.casting_enabled);
     headReady = s1.status !== 'done'
       ? { cls: 'warn', text: '待开热点' }
-      : (presentEvui.length ? { cls: 'ok', text: '已发现手机' } : (hsJoined ? { cls: 'ok', text: '手机已入网' } : { cls: '', text: '' }));
+      : (presentEvui.length ? { cls: 'ok', text: '已发现手机' } : (hsJoined ? { cls: 'ok', text: '手机已入网' } : { cls: 'ok', text: '仅 EVUI 扫描中' }));
+    headRight = `<div class="head-acts">${regRestartBtn('evui', '重启 EVUI')}</div>`;
 
     const s2 = {
       status: s2Done ? 'done' : (s1.status === 'done' ? 'now' : 'todo'),
@@ -2215,7 +2367,7 @@ function buildGuideContent(m) {
         status: 'now',
         title: readyEvuiList.length === 1 ? `${readyEvuiList[0].name} 可以投屏` : `发现 ${readyEvuiList.length} 台可投屏手机`,
         badge: '已就绪',
-        desc: '点下方按钮立即显示投屏画面',
+        desc: '点下方按钮立即显示 60fps 投屏画面',
         buttons: readyEvuiList.map((d, i) => ({
           label: readyEvuiList.length === 1 ? '立即连接' : `连接 ${d.name}`,
           variant: i === 0 ? 'primary' : '',
@@ -2227,14 +2379,14 @@ function buildGuideContent(m) {
         status: 'now',
         title: `在「${presentEvui[0].name}」点“开始投屏”`,
         badge: '等待手机',
-        desc: '打开手机 EVUI App 点“开始投屏”，车机将自动接入',
+        desc: '打开手机 EVUI App（普通投屏或「CarWith」模式）点“开始投屏”，车机将自动接入',
       };
     } else {
       s3 = {
         status: s2Done ? 'now' : 'todo',
         title: '打开手机 EVUI 点“开始投屏”',
         badge: s2Done ? '下一步' : '等待前序',
-        desc: '首次请在手机弹窗点“允许连接”，勾选记住后下次上车自动连',
+        desc: '支持通用安卓 60fps 投屏与小米 CarWith（EVUI 方式更稳定，不受百度 CarLife 抢占）；勾选记住后下次上车自动连',
       };
     }
     steps = [s1, s2, s3];
@@ -2252,12 +2404,13 @@ function buildGuideContent(m) {
         </div>`;
     }
   } else {
-    headTitle = 'CarLife 无线车联';
+    headTitle = 'CarLife / 系统无线 CarWith';
     const s1 = buildHotspotStep(m, false);
     const s2Done = hsJoined || presentCarLife.length > 0;
     headReady = s1.status !== 'done'
       ? { cls: 'warn', text: '待开热点' }
-      : (hsJoined ? { cls: 'ok', text: '手机已入网' } : { cls: '', text: '' });
+      : (presentCarLife.length ? { cls: 'ok', text: '已发现设备' } : (hsJoined ? { cls: 'ok', text: '手机已入网' } : { cls: 'ok', text: '仅 CarLife 监听中' }));
+    headRight = `<div class="head-acts">${regRestartBtn('carlife', '重启 CarLife')}</div>`;
 
     const s2 = {
       status: s2Done ? 'done' : (s1.status === 'done' ? 'now' : 'todo'),
@@ -2268,25 +2421,26 @@ function buildGuideContent(m) {
     const s3 = presentCarLife.length
       ? {
           status: 'now',
-          title: '已发现 CarLife 设备',
+          title: '已发现 CarLife / CarWith 设备',
           badge: '握手中',
-          desc: '正在建立无线 CarLife 通道，请保持手机亮屏',
+          desc: '正在建立无线 CarLife 通道，请保持手机亮屏并确认连接',
           buttons: presentCarLife[0].casting_enabled
             ? [{ label: '立即连接', variant: 'primary', request: { do: 'connect', phone: presentCarLife[0].device_id } }]
             : [],
         }
       : {
           status: s2Done ? 'now' : 'todo',
-          title: '在手机发起 CarLife 无线连接',
+          title: '在手机发起系统车联或 CarLife 连接',
           badge: s2Done ? '下一步' : '等待前序',
-          desc: '打开「百度 CarLife」无线连接，或 OPPO Car+ / vivo Jovi InCar 中的 CarLife 入口',
+          desc: '小米：设置 → 更多连接 → CarWith → CarLife 连接；OPPO Car+ / vivo Jovi InCar / 百度 CarLife 均可无线直连',
         };
     steps = [s1, s2, s3];
     companionHtml = wifiQrCompanion();
+    footHtml = `<div class="footnote">${INFO_ICON}<span>小米手机若装有独立版「百度 CarLife」App，会抢占端口导致黑屏或不跳转 CarWith；请先关闭/卸载，或切到「EVUI 投屏」模式使用 EVUI 手机端 CarWith。</span></div>`;
   }
 
   return `
-    ${conflictBar}
+    ${noticeBar}
     <div class="guide-head">
       <div class="guide-head-left">
         <h2>${esc(headTitle)}</h2>
@@ -2304,17 +2458,23 @@ function buildGuideContent(m) {
 
 function renderSessionPane(m) {
   const { running, s, phone, page, phase, isPlaying, isHandshaking, isFailed, minutes, hsReady } = m;
+  const noticeBar = renderProtocolNoticeBar(m);
   const protoLabel = (phone.protocol && PROTO_NAMES[phone.protocol]) || '';
   const protoIco = (phone.protocol && PROTO_ICONS[phone.protocol]) || '';
+  const canRestartProto = Boolean(running && phone.protocol && PROTO_NAMES[phone.protocol]);
+  const restartProtoBtn = canRestartProto
+    ? regRestartBtn(phone.protocol, '重启此协议', 'lg', isPlaying ? '确认重启' : null)
+    : '';
   const btns = (page.buttons || []).map((b, idx) => regBtn({
     ...b,
     variant: b.request && b.request.do === 'disconnect'
       ? 'danger'
       : (b.primary || idx === 0 ? 'primary' : ''),
-  }, 'lg')).join('');
+  }, 'lg')).join('') + restartProtoBtn;
 
   if (!running || s.state === 'error') {
     return `
+      ${noticeBar}
       <div class="session-head">
         <div>
           <h1>${esc(page.title)}</h1>
@@ -2326,6 +2486,7 @@ function renderSessionPane(m) {
 
   if (isFailed) {
     return `
+      ${noticeBar}
       <div class="session-head">
         <div>
           <h1>${esc(page.title)}</h1>
@@ -2346,6 +2507,7 @@ function renderSessionPane(m) {
       : '';
     const noteText = page.note || extraHint;
     return `
+      ${noticeBar}
       <div class="session-head">
         <div>
           <h1>${esc(page.title || `正在连接 ${phone.name}`)}</h1>
@@ -2364,6 +2526,7 @@ function renderSessionPane(m) {
 
   const curLayout = (LAYOUTS.find((l) => l.id === m.defLayout) || LAYOUTS[2]).label;
   return `
+    ${noticeBar}
     <div class="session-head">
       <div>
         <h1>${esc(phone.name || page.title || '正在投屏')}</h1>
@@ -2502,18 +2665,14 @@ function renderMainStage(m) {
   if (m.isSession) {
     mainInner = renderSessionPane(m);
   } else {
-    const tabsHtml = GUIDE_TABS.map((t) => {
-      const selected = activeGuide === t.id;
+    const tabsHtml = MODE_TABS.map((t) => {
+      const selected = m.mode === t.id;
       const dotCls = tabDotClass(t.id, m);
       const actId = regCustom(() => {
-        activeGuide = t.id;
-        userPickedGuide = true;
-        writeStore('evui.connect.guide_tab', t.id);
-        shownKey = '';
-        if (lastPayload) show(lastPayload);
+        if (m.mode !== t.id) switchProjectionMode(t.id);
       });
       return `
-        <button type="button" role="tab" data-act="${actId}" class="proto-tab" aria-selected="${selected}">
+        <button type="button" role="tab" data-act="${actId}" class="proto-tab" aria-selected="${selected}" ${busy ? 'disabled' : ''}>
           <div class="proto-tab-top">
             <span class="proto-ico">${PROTO_ICONS[t.id] || ''}</span>
             ${dotCls ? `<span class="dot ${dotCls}"></span>` : ''}
@@ -2525,7 +2684,7 @@ function renderMainStage(m) {
         </button>`;
     }).join('');
     mainInner = `
-      <div class="proto-tabs" role="tablist" aria-label="选择投屏方式">${tabsHtml}</div>
+      <div class="proto-tabs" role="tablist" aria-label="切换投屏协议模式">${tabsHtml}</div>
       ${buildGuideContent(m)}`;
   }
 
@@ -2620,20 +2779,6 @@ function renderSettingsSheet(m) {
   const rows = [];
 
   if (settingsTab === 'general') {
-    if (running) {
-      rows.push(`
-        <div class="sheet-row">
-          <div class="sheet-label"><b>允许接入的协议</b><small>默认同时接收所有方式；仅在多台手机防抢连时需锁定单项</small></div>
-          ${segHtml(MODES, m.mode, (id) => {
-            optimisticMode = id;
-            optimisticModeUntil = Date.now() + 4000;
-            shownKey = '';
-            if (lastPayload) show(lastPayload);
-            send({ do: 'set_projection_mode', phone: id });
-          })}
-        </div>`);
-    }
-
     rows.push(`
       <div class="sheet-row">
         <div class="sheet-label"><b>界面布局风格</b><small>调整页面排版与视觉样式</small></div>
@@ -2896,6 +3041,22 @@ function renderSettingsSheet(m) {
   }
 
   if (running && settingsTab === 'maint') {
+    const maintNotice = currentProtocolNotice(m);
+    rows.push(`
+      <div class="sheet-row" style="display:grid;gap:10px">
+        <div class="sheet-label">
+          <b>独立重启单个协议</b>
+          <small>仅重置对应协议的广播、蓝牙通道或发现端口；不断开 5 GHz 热点，也不重启整个投屏服务</small>
+        </div>
+        <div class="evui-row evui-wrap" style="gap:8px">
+          ${regRestartBtn('carplay', '重启 CarPlay')}
+          ${regRestartBtn('android_auto', '重启 Android Auto')}
+          ${regRestartBtn('evui', '重启 EVUI')}
+          ${regRestartBtn('carlife', '重启 CarLife / CarWith')}
+        </div>
+        ${maintNotice ? `<div class="mfi-notice">${esc(maintNotice.text)}</div>` : ''}
+      </div>`);
+
     if (cp && cp.bt_type) {
       const pairedCount = typeof cp.paired_count === 'number' ? cp.paired_count : 0;
       const btBtns = [
@@ -3022,7 +3183,8 @@ function show(payload) {
   const m = deriveModel(payload);
   if (!m.hsReady || !m.hotspot.qr) qrOpen = false;
   const sig = JSON.stringify([
-    m, activeGuide, carwithVia, busy, askingKey, sheetOpen, settingsTab, qrOpen,
+    m, busy, askingKey, sheetOpen, settingsTab, qrOpen,
+    localProtoNotice, dismissedNoticeMs,
     mfiDraftKey ? `${mfiDraftKey.name}:${mfiDraftKey.size}` : '',
     mfiDraftCert ? `${mfiDraftCert.name}:${mfiDraftCert.size}` : '',
     mfiUploading, mfiLocalErr, mfiLocalPickerOpen,
@@ -3039,13 +3201,13 @@ function show(payload) {
   $('lead-text').innerHTML = m.leadHtml;
 
   const openSet = regCustom(() => { sheetOpen = true; shownKey = ''; if (lastPayload) show(lastPayload); });
-  const lockedLabel = m.mode !== 'auto' ? (MODES.find((x) => x.id === m.mode) || {}).label : '';
+  const lockedLabel = (m.isSession && m.mode !== 'auto') ? (MODE_TABS.find((x) => x.id === m.mode) || {}).short : '';
   const restoreBtn = (m.isPlaying && m.phone.minimized)
     ? regBtn({ label: '恢复投屏画面', variant: 'primary', request: { do: 'open' } }, 'sm')
     : '';
   $('top-actions').innerHTML = `
     ${restoreBtn}
-    ${lockedLabel ? `<button type="button" data-act="${openSet}" class="mode-chip">${esc(lockedLabel)}</button>` : ''}
+    ${lockedLabel ? `<span class="mode-chip">${esc(lockedLabel)}</span>` : ''}
     <button type="button" data-act="${openSet}" class="icon-btn">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><line x1="4" y1="7" x2="20" y2="7"/><circle cx="9" cy="7" r="2.2" fill="currentColor"/><line x1="4" y1="17" x2="20" y2="17"/><circle cx="15" cy="17" r="2.2" fill="currentColor"/></svg>
       <span>设置</span>

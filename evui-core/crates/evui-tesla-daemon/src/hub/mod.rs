@@ -48,7 +48,7 @@ use crate::mfi_upload::MfiUploadHandle;
 use crate::session::{Router, SessionCommands, SessionEnd, SessionEvent, SessionId, SessionSink};
 use crate::softap::{HotspotControl, HotspotStatus};
 use crate::status::{Request, RequestFile, StatusFile};
-use crate::store::{CarPlayDockPosition, DeviceStore, RememberedPhone};
+use crate::store::{CarPlayDockPosition, DeviceStore, ProjectionMode, RememberedPhone};
 use crate::trouble::Trouble;
 use crate::ui::{DebugHudStats, EdgeView, FullView, OverlayView, Silence, Switch, UiAction};
 use crate::vehicle::{CarReading, Source, decide};
@@ -125,6 +125,9 @@ pub struct HubConfig {
     pub carplay_bt_control: mpsc::UnboundedSender<CarPlayBtControl>,
     pub carplay_enabled: watch::Sender<bool>,
     pub android_auto_enabled: watch::Sender<bool>,
+    pub scan_mode: watch::Sender<ProjectionMode>,
+    pub carplay_restart: watch::Sender<u64>,
+    pub scan_restart: watch::Sender<u64>,
     pub carplay_no_auto_macs: watch::Sender<HashSet<String>>,
     pub carplay_airplay_active: Arc<AtomicBool>,
     pub android_auto_active: Arc<AtomicBool>,
@@ -320,6 +323,8 @@ pub struct Hub {
     now_playing: Option<NowPlayingSnapshot>,
     diagnostics_exported_ms: Option<u64>,
     diagnostics_error: Option<String>,
+    protocol_notice: Option<String>,
+    protocol_notice_ms: Option<u64>,
     prompt_until: Option<Instant>,
     cabin_audio_live: Arc<AtomicBool>,
     last_native_pause_at: Option<Instant>,
@@ -386,6 +391,7 @@ impl Hub {
         cfg.carplay_enabled.send_replace(store.projection_mode().allows_carplay());
         cfg.android_auto_enabled
             .send_replace(store.projection_mode().allows_android_auto());
+        cfg.scan_mode.send_replace(store.projection_mode());
         cfg.carplay_no_auto_macs.send_replace(store.carplay_no_auto_macs());
         if store.auto_hotspot()
             && let Some(tx) = &cfg.hotspot_control
@@ -421,6 +427,8 @@ impl Hub {
             now_playing: None,
             diagnostics_exported_ms: None,
             diagnostics_error: None,
+            protocol_notice: None,
+            protocol_notice_ms: None,
             prompt_until: None,
             cabin_audio_live: Arc::new(AtomicBool::new(initial_cabin)),
             last_native_pause_at: None,
@@ -563,12 +571,24 @@ impl Hub {
         if self.active.is_some() {
             return; // A scan that started before the session did.
         }
+        let mode = self.store.projection_mode();
+        let allowed_phones: Vec<FoundPhone> = found
+            .phones
+            .into_iter()
+            .filter(|p| mode.allows_phone(p.protocol))
+            .collect();
         let now = Instant::now();
-        for p in &found.phones {
+        for p in &allowed_phones {
             self.last_seen.insert(p.device_id.clone(), now);
         }
-        self.phones = found.phones;
+        self.phones = allowed_phones;
         self.joined = found.joined;
+        if self.has_page && !self.retries.is_empty() && self.retrying_phone().is_none() {
+            // The retrying phone is no longer advertising (e.g. user closed CarWith or turned off Wi-Fi):
+            // yield the screen immediately instead of leaving an X11 standby window covering QtCar.
+            self.retries.retain(|id, _| self.phones.iter().any(|p| &p.device_id == id));
+            self.minimized = true;
+        }
         self.connect_automatically();
     }
 
@@ -1059,10 +1079,16 @@ impl Hub {
                 trouble,
                 at: Instant::now(),
             });
+            if hub.has_page {
+                hub.minimized = true;
+            }
         };
         match end {
             SessionEnd::LocalRequest | SessionEnd::EndedByPhone => {
                 self.held_back.insert(device_id);
+                if self.has_page {
+                    self.minimized = true;
+                }
             }
             SessionEnd::Rejected { reason, trust_revoked } => {
                 if trust_revoked {
@@ -1091,6 +1117,9 @@ impl Hub {
                     if trouble != Trouble::Stopped {
                         self.failure = Some(Failure { device_id, name, trouble, at: Instant::now() });
                     }
+                    if self.has_page {
+                        self.minimized = true;
+                    }
                     return;
                 }
                 // An unanswered request is a decision for the driver, not a glitch to retry on the phone's screen.
@@ -1109,19 +1138,29 @@ impl Hub {
                     ProtocolKind::CarLife => "carlife",
                 };
                 // Inbound protocols (CarPlay / Android Auto) are re-initiated by the phone rather than
-                // `self.retries`, so report handshake failures before first picture right away (15-min deduped).
-                if !had_picture
-                    && matches!(active.phone.protocol, ProtocolKind::CarPlay | ProtocolKind::AndroidAuto)
-                {
-                    let status_snap = self.app_status();
-                    self.cfg.error_reporter.report_runtime_error(
-                        "session_handshake_failed",
-                        proto,
-                        "handshake_failed",
-                        proto,
-                        &why,
-                        Some(&status_snap),
-                    );
+                // `self.retries`, so do not insert dead outbound retries that would strand the Guide window.
+                if matches!(active.phone.protocol, ProtocolKind::CarPlay | ProtocolKind::AndroidAuto) {
+                    if !had_picture {
+                        let status_snap = self.app_status();
+                        self.cfg.error_reporter.report_runtime_error(
+                            "session_handshake_failed",
+                            proto,
+                            "handshake_failed",
+                            proto,
+                            &why,
+                            Some(&status_snap),
+                        );
+                        give_up(
+                            self,
+                            Trouble::Silent(match active.phone.protocol {
+                                ProtocolKind::AndroidAuto => Some("Android Auto"),
+                                _ => None,
+                            }),
+                        );
+                    } else if self.has_page {
+                        self.minimized = true;
+                    }
+                    return;
                 }
                 match RETRY_DELAYS.get(attempts) {
                     Some(delay) => {

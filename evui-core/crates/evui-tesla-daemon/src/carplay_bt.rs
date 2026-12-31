@@ -56,6 +56,10 @@ pub enum CarPlayBtControl {
     HoldBackAndroidAuto,
     /// Clear manual holdback and re-trigger Wireless Android Auto for connected paired Android phones.
     ReconnectAndroidAuto,
+    /// Fully restart CarPlay Bluetooth iAP2 profile registration and clear holdback.
+    RestartCarPlay,
+    /// Fully restart Android Auto Bluetooth RFCOMM profile registration and clear holdback.
+    RestartAndroidAuto,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
@@ -107,6 +111,7 @@ pub struct CarPlayBtConfig {
     pub android_auto_connected: Arc<AtomicBool>,
     pub os_bt: watch::Receiver<EvuiOsBtStackState>,
     pub os_cmd_tx: mpsc::UnboundedSender<EvuiOsCommand>,
+    pub mdns_nudge_tx: watch::Sender<u64>,
 }
 
 /// Read-only BlueZ & MFi readiness summary for `--check-carplay`.
@@ -312,7 +317,9 @@ pub async fn run(
                 | CarPlayBtControl::ConnectPhone(_)
                 | CarPlayBtControl::ForgetPhone(_)
                 | CarPlayBtControl::HoldBackAndroidAuto
-                | CarPlayBtControl::ReconnectAndroidAuto => continue,
+                | CarPlayBtControl::ReconnectAndroidAuto
+                | CarPlayBtControl::RestartCarPlay
+                | CarPlayBtControl::RestartAndroidAuto => continue,
             };
             let _ = cfg.os_cmd_tx.send(EvuiOsCommand::SetBluezStack(enabling));
             let cur = os_bt_rx.borrow().clone();
@@ -508,8 +515,21 @@ impl SharedProfileState {
                     TriggerStage::Starting => ("iap2_starting", "正在与 iPhone 建立蓝牙 iAP2 链接"),
                     TriggerStage::Identified => ("iap2_identified", "iPhone 已识别车机"),
                     TriggerStage::Authenticated => ("iap2_authenticated", "MFi 配件认证已通过"),
-                    TriggerStage::WifiConfigSent => ("wifi_sent", "已向 iPhone 下发车机 5 GHz 热点凭证"),
-                    TriggerStage::StartSessionSent => ("carplay_started", "已通知 iPhone 启动无线 CarPlay"),
+                    TriggerStage::WifiConfigSent => {
+                        state.cfg.mdns_nudge_tx.send_modify(|n| *n = n.wrapping_add(1));
+                        ("wifi_sent", "已向 iPhone 下发车机 5 GHz 热点凭证")
+                    }
+                    TriggerStage::StartSessionSent => {
+                        state.cfg.mdns_nudge_tx.send_modify(|n| *n = n.wrapping_add(1));
+                        ("carplay_started", "已通知 iPhone 启动无线 CarPlay")
+                    }
+                    TriggerStage::WaitingPhone => {
+                        state.cfg.mdns_nudge_tx.send_modify(|n| *n = n.wrapping_add(1));
+                        (
+                            "carplay_waiting_phone",
+                            "已下发 CarPlay，若未弹出请在 iPhone「设置 → 通用 → CarPlay 车载」确认或点重连",
+                        )
+                    }
                 };
                 let os = state.cfg.os_bt.borrow().clone();
                 let mfi_now = state.cfg.mfi.status();
@@ -648,7 +668,7 @@ async fn serve_bluez_session(
     control_rx: &mut mpsc::UnboundedReceiver<CarPlayBtControl>,
     stop: &mut watch::Receiver<bool>,
 ) -> Result<Option<CarPlayBtControl>, String> {
-    use zbus::{ObjectPath, Variant};
+    use zbus::ObjectPath;
 
     let state = Arc::new(SharedProfileState {
         cfg: cfg.clone(),
@@ -683,39 +703,75 @@ async fn serve_bluez_session(
     }
     let conn = builder.build().await.map_err(|e| format!("connect system dbus: {e}"))?;
 
-    let mut registered = Vec::new();
-    for (path, uuid, name, channel, _) in PROFILES {
-        let mut opts: HashMap<&str, Variant<'_>> = HashMap::new();
-        opts.insert("Name", Variant::from(name));
-        if channel == 0 {
-            opts.insert("Role", Variant::from("client"));
-            opts.insert("RequireAuthentication", Variant::from(true));
-            opts.insert("AutoConnect", Variant::from(false));
-        } else {
-            opts.insert("Role", Variant::from("server"));
-            opts.insert("Channel", Variant::from(channel));
-            opts.insert("AutoConnect", Variant::from(true));
-        }
-        let obj_path = ObjectPath::try_from(path).unwrap();
-        match conn
-            .call_method(
-                Some("org.bluez"),
-                "/org/bluez",
-                Some("org.bluez.ProfileManager1"),
-                "RegisterProfile",
-                &(obj_path, uuid, opts),
-            )
-            .await
-        {
-            Ok(_) => {
-                tracing::info!(path, uuid, channel, "registered BlueZ projection profile");
-                registered.push(path);
+    async fn register_group(conn: &zbus::Connection, profiles: &[(&'static str, &str, &str, u16, bool)], want_aa: bool) -> Vec<&'static str> {
+        use zbus::{ObjectPath, Variant};
+        let mut out = Vec::new();
+        for &(path, uuid, name, channel, is_aa) in profiles {
+            if is_aa != want_aa {
+                continue;
             }
-            Err(e) => {
-                tracing::warn!(path, uuid, "RegisterProfile failed: {e}");
+            let mut opts: HashMap<&str, Variant<'_>> = HashMap::new();
+            opts.insert("Name", Variant::from(name));
+            if channel == 0 {
+                opts.insert("Role", Variant::from("client"));
+                opts.insert("RequireAuthentication", Variant::from(true));
+                opts.insert("AutoConnect", Variant::from(false));
+            } else {
+                opts.insert("Role", Variant::from("server"));
+                opts.insert("Channel", Variant::from(channel));
+                opts.insert("AutoConnect", Variant::from(true));
+            }
+            let obj_path = ObjectPath::try_from(path).unwrap();
+            match conn
+                .call_method(
+                    Some("org.bluez"),
+                    "/org/bluez",
+                    Some("org.bluez.ProfileManager1"),
+                    "RegisterProfile",
+                    &(obj_path, uuid, opts),
+                )
+                .await
+            {
+                Ok(_) => {
+                    tracing::info!(path, uuid, channel, "registered BlueZ projection profile");
+                    out.push(path);
+                }
+                Err(e) => {
+                    tracing::warn!(path, uuid, "RegisterProfile failed: {e}");
+                }
+            }
+        }
+        out
+    }
+
+    async fn unregister_group(conn: &zbus::Connection, paths: &mut Vec<&'static str>) {
+        use zbus::ObjectPath;
+        for path in paths.drain(..) {
+            if let Ok(obj_path) = ObjectPath::try_from(path) {
+                let _ = conn
+                    .call_method(
+                        Some("org.bluez"),
+                        "/org/bluez",
+                        Some("org.bluez.ProfileManager1"),
+                        "UnregisterProfile",
+                        &(obj_path,),
+                    )
+                    .await;
+                tracing::info!(path, "unregistered BlueZ projection profile");
             }
         }
     }
+
+    let mut cp_registered = if *cfg.carplay_enabled.borrow() {
+        register_group(&conn, &PROFILES, false).await
+    } else {
+        Vec::new()
+    };
+    let mut aa_registered = if *cfg.android_auto_enabled.borrow() {
+        register_group(&conn, &PROFILES, true).await
+    } else {
+        Vec::new()
+    };
 
     let mut poll = tokio::time::interval(Duration::from_secs(5));
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -798,7 +854,10 @@ async fn serve_bluez_session(
                         *state.forced_mac.lock().unwrap() = None;
                         status_tx.send_modify(|st| {
                             st.held_back = false;
-                            if matches!(st.active_stage.as_str(), "held_back" | "carplay_started" | "wifi_sent") {
+                            if matches!(
+                                st.active_stage.as_str(),
+                                "held_back" | "carplay_started" | "carplay_waiting_phone" | "wifi_sent"
+                            ) {
                                 st.active_stage = "ready".to_owned();
                                 st.detail = "正在重新拉起无线 CarPlay…".to_owned();
                             }
@@ -894,6 +953,39 @@ async fn serve_bluez_session(
                         });
                         try_trigger = true;
                     }
+                    Some(CarPlayBtControl::RestartCarPlay) => {
+                        tracing::info!("restarting Wireless CarPlay BlueZ iAP2 profile registration");
+                        state.stop_all();
+                        state.held_back.lock().unwrap().clear();
+                        *state.forced_mac.lock().unwrap() = None;
+                        unregister_group(&conn, &mut cp_registered).await;
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        if *enabled_rx.borrow() {
+                            cp_registered = register_group(&conn, &PROFILES, false).await;
+                        }
+                        status_tx.send_modify(|st| {
+                            st.held_back = false;
+                            st.active_stage = "ready".to_owned();
+                            st.detail = "无线 CarPlay 蓝牙 iAP2 服务已重启".to_owned();
+                        });
+                        try_trigger = true;
+                    }
+                    Some(CarPlayBtControl::RestartAndroidAuto) => {
+                        tracing::info!("restarting Wireless Android Auto BlueZ RFCOMM profile registration");
+                        state.stop_all_aa();
+                        state.aa_held_back.lock().unwrap().clear();
+                        unregister_group(&conn, &mut aa_registered).await;
+                        tokio::time::sleep(Duration::from_millis(150)).await;
+                        if *aa_enabled_rx.borrow() {
+                            aa_registered = register_group(&conn, &PROFILES, true).await;
+                        }
+                        aa_status_tx.send_modify(|st| {
+                            st.held_back = false;
+                            st.active_stage = "ready".to_owned();
+                            st.detail = "无线 Android Auto 蓝牙 RFCOMM 服务已重启".to_owned();
+                        });
+                        try_trigger = true;
+                    }
                     Some(other) => {
                         pending_ctrl = Some(other);
                         break;
@@ -907,17 +999,25 @@ async fn serve_bluez_session(
                 }
             }
             Ok(()) = enabled_rx.changed() => {
-                if *enabled_rx.borrow() {
+                if *enabled_rx.borrow_and_update() {
+                    if cp_registered.is_empty() {
+                        cp_registered = register_group(&conn, &PROFILES, false).await;
+                    }
                     try_trigger = true;
                 } else {
                     state.stop_all();
+                    unregister_group(&conn, &mut cp_registered).await;
                 }
             }
             Ok(()) = aa_enabled_rx.changed() => {
-                if *aa_enabled_rx.borrow() {
+                if *aa_enabled_rx.borrow_and_update() {
+                    if aa_registered.is_empty() {
+                        aa_registered = register_group(&conn, &PROFILES, true).await;
+                    }
                     try_trigger = true;
                 } else {
                     state.stop_all_aa();
+                    unregister_group(&conn, &mut aa_registered).await;
                 }
             }
             Ok(()) = no_auto_rx.changed() => {
@@ -1102,19 +1202,9 @@ async fn serve_bluez_session(
     }
 
     state.stop_all();
-    for path in registered {
-        if let Ok(obj_path) = ObjectPath::try_from(path) {
-            let _ = conn
-                .call_method(
-                    Some("org.bluez"),
-                    "/org/bluez",
-                    Some("org.bluez.ProfileManager1"),
-                    "UnregisterProfile",
-                    &(obj_path,),
-                )
-                .await;
-        }
-    }
+    state.stop_all_aa();
+    unregister_group(&conn, &mut cp_registered).await;
+    unregister_group(&conn, &mut aa_registered).await;
     Ok(pending_ctrl)
 }
 

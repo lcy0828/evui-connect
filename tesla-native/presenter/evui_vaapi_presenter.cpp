@@ -21,7 +21,10 @@
 #include <cstdlib>
 #include <cstring>
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <linux/input.h>
 #include <poll.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
@@ -688,6 +691,175 @@ private:
     std::array<uint32_t, 10> ids_{};
 };
 
+/// Tesla AMD V12 Xorg exposes no XInput2 touchscreen; QtCar and Tesla Chromium read Linux evdev
+/// `/dev/input/touch` directly. Mirror that read-only multitouch feed here so projection, the edge
+/// grip, Quick Settings, and standby controls ("收起") respond immediately on real vehicles.
+class EvdevTouch {
+public:
+    void open(int screen_w, int screen_h) {
+        screen_w_ = std::max(screen_w, 1);
+        screen_h_ = std::max(screen_h, 1);
+        const char* env = std::getenv("EVUI_TOUCH_DEVICE");
+        const char* path = (env && env[0]) ? env : "/dev/input/touch";
+        fd_ = ::open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd_ < 0) return;
+
+        auto load_abs = [&](int mt_code, int st_code, int32_t& lo, int32_t& hi, int32_t def_hi) {
+            input_absinfo info{};
+            if (::ioctl(fd_, EVIOCGABS(mt_code), &info) == 0 && info.maximum > info.minimum) {
+                lo = info.minimum;
+                hi = info.maximum;
+            } else if (::ioctl(fd_, EVIOCGABS(st_code), &info) == 0 && info.maximum > info.minimum) {
+                lo = info.minimum;
+                hi = info.maximum;
+            } else {
+                lo = 0;
+                hi = def_hi;
+            }
+        };
+        load_abs(ABS_MT_POSITION_X, ABS_X, min_x_, max_x_, screen_w_ - 1);
+        load_abs(ABS_MT_POSITION_Y, ABS_Y, min_y_, max_y_, screen_h_ - 1);
+        std::fprintf(stderr, "[evui-presenter] evdev touch opened: %s x=[%d..%d] y=[%d..%d] screen=%dx%d\n",
+                     path, min_x_, max_x_, min_y_, max_y_, screen_w_, screen_h_);
+    }
+
+    ~EvdevTouch() { close(); }
+
+    void close() {
+        if (fd_ >= 0) {
+            ::close(fd_);
+            fd_ = -1;
+        }
+        cur_slot_ = 0;
+        for (auto& s : slots_) s = Slot{};
+    }
+
+    int fd() const { return fd_; }
+
+    void try_reopen_if_needed(int64_t now_ms) {
+        if (fd_ >= 0 || now_ms < next_reopen_ms_) return;
+        next_reopen_ms_ = now_ms + 2000;
+        open(screen_w_, screen_h_);
+    }
+
+    template <typename Fn>
+    void drain(Fn&& on_event) {
+        if (fd_ < 0) return;
+        input_event evs[64];
+        for (;;) {
+            const ssize_t n = ::read(fd_, evs, sizeof(evs));
+            if (n <= 0) {
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) break;
+                // Release any active fingers before closing so nothing stays stuck down.
+                for (int idx = 0; idx < int(slots_.size()); ++idx) {
+                    auto& s = slots_[size_t(idx)];
+                    if (s.was_down) {
+                        const double sx = scale(s.raw_x, min_x_, max_x_, screen_w_);
+                        const double sy = scale(s.raw_y, min_y_, max_y_, screen_h_);
+                        s.was_down = false;
+                        on_event(kUp, idx, sx, sy);
+                    }
+                }
+                close();
+                break;
+            }
+            const size_t count = size_t(n) / sizeof(input_event);
+            for (size_t i = 0; i < count; ++i) {
+                const auto& ev = evs[i];
+                if (ev.type == EV_ABS) {
+                    if (ev.code == ABS_MT_SLOT) {
+                        cur_slot_ = ev.value;
+                    } else if (cur_slot_ >= 0 && cur_slot_ < int(slots_.size())) {
+                        auto& s = slots_[size_t(cur_slot_)];
+                        if (ev.code == ABS_MT_TRACKING_ID) {
+                            s.tracking_id = ev.value;
+                            s.dirty = true;
+                            saw_mt_ = true;
+                        } else if (ev.code == ABS_MT_POSITION_X) {
+                            s.raw_x = ev.value;
+                            s.dirty = true;
+                            saw_mt_ = true;
+                        } else if (ev.code == ABS_MT_POSITION_Y) {
+                            s.raw_y = ev.value;
+                            s.dirty = true;
+                            saw_mt_ = true;
+                        }
+                    }
+                    if (!saw_mt_) {
+                        if (ev.code == ABS_X) {
+                            slots_[0].raw_x = ev.value;
+                            slots_[0].dirty = true;
+                        } else if (ev.code == ABS_Y) {
+                            slots_[0].raw_y = ev.value;
+                            slots_[0].dirty = true;
+                        }
+                    }
+                } else if (ev.type == EV_KEY && ev.code == BTN_TOUCH && !saw_mt_) {
+                    slots_[0].tracking_id = ev.value ? 1 : -1;
+                    slots_[0].dirty = true;
+                } else if (ev.type == EV_SYN && ev.code == SYN_DROPPED) {
+                    for (int idx = 0; idx < int(slots_.size()); ++idx) {
+                        auto& s = slots_[size_t(idx)];
+                        if (s.was_down) {
+                            const double sx = scale(s.raw_x, min_x_, max_x_, screen_w_);
+                            const double sy = scale(s.raw_y, min_y_, max_y_, screen_h_);
+                            s.was_down = false;
+                            s.tracking_id = -1;
+                            s.dirty = false;
+                            on_event(kUp, idx, sx, sy);
+                        }
+                    }
+                } else if (ev.type == EV_SYN && ev.code == SYN_REPORT) {
+                    for (int idx = 0; idx < int(slots_.size()); ++idx) {
+                        auto& s = slots_[size_t(idx)];
+                        if (!s.dirty) continue;
+                        s.dirty = false;
+                        const bool down = s.tracking_id >= 0;
+                        const double sx = scale(s.raw_x, min_x_, max_x_, screen_w_);
+                        const double sy = scale(s.raw_y, min_y_, max_y_, screen_h_);
+                        if (!s.was_down && down) {
+                            s.was_down = true;
+                            on_event(kDown, idx, sx, sy);
+                        } else if (s.was_down && !down) {
+                            s.was_down = false;
+                            on_event(kUp, idx, sx, sy);
+                        } else if (s.was_down && down) {
+                            on_event(kMove, idx, sx, sy);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+private:
+    static double scale(int32_t raw, int32_t lo, int32_t hi, int dim) {
+        if (hi <= lo) return std::clamp(double(raw), 0.0, double(dim - 1));
+        const double t = double(raw - lo) / double(hi - lo);
+        return std::clamp(t * double(dim - 1), 0.0, double(dim - 1));
+    }
+
+    struct Slot {
+        int32_t tracking_id = -1;
+        int32_t raw_x = 0;
+        int32_t raw_y = 0;
+        bool was_down = false;
+        bool dirty = false;
+    };
+
+    int fd_ = -1;
+    int screen_w_ = 1920;
+    int screen_h_ = 1200;
+    int32_t min_x_ = 0;
+    int32_t max_x_ = 1919;
+    int32_t min_y_ = 0;
+    int32_t max_y_ = 1199;
+    int cur_slot_ = 0;
+    bool saw_mt_ = false;
+    int64_t next_reopen_ms_ = 0;
+    std::array<Slot, 10> slots_{};
+};
+
 class Presenter {
 public:
     Presenter(Display* dpy, const char* sock_path, evui::tesla::ViewportRect rect)
@@ -717,7 +889,10 @@ public:
         keyboard_.attach(dpy_, keyboard_win_);
         const bool multi = touch_.enable(dpy_, win_);
         touch_.listen(dpy_, keyboard_win_); // Fast typing presses the next key before it lets go of the last one.
-        std::fprintf(stderr, "[evui-presenter] touch input: %s\n", multi ? "multitouch" : "single pointer");
+        evdev_touch_.open(DisplayWidth(dpy_, DefaultScreen(dpy_)), DisplayHeight(dpy_, DefaultScreen(dpy_)));
+        std::fprintf(stderr, "[evui-presenter] touch input: %s%s\n",
+                     multi ? "multitouch" : "single pointer",
+                     evdev_touch_.fd() >= 0 ? " + evdev" : "");
     }
 
     ~Presenter() {
@@ -745,13 +920,37 @@ public:
                 next_raise_ = monotonic_ms() + 1000;
                 raise_below_evuios_overlays();
             }
+            evdev_touch_.try_reopen_if_needed(monotonic_ms());
             handle_x_events();
+            evdev_touch_.drain([this](uint8_t phase, int slot, double sx, double sy) {
+                on_evdev_touch(phase, slot, sx, sy);
+            });
             if (!full_.visible() && (decoder_.wants_another_look() || decoder_.stayed_too_long())) redraw();
             XFlush(dpy_);
-            pollfd fds[2] = {{ConnectionNumber(dpy_), POLLIN, 0}, {link_.fd(), POLLIN, 0}};
-            if (::poll(fds, link_.connected() ? 2 : 1, 250) < 0 && errno != EINTR) return;
+            pollfd fds[3] = {
+                {ConnectionNumber(dpy_), POLLIN, 0},
+                {link_.fd(), POLLIN, 0},
+                {evdev_touch_.fd(), POLLIN, 0},
+            };
+            nfds_t nfds = 1;
+            int link_idx = -1;
+            int evdev_idx = -1;
+            if (link_.connected()) {
+                link_idx = int(nfds);
+                fds[nfds++] = {link_.fd(), POLLIN, 0};
+            }
+            if (evdev_touch_.fd() >= 0) {
+                evdev_idx = int(nfds);
+                fds[nfds++] = {evdev_touch_.fd(), POLLIN, 0};
+            }
+            if (::poll(fds, nfds, 250) < 0 && errno != EINTR) return;
             if (fds[0].revents & (POLLHUP | POLLERR)) return; // The X server is gone.
-            if (link_.connected() && (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) handle_daemon();
+            if (link_idx >= 0 && (fds[link_idx].revents & (POLLIN | POLLHUP | POLLERR))) handle_daemon();
+            if (evdev_idx >= 0 && (fds[evdev_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+                evdev_touch_.drain([this](uint8_t phase, int slot, double sx, double sy) {
+                    on_evdev_touch(phase, slot, sx, sy);
+                });
+            }
         }
     }
 
@@ -990,10 +1189,16 @@ private:
 
     /// The same place on the screen in both windows. Navigation apps list what they find at the left, where it stays in sight.
     void place_keyboard() {
+        keyboard_at_ = {
+            video_rect_.x + video_rect_.width - keyboard_.width(),
+            video_rect_.y + video_rect_.height - keyboard_.height(),
+            keyboard_.width(),
+            keyboard_.height(),
+        };
         XMoveResizeWindow(dpy_, keyboard_win_,
-                          video_rect_.x + video_rect_.width - keyboard_.width(),
-                          video_rect_.y + video_rect_.height - keyboard_.height(),
-                          unsigned(keyboard_.width()), unsigned(keyboard_.height()));
+                          keyboard_at_.x,
+                          keyboard_at_.y,
+                          unsigned(keyboard_at_.width), unsigned(keyboard_at_.height));
     }
 
     bool is_side_cluster_strip() const { return side_cluster_ && edge_.visible() && edge_.height() >= rect_.height - 4; }
@@ -1174,6 +1379,11 @@ private:
             XMapWindow(dpy_, win_);
             raise_below_evuios_overlays();
         } else {
+            evdev_owned_.fill(false);
+            evdev_on_keyboard_.fill(false);
+            on_phone_.fill(false);
+            press_.active = false;
+            video_pressed_ = false;
             XUnmapWindow(dpy_, win_);
         }
     }
@@ -1328,6 +1538,100 @@ private:
         if (phase == kUp) touch_.release(slot);
     }
 
+    bool point_in_evuios_quick_panel(double sx, double sy) {
+        if (!covered_) return false;
+        auto prev_handler = XSetErrorHandler([](Display*, XErrorEvent*) -> int { return 0; });
+        bool hit = false;
+        if (quick_panel_win_ != None) {
+            XWindowAttributes attr{};
+            if (XGetWindowAttributes(dpy_, quick_panel_win_, &attr)) {
+                if (attr.map_state == IsViewable &&
+                    sx >= attr.x && sx < attr.x + attr.width &&
+                    sy >= attr.y && sy < attr.y + attr.height) {
+                    hit = true;
+                }
+            } else {
+                quick_panel_win_ = None;
+            }
+        }
+        if (!hit && quick_panel_win_ == None) {
+            Window root_ret = None, parent_ret = None;
+            Window* children = nullptr;
+            unsigned int nchildren = 0;
+            if (XQueryTree(dpy_, DefaultRootWindow(dpy_), &root_ret, &parent_ret, &children, &nchildren) && children) {
+                for (unsigned int i = 0; i < nchildren; ++i) {
+                    char* wm_name = nullptr;
+                    if (XFetchName(dpy_, children[i], &wm_name) && wm_name) {
+                        const bool is_qp = std::strcmp(wm_name, "EvuiOsQuickPanel") == 0;
+                        XFree(wm_name);
+                        if (is_qp) {
+                            quick_panel_win_ = children[i];
+                            XWindowAttributes attr{};
+                            if (XGetWindowAttributes(dpy_, quick_panel_win_, &attr) && attr.map_state == IsViewable &&
+                                sx >= attr.x && sx < attr.x + attr.width &&
+                                sy >= attr.y && sy < attr.y + attr.height) {
+                                hit = true;
+                            }
+                            break;
+                        }
+                    }
+                }
+                XFree(children);
+            }
+        }
+        XSetErrorHandler(prev_handler);
+        return hit;
+    }
+
+    void on_evdev_touch(uint8_t phase, int slot, double sx, double sy) {
+        if (slot < 0 || slot >= int(evdev_owned_.size())) return;
+        const double lx = sx - double(placed_x_);
+        const double ly = sy - double(placed_y_);
+        auto in_area = [](double x, double y, const evui::tesla::Area& a) {
+            return a.width > 0 && a.height > 0 && x >= a.x && x < a.x + a.width && y >= a.y && y < a.y + a.height;
+        };
+        if (phase == kDown) {
+            bool hit = shown_ && !(no_raise_ && covered_) && placed_x_ >= 0 &&
+                       lx >= 0.0 && lx < double(rect_.width) && ly >= 0.0 && ly < double(rect_.height);
+            if (hit && point_in_evuios_quick_panel(sx, sy)) {
+                hit = false;
+            }
+            if (hit && slim_ && !full_.visible()) {
+                hit = in_area(lx, ly, slim_area_) ||
+                      (overlay_.visible() && in_area(lx, ly, overlay_at_)) ||
+                      (edge_.visible() && in_area(lx, ly, edge_at_)) ||
+                      (keyboard_.visible() && in_area(lx, ly, keyboard_at_));
+            }
+            evdev_owned_[size_t(slot)] = hit;
+            evdev_on_keyboard_[size_t(slot)] = hit && keyboard_.visible() && in_area(lx, ly, keyboard_at_);
+        }
+        if (!evdev_owned_[size_t(slot)]) return;
+        if (evdev_on_keyboard_[size_t(slot)]) {
+            send_key(phase, slot, lx - double(keyboard_at_.x), ly - double(keyboard_at_.y));
+            if (phase == kUp) {
+                evdev_owned_[size_t(slot)] = false;
+                evdev_on_keyboard_[size_t(slot)] = false;
+            }
+            return;
+        }
+        bool& on_phone = on_phone_[size_t(slot)];
+        const auto [over, at] = floating_at(lx, ly);
+        if (phase == kDown) {
+            on_phone = !full_.visible() && over == win_ && on_picture(lx, ly) && !press_.active &&
+                       !(slot == 0 && near_grip(lx, ly));
+        }
+        if (on_phone) {
+            send_touch(phase, slot, lx, ly);
+        } else if (slot == 0) {
+            on_pointer(phase, over, int(lx) - at.x, int(ly) - at.y, int(sx), int(sy));
+        }
+        if (phase == kUp) {
+            evdev_owned_[size_t(slot)] = false;
+            evdev_on_keyboard_[size_t(slot)] = false;
+            on_phone = false;
+        }
+    }
+
     /// What lies there over the picture, and where it begins.
     std::pair<Window, evui::tesla::Area> floating_at(double x, double y) const {
         auto holds = [&](const evui::tesla::Area& a) { return x >= a.x && x < a.x + a.width && y >= a.y && y < a.y + a.height; };
@@ -1430,6 +1734,7 @@ private:
     Window overlay_win_ = None;
     Window edge_win_ = None;
     Window keyboard_win_ = None;
+    Window quick_panel_win_ = None;
     VideoDecoder decoder_;
     evui::tesla::TeslaAudioEngine audio_;
     evui::tesla::TeslaMicCapture mic_;
@@ -1438,6 +1743,7 @@ private:
     UiSurface edge_;
     UiSurface keyboard_;
     MultiTouch touch_;
+    EvdevTouch evdev_touch_;
     Press press_;
     bool video_pressed_ = false;
     bool shown_ = false;
@@ -1457,8 +1763,11 @@ private:
     evui::tesla::Area slim_area_{};
     evui::tesla::Area overlay_at_{};
     evui::tesla::Area edge_at_{};
+    evui::tesla::Area keyboard_at_{};
     bool told_upright_ = false;
     std::array<bool, 10> on_phone_{};
+    std::array<bool, 10> evdev_owned_{};
+    std::array<bool, 10> evdev_on_keyboard_{};
     int64_t pending_since_ = -1;
     int64_t last_keyframe_request_ = -1000;
 };
@@ -1489,7 +1798,7 @@ int main(int argc, char** argv) {
     bool check_mic = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--version") || !std::strcmp(argv[i], "-V")) {
-            std::puts("0.11.2 (x11-vaapi-pipewire)");
+            std::puts("0.11.3 (x11-vaapi-pipewire)");
             return 0;
         } else if (!std::strcmp(argv[i], "--check-vaapi")) {
             check_only = true;

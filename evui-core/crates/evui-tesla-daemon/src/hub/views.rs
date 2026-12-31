@@ -44,6 +44,11 @@ impl Hub {
 
     pub(super) fn full_view(&mut self) -> FullView {
         if !self.minimized {
+            if self.page_open && matches!(self.page(), FullView::Guide { .. }) {
+                // EvuiOS already shows the connect page in WebView; never cover it with an X11 standby Guide window.
+                self.minimized = true;
+                return FullView::Gone;
+            }
             self.tab_label = None; // Put away again, it starts wide: that is where the window went.
             return self.page();
         }
@@ -780,6 +785,8 @@ impl Hub {
             now_playing: self.now_playing.clone(),
             diagnostics_exported_ms: self.diagnostics_exported_ms,
             diagnostics_error: self.diagnostics_error.clone(),
+            protocol_notice: self.protocol_notice.clone(),
+            protocol_notice_ms: self.protocol_notice_ms,
             error_report: self.cfg.error_reporter.status(),
         }
     }

@@ -43,7 +43,7 @@ use std::time::Duration;
 
 use evui_carplay::airplay_info::CARPLAY_FEATURES;
 use evui_carplay::crypto::AccessoryIdentity;
-use evui_carplay::mdns::{CarPlayMdnsConfig, run_mdns_advertiser};
+use evui_carplay::mdns::{CarPlayMdnsConfig, run_mdns_advertiser_with_nudge};
 use evui_carplay::mfi::{
     MfiAuthenticator, TeslaHardwareMfiChip, select_mfi_identity, verify_mfi_identity,
 };
@@ -322,11 +322,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (carplay_enabled_tx, carplay_enabled_rx) = watch::channel(store.projection_mode().allows_carplay());
     let (android_auto_enabled_tx, android_auto_enabled_rx) =
         watch::channel(store.projection_mode().allows_android_auto());
+    let (scan_mode_tx, scan_mode_rx) = watch::channel(store.projection_mode());
+    let (carplay_restart_tx, carplay_restart_rx) = watch::channel(0u64);
+    let (scan_restart_tx, scan_restart_rx) = watch::channel(0u64);
     let (carplay_no_auto_tx, carplay_no_auto_rx) = watch::channel(store.carplay_no_auto_macs());
     let (carplay_bt_mac_tx, carplay_bt_mac) = watch::channel(None);
     let (carplay_bt_status_tx, carplay_bt_status) = watch::channel(CarPlayBtStatus::default());
     let (aa_bt_status_tx, aa_bt_status) = watch::channel(AaBtStatus::default());
     let (carplay_bt_control_tx, carplay_bt_control_rx) = mpsc::unbounded_channel::<CarPlayBtControl>();
+    let (mdns_nudge_tx, mdns_nudge_rx) = watch::channel(0u64);
 
     let bt_task = tokio::spawn(carplay_bt::run(
         CarPlayBtConfig {
@@ -335,13 +339,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             carplay_port: opts.carplay_port,
             android_auto_port: opts.android_auto_port,
             hotspot: hotspot.clone(),
-            carplay_enabled: carplay_enabled_rx,
+            carplay_enabled: carplay_enabled_rx.clone(),
             android_auto_enabled: android_auto_enabled_rx,
             carplay_no_auto_macs: carplay_no_auto_rx,
             airplay_connected: carplay_airplay_active.clone(),
             android_auto_connected: android_auto_active.clone(),
             os_bt: os_bt_rx,
             os_cmd_tx: os_cmd_tx.clone(),
+            mdns_nudge_tx,
         },
         carplay_bt_mac_tx,
         carplay_bt_status_tx,
@@ -353,8 +358,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mdns_task = if using_car_hotspot && !opts.disable_mdns {
         Some(tokio::spawn(run_carplay_mdns_supervisor(
             hotspot.clone(),
+            carplay_enabled_rx,
+            carplay_restart_rx,
             carplay_identity.clone(),
             opts.carplay_port,
+            mdns_nudge_rx,
             carplay_stopped.clone(),
         )))
     } else {
@@ -403,7 +411,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => tracing::error!("Android Auto port {} unavailable: {e}", opts.android_auto_port),
     }
 
-    tokio::spawn(run_link_scan(leases_rx, busy_rx, phones_tx));
+    tokio::spawn(run_link_scan(leases_rx, busy_rx, scan_mode_rx, scan_restart_rx, phones_tx));
     tokio::spawn(evuios_feed::run(
         opts.evuios_vehicle_socket.clone(),
         car_tx,
@@ -449,6 +457,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         carplay_bt_control: carplay_bt_control_tx,
         carplay_enabled: carplay_enabled_tx,
         android_auto_enabled: android_auto_enabled_tx,
+        scan_mode: scan_mode_tx,
+        carplay_restart: carplay_restart_tx,
+        scan_restart: scan_restart_tx,
         carplay_no_auto_macs: carplay_no_auto_tx,
         carplay_airplay_active,
         android_auto_active,
@@ -496,22 +507,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Keeps the CarPlay mDNS advertiser (`_airplay._tcp.local.` + `_carplay-ctrl._tcp.local.`)
-/// alive whenever the car SoftAP (`ve-evui0` / `192.168.49.1`) is up, and tears it down cleanly
-/// with RFC 6762 TTL=0 goodbye packets whenever the hotspot drops or the daemon stops.
+/// alive ONLY while the car SoftAP (`ve-evui0` / `192.168.49.1`) is up AND CarPlay mode is enabled.
+/// Tears it down cleanly with RFC 6762 TTL=0 goodbye packets whenever CarPlay is disabled, restarted,
+/// the hotspot drops, or the daemon stops.
 async fn run_carplay_mdns_supervisor(
     mut hotspot: watch::Receiver<HotspotStatus>,
+    mut carplay_enabled: watch::Receiver<bool>,
+    mut restart_gen: watch::Receiver<u64>,
     identity: AccessoryIdentity,
     carplay_port: u16,
+    mdns_nudge: watch::Receiver<u64>,
     mut stop: watch::Receiver<bool>,
 ) {
     loop {
         if *stop.borrow() {
             return;
         }
-        let ready = matches!(*hotspot.borrow(), HotspotStatus::Ready { .. });
+        let ready = matches!(*hotspot.borrow(), HotspotStatus::Ready { .. }) && *carplay_enabled.borrow();
         if !ready {
             tokio::select! {
                 r = hotspot.changed() => { if r.is_err() { return; } }
+                r = carplay_enabled.changed() => { if r.is_err() { return; } }
+                r = restart_gen.changed() => { if r.is_err() { return; } let _ = restart_gen.borrow_and_update(); }
                 r = stop.changed() => { if r.is_err() || *stop.borrow() { return; } }
             }
             continue;
@@ -528,7 +545,8 @@ async fn run_carplay_mdns_supervisor(
             features: CARPLAY_FEATURES,
         };
         let (local_stop_tx, local_stop_rx) = watch::channel(false);
-        let mut adv = tokio::spawn(run_mdns_advertiser(cfg, local_stop_rx));
+        let mut adv = tokio::spawn(run_mdns_advertiser_with_nudge(cfg, local_stop_rx, mdns_nudge.clone()));
+        let mut fast_restart = false;
 
         loop {
             tokio::select! {
@@ -545,6 +563,24 @@ async fn run_carplay_mdns_supervisor(
                         break;
                     }
                 }
+                r = carplay_enabled.changed() => {
+                    if r.is_err() || !*carplay_enabled.borrow_and_update() {
+                        local_stop_tx.send_replace(true);
+                        let _ = tokio::time::timeout(Duration::from_secs(1), adv).await;
+                        break;
+                    }
+                }
+                r = restart_gen.changed() => {
+                    if r.is_err() {
+                        return;
+                    }
+                    let _ = restart_gen.borrow_and_update();
+                    tracing::info!("restarting CarPlay mDNS advertiser on user request");
+                    local_stop_tx.send_replace(true);
+                    let _ = tokio::time::timeout(Duration::from_secs(1), adv).await;
+                    fast_restart = true;
+                    break;
+                }
                 r = stop.changed() => {
                     if r.is_err() || *stop.borrow() {
                         local_stop_tx.send_replace(true);
@@ -558,8 +594,9 @@ async fn run_carplay_mdns_supervisor(
         if *stop.borrow() {
             return;
         }
+        let delay = if fast_restart { Duration::from_millis(250) } else { Duration::from_secs(2) };
         tokio::select! {
-            () = tokio::time::sleep(Duration::from_secs(2)) => {}
+            () = tokio::time::sleep(delay) => {}
             _ = stop.changed() => { if *stop.borrow() { return; } }
         }
     }

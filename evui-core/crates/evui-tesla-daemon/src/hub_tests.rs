@@ -54,6 +54,9 @@ struct Bench {
     carplay_pairings: PairingStore,
     carplay_enabled_rx: watch::Receiver<bool>,
     android_auto_enabled_rx: watch::Receiver<bool>,
+    scan_mode_rx: watch::Receiver<crate::store::ProjectionMode>,
+    carplay_restart_rx: watch::Receiver<u64>,
+    scan_restart_rx: watch::Receiver<u64>,
     aa_bt_status_tx: watch::Sender<AaBtStatus>,
     /// Requests to play the phone, for the car.
     switches: mpsc::UnboundedReceiver<()>,
@@ -108,6 +111,9 @@ impl Bench {
         let (carplay_bt_ctrl_tx, carplay_bt_ctrl_rx) = mpsc::unbounded_channel::<CarPlayBtControl>();
         let (carplay_enabled_tx, carplay_enabled_rx) = watch::channel(true);
         let (android_auto_enabled_tx, android_auto_enabled_rx) = watch::channel(true);
+        let (scan_mode_tx, scan_mode_rx) = watch::channel(crate::store::ProjectionMode::Auto);
+        let (carplay_restart_tx, carplay_restart_rx) = watch::channel(0u64);
+        let (scan_restart_tx, scan_restart_rx) = watch::channel(0u64);
         let (carplay_no_auto_tx, _) = watch::channel(std::collections::HashSet::new());
         let carplay_pairings = PairingStore::in_memory();
         let (switch_to_phone, switches) = mpsc::unbounded_channel();
@@ -137,6 +143,9 @@ impl Bench {
             carplay_bt_control: carplay_bt_ctrl_tx,
             carplay_enabled: carplay_enabled_tx,
             android_auto_enabled: android_auto_enabled_tx,
+            scan_mode: scan_mode_tx,
+            carplay_restart: carplay_restart_tx,
+            scan_restart: scan_restart_tx,
             carplay_no_auto_macs: carplay_no_auto_tx,
             carplay_airplay_active: Arc::new(AtomicBool::new(false)),
             android_auto_active: Arc::new(AtomicBool::new(false)),
@@ -189,6 +198,9 @@ impl Bench {
             carplay_pairings,
             carplay_enabled_rx,
             android_auto_enabled_rx,
+            scan_mode_rx,
+            carplay_restart_rx,
+            scan_restart_rx,
             aa_bt_status_tx,
             switches,
             _carplay: carplay,
@@ -813,10 +825,49 @@ async fn the_page_does_everything_the_window_can() {
     b.tap_on_page(NAME, "显示画面").await;
     b.plays().await;
     b.tap_on_page(NAME, "断开").await;
-    b.shows(guide(vec![ready_row()])).await;
+    b.shows(FullView::Tab("EVUI")).await;
     b.tap_on_page("小米 17 可以投屏", "连接").await;
     b.plays().await;
     b.phone_gets("a second pairing", |v| v["event"] == "paired" && v["resumed"] == true).await;
+}
+
+#[tokio::test]
+async fn disconnecting_in_evuios_auto_minimizes_and_never_traps_on_guide() {
+    let b = Bench::start_as(true, true).await;
+    let page = |open: bool| std::fs::write(b.dir.join("page.json"), format!(r#"{{"open":{open}}}"#)).unwrap();
+    let gone = encode_layout_ipc(HeadunitViewportLayout::Hidden);
+
+    // 1. Opening EvuiOS WebApp while idle immediately hides the redundant X11 standby Guide window.
+    page(true);
+    let mut place = b.fanout.presenter_layout.subscribe();
+    tokio::time::timeout(Duration::from_secs(3), place.wait_for(|p| p.as_ref() == Some(&gone)))
+        .await
+        .expect("idle X11 Guide must hide when EvuiOS page is open")
+        .unwrap();
+
+    // 2. When phone connects and plays, projection shows; when phone disconnects cleanly, X11 hides again (never Guide).
+    b.phone_appears().await;
+    b.plays().await;
+    b.window_becomes(FULL).await;
+    b.phone.commands.send(PhoneCommand::Close(4005)).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), place.wait_for(|p| p.as_ref() == Some(&gone)))
+        .await
+        .expect("clean disconnect with EvuiOS page open must hide X11 window immediately")
+        .unwrap();
+
+    // 3. With EvuiOS page closed, an abrupt disconnect followed by phone leaving scan auto-minimizes to Tab/Gone.
+    page(false);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    b.tap_on_page("小米 17 可以投屏", "连接").await;
+    b.plays().await;
+    b.phone.commands.send(PhoneCommand::Close(1001)).unwrap();
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    b.phones.send(Scan { phones: vec![], joined: true }).await.unwrap();
+    b.shows(FullView::Tab("EVUI")).await;
+    tokio::time::timeout(Duration::from_secs(4), place.wait_for(|p| p.as_ref() == Some(&gone)))
+        .await
+        .expect("abrupt disconnect after phone leaves scan must hide X11 window")
+        .unwrap();
 }
 
 #[tokio::test]
@@ -1458,11 +1509,13 @@ async fn projection_mode_hotspot_control_and_truthful_carplay_status() {
     b.phone_appears().await;
     b.phone_stays_quiet(Duration::from_millis(500)).await;
 
-    // Switching mode to "evui" disables CarPlay trigger and immediately auto-connects the waiting EVUI phone.
+    // Switching mode to "evui" disables CarPlay trigger and enables EVUI scanning & auto-connect.
     send_req(r#"{"do":"set_projection_mode","phone":"evui"}"#);
     let st = wait_status(Box::new(|v| v["projection_mode"] == "evui" && v["carplay"]["stage"] == "paused_by_mode")).await;
     assert_eq!(st["carplay"]["ready"], false);
     assert!(!*b.carplay_enabled_rx.borrow());
+    assert_eq!(*b.scan_mode_rx.borrow(), crate::store::ProjectionMode::Evui);
+    b.phone_appears().await;
     b.plays().await;
     let st = wait_status(Box::new(|v| {
         v["state"] == "projecting" && v["phone"]["connected"] == true && v["phone"]["protocol"] == "evui"
@@ -1950,4 +2003,92 @@ async fn carplay_advanced_settings_multi_iphone_and_diagnostics_export() {
     assert!(!diag.contains("02:00:00:AA:BB:CC"), "full BT MAC leaked!");
     assert!(diag.contains("XX:XX:XX:XX:BB:CC"));
     assert!(!diag.contains("AA:BB:CC:DD:EE:02"), "iPhone MAC leaked!");
+}
+
+#[tokio::test]
+async fn mode_switch_gates_protocols_aborts_disallowed_session_and_restarts_individual_protocol() {
+    use crate::store::ProjectionMode;
+    use serde_json::Value;
+
+    let mut b = Bench::start_as(true, true).await;
+    let status_path = b.dir.join("status.json");
+    let wait_status = |pred: Box<dyn Fn(&Value) -> bool>| {
+        let path = status_path.clone();
+        async move {
+            for _ in 0..80 {
+                if let Ok(raw) = std::fs::read(&path)
+                    && let Ok(v) = serde_json::from_slice::<Value>(&raw)
+                    && pred(&v)
+                {
+                    return v;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("status.json never matched predicate; latest={:?}", std::fs::read_to_string(&path));
+        }
+    };
+
+    // Start in Auto mode with an active EVUI session projecting.
+    b.phone_appears().await;
+    b.plays().await;
+    wait_status(Box::new(|v| v["state"] == "projecting" && v["phone"]["protocol"] == "evui")).await;
+
+    // 1. Restarting EVUI protocol aborts the active EVUI session, bumps scan_restart, and publishes protocol_notice.
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"restart_protocol","phone":"evui"}"#).unwrap();
+    let st = wait_status(Box::new(|v| {
+        v["protocol_notice"].as_str().is_some_and(|s| s.contains("EVUI")) && v["protocol_notice_ms"].is_u64()
+    }))
+    .await;
+    assert_eq!(*b.scan_restart_rx.borrow(), 1);
+    assert!(st["state"] != "projecting", "restarting EVUI must abort active EVUI session");
+
+    // 2. Reconnect EVUI, then switch mode to `carplay`: must abort active EVUI session, gate scan_mode/AA off, keep CarPlay on.
+    b.phone_appears().await;
+    b.plays().await;
+    wait_status(Box::new(|v| v["state"] == "projecting" && v["phone"]["protocol"] == "evui")).await;
+
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"set_projection_mode","phone":"carplay"}"#).unwrap();
+    let st = wait_status(Box::new(|v| v["projection_mode"] == "carplay" && v["state"] != "projecting")).await;
+    assert_eq!(*b.scan_mode_rx.borrow(), ProjectionMode::CarPlay);
+    assert!(*b.carplay_enabled_rx.borrow());
+    assert!(!*b.android_auto_enabled_rx.borrow());
+    assert!(
+        st["devices"].as_array().unwrap().iter().all(|d| d["present"] == false),
+        "disallowed EVUI phone must not remain present after mode switch"
+    );
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), b.carplay_bt_ctrl_rx.recv()).await.unwrap(),
+        Some(CarPlayBtControl::ReconnectNow)
+    );
+
+    // 3. Per-protocol restart for CarPlay bumps carplay_restart and sends RestartCarPlay.
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"restart_protocol","phone":"carplay"}"#).unwrap();
+    wait_status(Box::new(|v| {
+        v["protocol_notice"].as_str().is_some_and(|s| s.contains("CarPlay"))
+    }))
+    .await;
+    assert_eq!(*b.carplay_restart_rx.borrow(), 1);
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), b.carplay_bt_ctrl_rx.recv()).await.unwrap(),
+        Some(CarPlayBtControl::RestartCarPlay)
+    );
+
+    // 4. Per-protocol restart for Android Auto sends RestartAndroidAuto.
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"restart_protocol","phone":"android_auto"}"#).unwrap();
+    wait_status(Box::new(|v| {
+        v["protocol_notice"].as_str().is_some_and(|s| s.contains("Android Auto"))
+    }))
+    .await;
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), b.carplay_bt_ctrl_rx.recv()).await.unwrap(),
+        Some(CarPlayBtControl::RestartAndroidAuto)
+    );
+
+    // 5. Per-protocol restart for CarLife (also via "carwith" alias) bumps scan_restart.
+    std::fs::write(b.dir.join("request.json"), r#"{"do":"restart_protocol","phone":"carlife"}"#).unwrap();
+    wait_status(Box::new(|v| {
+        v["protocol_notice"].as_str().is_some_and(|s| s.contains("CarLife"))
+    }))
+    .await;
+    assert_eq!(*b.scan_restart_rx.borrow(), 2);
 }

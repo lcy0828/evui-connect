@@ -60,10 +60,13 @@ impl CarPlayMdnsConfig {
             .take(36)
             .collect();
         let clean = label.trim_matches('-');
-        if clean.is_empty() {
+        let lower = clean.to_ascii_lowercase();
+        if lower.is_empty() {
             "evui-tesla.local.".to_owned()
+        } else if lower.starts_with("evui-") {
+            format!("{lower}.local.")
         } else {
-            format!("evui-{}.local.", clean.to_ascii_lowercase())
+            format!("evui-{lower}.local.")
         }
     }
 }
@@ -370,6 +373,16 @@ fn open_standard_udp_5353(iface: &str, ipv4: Ipv4Addr) -> io::Result<std::net::U
     }
     sock.set_multicast_ttl_v4(255)?;
     sock.set_multicast_loop_v4(true)?;
+    let mif = libc::in_addr { s_addr: u32::from_ne_bytes(ipv4.octets()) };
+    unsafe {
+        let _ = libc::setsockopt(
+            fd,
+            libc::IPPROTO_IP,
+            libc::IP_MULTICAST_IF,
+            (&raw const mif).cast(),
+            std::mem::size_of::<libc::in_addr>() as libc::socklen_t,
+        );
+    }
     sock.join_multicast_v4(&MDNS_V4, &ipv4)?;
     sock.set_read_timeout(Some(Duration::from_millis(200)))?;
     Ok(sock)
@@ -505,17 +518,20 @@ impl RawLinuxMdns {
         let pkt = build_udp_v4_datagram(self.ipv4, MDNS_V4, MDNS_PORT, MDNS_PORT, payload);
         let mut dst: libc::sockaddr_in = unsafe { std::mem::zeroed() };
         dst.sin_family = libc::AF_INET as libc::sa_family_t;
-        dst.sin_port = MDNS_PORT.to_be();
+        dst.sin_port = 0;
         dst.sin_addr.s_addr = u32::from_ne_bytes(MDNS_V4.octets());
-        unsafe {
-            let _ = libc::sendto(
+        let rc = unsafe {
+            libc::sendto(
                 self.tx_fd.0,
                 pkt.as_ptr().cast(),
                 pkt.len(),
                 0,
                 (&raw const dst).cast(),
                 std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
-            );
+            )
+        };
+        if rc < 0 {
+            tracing::debug!(err = %io::Error::last_os_error(), "raw mDNS sendto failed");
         }
     }
 
@@ -543,6 +559,17 @@ impl RawLinuxMdns {
 
 /// Run the CarPlay mDNS advertiser on a blocking thread until `stop` becomes `true`.
 pub async fn run_mdns_advertiser(cfg: CarPlayMdnsConfig, stop: watch::Receiver<bool>) -> io::Result<()> {
+    let (_tx, nudge) = watch::channel(0u64);
+    run_mdns_advertiser_with_nudge(cfg, stop, nudge).await
+}
+
+/// Run the CarPlay mDNS advertiser and re-burst announcements whenever `nudge` increments
+/// (e.g. immediately when iAP2 sends `0x5703` or `0x4301` so iPhone discovers `_airplay._tcp` immediately).
+pub async fn run_mdns_advertiser_with_nudge(
+    cfg: CarPlayMdnsConfig,
+    stop: watch::Receiver<bool>,
+    nudge: watch::Receiver<u64>,
+) -> io::Result<()> {
     tokio::task::spawn_blocking(move || {
         let transport = MdnsTransport::open(&cfg.iface, cfg.ipv4)?;
         let airplay_pkt = build_service_packet(&cfg, "_airplay._tcp.local.", DEFAULT_TTL);
@@ -556,13 +583,22 @@ pub async fn run_mdns_advertiser(cfg: CarPlayMdnsConfig, stop: watch::Receiver<b
         };
 
         announce(&transport);
-        let started = std::time::Instant::now();
+        let mut burst_origin = std::time::Instant::now();
         let mut next_burst_idx = 0usize;
-        const BURST_SECS: [u64; 3] = [1, 3, 10];
-        let mut last_periodic = started;
+        const BURST_MS: [u128; 4] = [500, 1500, 3500, 8000];
+        let mut last_periodic = burst_origin;
+        let mut last_nudge = *nudge.borrow();
         let mut buf = [0u8; 2048];
 
         while !*stop.borrow() {
+            let cur_nudge = *nudge.borrow();
+            if cur_nudge != last_nudge {
+                last_nudge = cur_nudge;
+                announce(&transport);
+                burst_origin = std::time::Instant::now();
+                next_burst_idx = 0;
+                last_periodic = burst_origin;
+            }
             if let Some(query) = transport.recv(&mut buf) {
                 for svc in matched_query_services(&query, &cfg) {
                     if svc == "_airplay._tcp.local." {
@@ -573,11 +609,11 @@ pub async fn run_mdns_advertiser(cfg: CarPlayMdnsConfig, stop: watch::Receiver<b
                 }
             }
             let now = std::time::Instant::now();
-            if next_burst_idx < BURST_SECS.len() && now.duration_since(started).as_secs() >= BURST_SECS[next_burst_idx] {
+            if next_burst_idx < BURST_MS.len() && now.duration_since(burst_origin).as_millis() >= BURST_MS[next_burst_idx] {
                 announce(&transport);
                 next_burst_idx += 1;
                 last_periodic = now;
-            } else if now.duration_since(last_periodic) >= Duration::from_secs(45) {
+            } else if now.duration_since(last_periodic) >= Duration::from_secs(15) {
                 announce(&transport);
                 last_periodic = now;
             }
@@ -611,6 +647,7 @@ mod tests {
     #[test]
     fn encodes_service_response_and_matches_queries() {
         let cfg = sample_cfg();
+        assert_eq!(cfg.host_name(), "evui-tesla.local.");
         let pkt = build_service_packet(&cfg, "_airplay._tcp.local.", DEFAULT_TTL);
         assert_eq!(&pkt[2..4], &0x8400u16.to_be_bytes());
         assert_eq!(u16::from_be_bytes([pkt[6], pkt[7]]), 5);

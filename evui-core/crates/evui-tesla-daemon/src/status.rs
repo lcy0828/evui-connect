@@ -138,6 +138,10 @@ pub struct AppStatus {
     pub diagnostics_exported_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diagnostics_error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol_notice: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub protocol_notice_ms: Option<u64>,
     pub error_report: ErrorReportStatus,
 }
 
@@ -193,6 +197,7 @@ pub enum Request {
     ClearCarplayPairings,
     SetAudioMode(String),
     SetProjectionMode(String),
+    RestartProtocol(String),
     SetHotspotEnabled(String),
     SetShareCellular(String),
     SetAutoHotspot(String),
