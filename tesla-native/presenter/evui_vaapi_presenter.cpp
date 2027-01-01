@@ -382,7 +382,7 @@ public:
         ctx_->thread_count = 1; // Frame threading would delay every picture by one frame per thread.
         if (hw_dev_) {
             ctx_->hw_device_ctx = av_buffer_ref(hw_dev_);
-            ctx_->extra_hw_frames = 2; // `last_`, also while the next one is put on the screen.
+            ctx_->extra_hw_frames = 6; // Headroom for DPB + `last_` + X11 DRI3 Present scanout without surface stalls.
             ctx_->get_format = [](AVCodecContext*, const enum AVPixelFormat* fmts) {
                 for (const auto* p = fmts; *p != AV_PIX_FMT_NONE; ++p) {
                     if (*p == AV_PIX_FMT_VAAPI) return AV_PIX_FMT_VAAPI;
@@ -417,10 +417,13 @@ public:
 
     /// A phone whose screen stands still sends nothing new, so the window has to be able to come back by itself.
     void show_again(const evui::tesla::Area& target) {
+        invalidate_bars();
         if (last_->width <= 0) return;
         if (look_again_) look_at_phone();
         present(target);
     }
+
+    void invalidate_bars() { bars_valid_ = false; }
 
     /// The window has changed, and the phone needs a moment to lay itself out anew. Meanwhile its picture stays where it
     /// is on the screen, rather than shrink between black bars only to be replaced.
@@ -472,32 +475,51 @@ private:
         placement_.to.x += target.x;
         placement_.to.y += target.y;
         const Area &from = placement_.from, &to = placement_.to;
-        XSetForeground(dpy_, gc_, stays ? backdrop_ : BlackPixel(dpy_, DefaultScreen(dpy_)));
-        if (to.height < win_h) {
-            if (to.y > target.y) {
-                XFillRectangle(dpy_, win_, gc_, target.x, target.y, unsigned(win_w), unsigned(to.y - target.y));
+        const unsigned long bar_color = stays ? backdrop_ : BlackPixel(dpy_, DefaultScreen(dpy_));
+        const bool need_bars = (to.height < win_h) || (to.width < win_w);
+        const bool bars_changed = !bars_valid_ || !(bars_target_ == target) || !(bars_to_ == to) || bars_color_ != bar_color;
+        if (need_bars && bars_changed) {
+            XSetForeground(dpy_, gc_, bar_color);
+            if (to.height < win_h) {
+                if (to.y > target.y) {
+                    XFillRectangle(dpy_, win_, gc_, target.x, target.y, unsigned(win_w), unsigned(to.y - target.y));
+                }
+                const int bot = to.y + to.height;
+                if (bot < target.y + win_h) {
+                    XFillRectangle(dpy_, win_, gc_, target.x, bot, unsigned(win_w), unsigned(target.y + win_h - bot));
+                }
             }
-            const int bot = to.y + to.height;
-            if (bot < target.y + win_h) {
-                XFillRectangle(dpy_, win_, gc_, target.x, bot, unsigned(win_w), unsigned(target.y + win_h - bot));
+            if (to.width < win_w) {
+                if (to.x > target.x) {
+                    XFillRectangle(dpy_, win_, gc_, target.x, target.y, unsigned(to.x - target.x), unsigned(win_h));
+                }
+                const int right = to.x + to.width;
+                if (right < target.x + win_w) {
+                    XFillRectangle(dpy_, win_, gc_, right, target.y, unsigned(target.x + win_w - right), unsigned(win_h));
+                }
             }
         }
-        if (to.width < win_w) {
-            if (to.x > target.x) {
-                XFillRectangle(dpy_, win_, gc_, target.x, target.y, unsigned(to.x - target.x), unsigned(win_h));
-            }
-            const int right = to.x + to.width;
-            if (right < target.x + win_w) {
-                XFillRectangle(dpy_, win_, gc_, right, target.y, unsigned(target.x + win_w - right), unsigned(win_h));
-            }
-        }
+        bars_valid_ = true;
+        bars_target_ = target;
+        bars_to_ = to;
+        bars_color_ = bar_color;
         if (still_ && present_dimmed(from, to)) return true;
         if (last_->format == AV_PIX_FMT_VAAPI) {
             const auto surface = VASurfaceID(reinterpret_cast<uintptr_t>(last_->data[3]));
-            if (vaSyncSurface(va_dpy_, surface) != VA_STATUS_SUCCESS) return false;
-            const unsigned flags = is_bt709() ? VA_SRC_BT709 : VA_SRC_BT601;
+            // Do NOT call blocking `vaSyncSurface` on the 60fps hot path: Mesa Gallium `radeonsi`
+            // `vlVaPutSurface` synchronizes on the GPU command stream without stalling the CPU pipeline.
+            const unsigned base_flags = is_bt709() ? VA_SRC_BT709 : VA_SRC_BT601;
+            const bool scaled = (from.width != to.width) || (from.height != to.height);
+            if (scaled && va_hq_scaling_) {
+                if (vaPutSurface(va_dpy_, surface, win_, int16_t(from.x), int16_t(from.y), uint16_t(from.width), uint16_t(from.height),
+                                 int16_t(to.x), int16_t(to.y), uint16_t(to.width), uint16_t(to.height), nullptr, 0,
+                                 base_flags | VA_FILTER_SCALING_HQ) == VA_STATUS_SUCCESS) {
+                    return true;
+                }
+                va_hq_scaling_ = false;
+            }
             return vaPutSurface(va_dpy_, surface, win_, int16_t(from.x), int16_t(from.y), uint16_t(from.width), uint16_t(from.height),
-                                int16_t(to.x), int16_t(to.y), uint16_t(to.width), uint16_t(to.height), nullptr, 0, flags) == VA_STATUS_SUCCESS;
+                                int16_t(to.x), int16_t(to.y), uint16_t(to.width), uint16_t(to.height), nullptr, 0, base_flags) == VA_STATUS_SUCCESS;
         }
         return present_cpu(*last_, from, to, 256);
     }
@@ -584,16 +606,45 @@ private:
         const int gv = hd ? (full ? 30679 : 34925) : (full ? 46802 : 53279);
         const int bu = hd ? (full ? 121609 : 138438) : (full ? 116130 : 132201);
         auto clamp = [light](int v) { return uint32_t(std::clamp(v >> 16, 0, 255) * light >> 8); };
+        const bool exact_1to1 = (from.width == win_w && from.height == win_h);
+        const int max_sx = std::max(0, pic.width - 1);
+        const int max_sy = std::max(0, pic.height - 1);
         for (int y = 0; y < win_h; ++y) {
-            const int sy = from.y + int(int64_t(y) * from.height / win_h);
-            const uint8_t* yp = pic.data[0] + ptrdiff_t(sy) * pic.linesize[0];
-            const uint8_t* up = pic.data[1] + ptrdiff_t(sy / 2) * pic.linesize[1];
-            const uint8_t* vp = pairs ? up + 1 : pic.data[2] + ptrdiff_t(sy / 2) * pic.linesize[2];
             uint32_t* out = rgb_.data() + size_t(y) * size_t(win_w);
+            if (exact_1to1) {
+                const int sy = std::min(from.y + y, max_sy);
+                const uint8_t* yp = pic.data[0] + ptrdiff_t(sy) * pic.linesize[0];
+                const uint8_t* up = pic.data[1] + ptrdiff_t(sy / 2) * pic.linesize[1];
+                const uint8_t* vp = pairs ? up + 1 : pic.data[2] + ptrdiff_t(sy / 2) * pic.linesize[2];
+                for (int x = 0; x < win_w; ++x) {
+                    const int sx = std::min(from.x + x, max_sx);
+                    const int c = pairs ? sx / 2 * 2 : sx / 2;
+                    const int l = (yp[sx] - y0) * ys + 32768, u = up[c] - 128, v = vp[c] - 128;
+                    out[x] = (clamp(l + rv * v) << 16) | (clamp(l - gu * u - gv * v) << 8) | clamp(l + bu * u);
+                }
+                continue;
+            }
+            // Fast fixed-point bilinear luma interpolation so scaled text & maps stay crisp on CPU fallback.
+            const int64_t fy_fixed = (int64_t(from.y) << 8) + ((int64_t(y) * from.height << 8) / win_h);
+            const int sy0 = std::min(int(fy_fixed >> 8), max_sy);
+            const int sy1 = std::min(sy0 + 1, max_sy);
+            const int wy = int(fy_fixed & 255);
+            const int iwy = 256 - wy;
+            const uint8_t* yp0 = pic.data[0] + ptrdiff_t(sy0) * pic.linesize[0];
+            const uint8_t* yp1 = pic.data[0] + ptrdiff_t(sy1) * pic.linesize[0];
+            const uint8_t* up = pic.data[1] + ptrdiff_t(sy0 / 2) * pic.linesize[1];
+            const uint8_t* vp = pairs ? up + 1 : pic.data[2] + ptrdiff_t(sy0 / 2) * pic.linesize[2];
             for (int x = 0; x < win_w; ++x) {
-                const int sx = from.x + int(int64_t(x) * from.width / win_w);
-                const int c = pairs ? sx / 2 * 2 : sx / 2;
-                const int l = (yp[sx] - y0) * ys + 32768, u = up[c] - 128, v = vp[c] - 128;
+                const int64_t fx_fixed = (int64_t(from.x) << 8) + ((int64_t(x) * from.width << 8) / win_w);
+                const int sx0 = std::min(int(fx_fixed >> 8), max_sx);
+                const int sx1 = std::min(sx0 + 1, max_sx);
+                const int wx = int(fx_fixed & 255);
+                const int iwx = 256 - wx;
+                const int y_top = yp0[sx0] * iwx + yp0[sx1] * wx;
+                const int y_bot = yp1[sx0] * iwx + yp1[sx1] * wx;
+                const int y_interp = (y_top * iwy + y_bot * wy + 32768) >> 16;
+                const int c = pairs ? sx0 / 2 * 2 : sx0 / 2;
+                const int l = (y_interp - y0) * ys + 32768, u = up[c] - 128, v = vp[c] - 128;
                 out[x] = (clamp(l + rv * v) << 16) | (clamp(l - gu * u - gv * v) << 8) | clamp(l + bu * u);
             }
         }
@@ -612,6 +663,11 @@ private:
     GC gc_;
     VADisplay va_dpy_ = nullptr;
     bool va_ready_ = false;
+    bool va_hq_scaling_ = true;
+    bool bars_valid_ = false;
+    evui::tesla::Area bars_target_{};
+    evui::tesla::Area bars_to_{};
+    unsigned long bars_color_ = 0;
     unsigned long backdrop_ = 0;
     bool still_ = false;
     AVBufferRef* hw_dev_ = nullptr;
@@ -819,15 +875,27 @@ public:
                         const double sy = scale(s.raw_y, min_y_, max_y_, screen_h_);
                         if (!s.was_down && down) {
                             s.was_down = true;
+                            s.pending_move = false;
                             on_event(kDown, idx, sx, sy);
                         } else if (s.was_down && !down) {
                             s.was_down = false;
+                            s.pending_move = false;
                             on_event(kUp, idx, sx, sy);
                         } else if (s.was_down && down) {
-                            on_event(kMove, idx, sx, sy);
+                            // Coalesce burst kMove reports within the same evdev drain batch.
+                            s.pending_move = true;
+                            s.move_x = sx;
+                            s.move_y = sy;
                         }
                     }
                 }
+            }
+        }
+        for (int idx = 0; idx < int(slots_.size()); ++idx) {
+            auto& s = slots_[size_t(idx)];
+            if (s.pending_move) {
+                s.pending_move = false;
+                on_event(kMove, idx, s.move_x, s.move_y);
             }
         }
     }
@@ -843,8 +911,11 @@ private:
         int32_t tracking_id = -1;
         int32_t raw_x = 0;
         int32_t raw_y = 0;
+        double move_x = 0.0;
+        double move_y = 0.0;
         bool was_down = false;
         bool dirty = false;
+        bool pending_move = false;
     };
 
     int fd_ = -1;
@@ -982,6 +1053,17 @@ private:
     }
 
     void send_touch(uint8_t phase, int slot, double x, double y) {
+        // Throttle high-rate touchscreen move bursts (~83 Hz max per finger) so 200+ Hz evdev sensors
+        // never flood wireless CarWith/CarPlay TCP channels or Android's 60 Hz UI thread.
+        if (slot >= 0 && slot < int(last_move_ms_.size())) {
+            const int64_t now_mono = monotonic_ms();
+            if (phase == kMove) {
+                if (now_mono - last_move_ms_[size_t(slot)] < 12) return;
+                last_move_ms_[size_t(slot)] = now_mono;
+            } else {
+                last_move_ms_[size_t(slot)] = 0;
+            }
+        }
         std::vector<uint8_t> body{phase, uint8_t(slot)};
         double nx = 0, ny = 0;
         decoder_.locate(x, y, nx, ny);
@@ -1097,6 +1179,7 @@ private:
         const auto result = decoder_.decode(data, len, video_rect_, show);
         follow_picture();
         if (result == VideoDecoder::Result::kShown) {
+            if (show) XFlush(dpy_);
             pending_since_ = -1;
             return show;
         }
@@ -1768,6 +1851,7 @@ private:
     std::array<bool, 10> on_phone_{};
     std::array<bool, 10> evdev_owned_{};
     std::array<bool, 10> evdev_on_keyboard_{};
+    std::array<int64_t, 10> last_move_ms_{};
     int64_t pending_since_ = -1;
     int64_t last_keyframe_request_ = -1000;
 };
@@ -1798,7 +1882,7 @@ int main(int argc, char** argv) {
     bool check_mic = false;
     for (int i = 1; i < argc; ++i) {
         if (!std::strcmp(argv[i], "--version") || !std::strcmp(argv[i], "-V")) {
-            std::puts("0.11.3 (x11-vaapi-pipewire)");
+            std::puts("0.11.4 (x11-vaapi-pipewire)");
             return 0;
         } else if (!std::strcmp(argv[i], "--check-vaapi")) {
             check_only = true;

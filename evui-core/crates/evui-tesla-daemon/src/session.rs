@@ -114,7 +114,15 @@ impl Router {
             }
             Some(SessionCommands::CarPlay(tx)) => drop(tx.try_send(CarPlaySessionCommand::SetLayout(layout))),
             Some(SessionCommands::AndroidAuto(tx)) => drop(tx.try_send(AndroidAutoCommand::SetLayout(layout))),
-            Some(SessionCommands::CarLife(_)) | None => {}
+            Some(SessionCommands::CarLife(tx)) => {
+                if let Some((width, height)) = layout.dimensions() {
+                    let _ = tx.try_send(CarLifeInputCommand::SetViewport {
+                        width: u32::from(width),
+                        height: u32::from(height),
+                    });
+                }
+            }
+            None => {}
         }
     }
 

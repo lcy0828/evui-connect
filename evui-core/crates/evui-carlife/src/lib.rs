@@ -19,7 +19,7 @@ use evui_media_bus::{
     SessionLifecycle, TouchPhase, VideoCodecKind, VideoStreamConfig,
 };
 use thiserror::Error;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::sync::mpsc;
 
@@ -74,17 +74,21 @@ pub struct CarLifeFormat {
 }
 
 impl CarLifeFormat {
-    /// Selects a 16-macroblock-aligned 16:9 H.264 encoder resolution safe for Android hardware
-    /// `MediaCodec` (`c2.qti.avc.encoder`) in both Baidu CarLife and Xiaomi `com.baidu.carlife.xiaomi`.
-    /// Tesla's 1040px-tall projection area (both 1180×1040 split and 1920×1040 fullscreen) looks
-    /// noticeably blurry when fed 720p; always negotiate crisp 1920×1080 unless the target viewport
-    /// itself is genuinely sub-HD (`<= 800px` wide).
-    pub const fn for_headunit_viewport(viewport_w: u32, _viewport_h: u32, fps: u32) -> Self {
-        if viewport_w <= 800 {
-            Self { width: 1280, height: 720, fps }
-        } else {
-            Self { width: 1920, height: 1080, fps }
+    /// Selects a 16-macroblock-aligned H.264 encoder resolution matching the exact Tesla projection
+    /// viewport aspect ratio so Qualcomm/MTK AVC encoders (`c2.qti.avc.encoder`) in Xiaomi CarWith
+    /// and Baidu CarLife render crisp, zero-letterbox frames:
+    /// - `FullWidth`   (`1920×1040`) -> `1920×1040` (exact 1:1 native pixel match, zero scaling blur)
+    /// - `SideCluster` (`1730×1040`) -> `1728×1040` (0.1% diff, zero black bars)
+    /// - `RightSplit`  (`1180×1040`) -> `1184×1040` (0.3% diff, fills split pane cleanly)
+    pub const fn for_headunit_viewport(viewport_w: u32, viewport_h: u32, fps: u32) -> Self {
+        if viewport_w <= 800 || viewport_h < 360 {
+            return Self { width: 1280, height: 720, fps };
         }
+        let w = (viewport_w + 8) & !15;
+        let h = (viewport_h + 8) & !15;
+        let w = if w < 640 { 640 } else if w > 1920 { 1920 } else { w };
+        let h = if h < 360 { 360 } else if h > 1200 { 1200 } else { h };
+        Self { width: w, height: h, fps }
     }
 }
 
@@ -108,6 +112,8 @@ pub enum CarLifeInputCommand {
     },
     /// Normalized `[0.0, 1.0]` touch converted using active negotiated `CarLifeFormat`.
     NormalizedTouch(NormalizedTouch),
+    /// Request a new 16-aligned viewport resolution when the headunit switches between split and fullscreen.
+    SetViewport { width: u32, height: u32 },
     SemanticKey(SemanticKey),
     Disconnect,
 }
@@ -685,7 +691,7 @@ pub async fn run_wireless_carlife_session_with_cmd(
         Ok::<_, CarLifeError>((video_stream, touch_stream, aux_tasks))
     };
 
-    let ((mut video_stream, mut touch_stream, mut aux_tasks), (format, initial_peer)) = tokio::try_join!(
+    let ((video_stream, mut touch_stream, mut aux_tasks), (format, initial_peer)) = tokio::try_join!(
         connect_critical,
         async {
             match tokio::time::timeout(
@@ -706,6 +712,15 @@ pub async fn run_wireless_carlife_session_with_cmd(
     if let Some(name) = initial_peer {
         sink.on_peer_name(ProtocolKind::CarLife, name);
     }
+    tracing::info!(
+        requested_w = requested.width,
+        requested_h = requested.height,
+        requested_fps = requested.fps,
+        negotiated_w = format.width,
+        negotiated_h = format.height,
+        negotiated_fps = format.fps,
+        "CarLife video format negotiated"
+    );
 
     // Send VIDEO_START + GO_TO_FOREGROUND before draining frames so both Baidu CarLife and
     // Xiaomi `com.baidu.carlife.xiaomi` transition their virtual display encoder into active output.
@@ -715,15 +730,35 @@ pub async fn run_wireless_carlife_session_with_cmd(
 
     sink.on_lifecycle(ProtocolKind::CarLife, SessionLifecycle::Streaming);
 
+    let active_format = Arc::new(std::sync::Mutex::new(format));
     let mut annex_b = H264AnnexBInjector::new();
-    let mut config_announced = false;
+    let mut announced_format: Option<CarLifeFormat> = None;
     let mut sequence: u32 = 0;
 
     // `read_exact` loses already-consumed bytes when a `select!` branch cancels it, which desynchronizes the
     // stream on the first touch that lands mid-frame. Keep `:7240` reader + auto-responder in its own task
-    // so late `MD_AUTHEN_RESPONSE`, `FEATURE_CONFIG_REQUEST`, `MD_INFO`, and heartbeats are answered promptly.
+    // so late `MD_AUTHEN_RESPONSE`, `FEATURE_CONFIG_REQUEST`, `MD_INFO`, dynamic `VIDEO_READY`, and heartbeats
+    // are handled promptly while also accepting outbound viewport resize requests.
     let (cmd_end_tx, mut cmd_end_rx) = mpsc::channel::<CarLifeError>(1);
+    let (cmd_out_tx, mut cmd_out_rx) = mpsc::channel::<Bytes>(16);
+    let cmd_end_wr = cmd_end_tx.clone();
+    aux_tasks.spawn(async move {
+        while let Some(pkt) = cmd_out_rx.recv().await {
+            if cmd_wr.write_all(&pkt).await.is_err() || cmd_wr.flush().await.is_err() {
+                let _ = cmd_end_wr
+                    .send(CarLifeError::Io(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "CarLife command write closed",
+                    )))
+                    .await;
+                break;
+            }
+        }
+    });
     let sink_cmd = sink.clone();
+    let fmt_cmd = active_format.clone();
+    let cmd_out_reply = cmd_out_tx.clone();
+    let cmd_end_rd = cmd_end_tx.clone();
     aux_tasks.spawn(async move {
         loop {
             match read_command_packet(&mut cmd_rd).await {
@@ -732,30 +767,42 @@ pub async fn run_wireless_carlife_session_with_cmd(
                         sink_cmd.on_peer_name(ProtocolKind::CarLife, name);
                     }
                 }
+                Ok((MSG_VIDEO_READY, payload)) => {
+                    if let Ok([width, height, fps]) = decode_first_three_varints(&payload)
+                        && (320..=4096).contains(&width)
+                        && (180..=2160).contains(&height)
+                        && width % 2 == 0
+                        && height % 2 == 0
+                        && (1..=240).contains(&fps)
+                    {
+                        let next = CarLifeFormat { width, height, fps };
+                        let prev = *fmt_cmd.lock().unwrap();
+                        if next != prev {
+                            tracing::info!(prev = ?prev, next = ?next, "CarLife video format updated mid-session");
+                            *fmt_cmd.lock().unwrap() = next;
+                            let _ = cmd_out_reply.try_send(encode_varint_message(MSG_VIDEO_START, &[]));
+                        }
+                    }
+                }
                 Ok((msg_type, _)) => {
                     if let Some(reply) = auto_command_reply(msg_type)
-                        && (cmd_wr.write_all(&reply).await.is_err() || cmd_wr.flush().await.is_err())
+                        && cmd_out_reply.send(reply).await.is_err()
                     {
-                        let _ = cmd_end_tx
-                            .send(CarLifeError::Io(std::io::Error::new(
-                                std::io::ErrorKind::BrokenPipe,
-                                "CarLife command write closed",
-                            )))
-                            .await;
                         break;
                     }
                 }
                 Err(e) => {
-                    let _ = cmd_end_tx.send(e).await;
+                    let _ = cmd_end_rd.send(e).await;
                     break;
                 }
             }
         }
     });
-    let (video_tx, mut video_rx) = mpsc::channel(8);
+    let (video_tx, mut video_rx) = mpsc::channel(16);
     aux_tasks.spawn(async move {
+        let mut video_rd = BufReader::with_capacity(64 * 1024, video_stream);
         loop {
-            let item = read_video_frame_payload(&mut video_stream).await;
+            let item = read_video_frame_payload(&mut video_rd).await;
             let failed = item.is_err();
             if video_tx.send(item).await.is_err() || failed {
                 break;
@@ -763,6 +810,40 @@ pub async fn run_wireless_carlife_session_with_cmd(
         }
     });
 
+    // Dedicated touch/key writer task so wireless TCP backpressure on `:9340` never stalls `:8240` video reads.
+    let (touch_tx, mut touch_rx) = mpsc::channel::<(bool, Bytes)>(32);
+    let touch_end_tx = cmd_end_tx.clone();
+    aux_tasks.spawn(async move {
+        while let Some((is_move, mut pkt)) = touch_rx.recv().await {
+            // If multiple MOVE packets queued while TCP was busy, coalesce to the latest MOVE (never drop DOWN/UP/KEY).
+            if is_move {
+                let mut trailing: Option<Bytes> = None;
+                while let Ok((next_move, next_pkt)) = touch_rx.try_recv() {
+                    if next_move {
+                        pkt = next_pkt;
+                    } else {
+                        trailing = Some(next_pkt);
+                        break;
+                    }
+                }
+                if let Err(e) = touch_stream.write_all(&pkt).await {
+                    let _ = touch_end_tx.send(e.into()).await;
+                    break;
+                }
+                if let Some(non_move) = trailing
+                    && let Err(e) = touch_stream.write_all(&non_move).await
+                {
+                    let _ = touch_end_tx.send(e.into()).await;
+                    break;
+                }
+            } else if let Err(e) = touch_stream.write_all(&pkt).await {
+                let _ = touch_end_tx.send(e.into()).await;
+                break;
+            }
+        }
+    });
+
+    let mut last_requested = requested;
     let res = loop {
         tokio::select! {
             Some(e) = cmd_end_rx.recv() => break Err(e),
@@ -775,7 +856,15 @@ pub async fn run_wireless_carlife_session_with_cmd(
                         } else {
                             encode_varint_message(MSG_TOUCH_ACTION, &[action, primary.0, primary.1])
                         };
-                        if let Err(e) = touch_stream.write_all(&pkt).await { break Err(e.into()); }
+                        let is_move = action == 2;
+                        if is_move {
+                            let _ = touch_tx.try_send((true, pkt));
+                        } else if touch_tx.send((false, pkt)).await.is_err() {
+                            break Err(CarLifeError::Io(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "CarLife touch writer closed",
+                            )));
+                        }
                     }
                     CarLifeInputCommand::NormalizedTouch(t) => {
                         // CarLife touch action codes: ACTION_DOWN=0, ACTION_UP=1, ACTION_MOVE=2
@@ -784,15 +873,40 @@ pub async fn run_wireless_carlife_session_with_cmd(
                             TouchPhase::Up | TouchPhase::Cancel => 1,
                             TouchPhase::Move => 2,
                         };
-                        let px = (t.x.clamp(0.0, 1.0) * (format.width.saturating_sub(1) as f32)).round() as u32;
-                        let py = (t.y.clamp(0.0, 1.0) * (format.height.saturating_sub(1) as f32)).round() as u32;
+                        let cur_fmt = *active_format.lock().unwrap();
+                        let px = (t.x.clamp(0.0, 1.0) * (cur_fmt.width.saturating_sub(1) as f32)).round() as u32;
+                        let py = (t.y.clamp(0.0, 1.0) * (cur_fmt.height.saturating_sub(1) as f32)).round() as u32;
                         let pkt = encode_varint_message(MSG_TOUCH_ACTION, &[action, px, py]);
-                        if let Err(e) = touch_stream.write_all(&pkt).await { break Err(e.into()); }
+                        if action == 2 {
+                            let _ = touch_tx.try_send((true, pkt));
+                        } else if touch_tx.send((false, pkt)).await.is_err() {
+                            break Err(CarLifeError::Io(std::io::Error::new(
+                                std::io::ErrorKind::BrokenPipe,
+                                "CarLife touch writer closed",
+                            )));
+                        }
+                    }
+                    CarLifeInputCommand::SetViewport { width, height } => {
+                        let next_req = CarLifeFormat::for_headunit_viewport(width, height, last_requested.fps);
+                        if next_req != last_requested {
+                            last_requested = next_req;
+                            let display = format!("{}x{}", next_req.width, next_req.height);
+                            let _ = cmd_out_tx.try_send(encode_hu_info_message(&display));
+                            let _ = cmd_out_tx.try_send(encode_varint_message(
+                                MSG_VIDEO_INIT,
+                                &[next_req.width, next_req.height, next_req.fps],
+                            ));
+                        }
                     }
                     CarLifeInputCommand::SemanticKey(k) => {
                         if let Some(code) = carlife_hard_key_code(k) {
                             let pkt = encode_varint_message(MSG_HARD_KEY, &[code]);
-                            if let Err(e) = touch_stream.write_all(&pkt).await { break Err(e.into()); }
+                            if touch_tx.send((false, pkt)).await.is_err() {
+                                break Err(CarLifeError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::BrokenPipe,
+                                    "CarLife touch writer closed",
+                                )));
+                            }
                         }
                     }
                     CarLifeInputCommand::Disconnect => break Ok(()),
@@ -805,15 +919,16 @@ pub async fn run_wireless_carlife_session_with_cmd(
                     Err(e) => break Err(e),
                 };
                 if let Ok(Some((key_frame, payload))) = annex_b.process_access_unit(raw) {
-                    if !config_announced {
-                        config_announced = true;
+                    let cur_fmt = *active_format.lock().unwrap();
+                    if announced_format != Some(cur_fmt) {
+                        announced_format = Some(cur_fmt);
                         sink.on_video_config(VideoStreamConfig {
                             protocol: ProtocolKind::CarLife,
                             codec: VideoCodecKind::H264,
                             rfc6381_codec: annex_b.codec_string().unwrap_or("avc1.64002A").to_owned(),
-                            width: format.width,
-                            height: format.height,
-                            fps: format.fps,
+                            width: cur_fmt.width,
+                            height: cur_fmt.height,
+                            fps: cur_fmt.fps,
                             mirrored: false,
                         });
                     }
@@ -867,7 +982,7 @@ mod tests {
 
             let (t2, p2) = read_command_packet(&mut phone).await.unwrap();
             assert_eq!(t2, MSG_VIDEO_INIT);
-            assert_eq!(decode_first_three_varints(&p2).unwrap(), [1920, 1080, 60]);
+            assert_eq!(decode_first_three_varints(&p2).unwrap(), [1728, 1040, 60]);
 
             // Send wireless MD_INFO + MD_AUTHEN_RESPONSE + FEATURE_CONFIG_REQUEST before VIDEO_READY
             let mut md_info = BytesMut::new();
@@ -895,10 +1010,14 @@ mod tests {
 
         let (mut rd, mut wr) = tokio::io::split(&mut client);
         let req = CarLifeFormat::for_headunit_viewport(1730, 1040, 60);
-        assert_eq!(req, CarLifeFormat { width: 1920, height: 1080, fps: 60 });
+        assert_eq!(req, CarLifeFormat { width: 1728, height: 1040, fps: 60 });
+        assert_eq!(
+            CarLifeFormat::for_headunit_viewport(1920, 1040, 60),
+            CarLifeFormat { width: 1920, height: 1040, fps: 60 }
+        );
         assert_eq!(
             CarLifeFormat::for_headunit_viewport(1180, 1040, 60),
-            CarLifeFormat { width: 1920, height: 1080, fps: 60 }
+            CarLifeFormat { width: 1184, height: 1040, fps: 60 }
         );
         assert_eq!(
             CarLifeFormat::for_headunit_viewport(800, 480, 60),

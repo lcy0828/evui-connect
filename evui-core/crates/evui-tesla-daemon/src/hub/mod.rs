@@ -679,21 +679,28 @@ impl Hub {
         });
         tokio::task::spawn_blocking(crate::pinyin::warm_up);
         let events = self.session_tx.clone();
-        let viewport = self
-            .vehicle
-            .layout
-            .dimensions()
-            .or(HeadunitViewportLayout::FullWidth.dimensions())
-            .expect("full width has a size");
+        let target_layout = if self.store.auto_restore() {
+            self.store.driving_layout().to_layout()
+        } else {
+            HeadunitViewportLayout::RightSplit
+        };
+        let viewport = if self.minimized {
+            target_layout.dimensions()
+        } else {
+            self.vehicle.layout.dimensions().or_else(|| target_layout.dimensions())
+        }
+        .or(HeadunitViewportLayout::FullWidth.dimensions())
+        .expect("full width has a size");
+        let carlife_fps = self.store.carplay_fps().clamp(30, 60);
         let ip = phone.ip;
-        tracing::info!(id, %ip, protocol = ?phone.protocol, "starting session");
+        tracing::info!(id, %ip, protocol = ?phone.protocol, ?viewport, "starting session");
         let task = match phone.protocol {
             ProtocolKind::CarLife => {
                 let (tx, rx) = mpsc::channel(256);
                 self.router.activate(id, SessionCommands::CarLife(tx));
                 let preconnected = phone.take_preconnected_cmd();
                 tokio::spawn(async move {
-                    let fmt = CarLifeFormat::for_headunit_viewport(viewport.0, viewport.1, 60);
+                    let fmt = CarLifeFormat::for_headunit_viewport(viewport.0, viewport.1, carlife_fps);
                     let end = match run_wireless_carlife_session_with_cmd(IpAddr::V4(ip), fmt, sink, rx, preconnected).await {
                         Ok(()) => SessionEnd::LocalRequest,
                         Err(CarLifeError::Incompatible(why)) => SessionEnd::Unsupported(why.to_owned()),

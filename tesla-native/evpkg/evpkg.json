@@ -1,7 +1,7 @@
 {
   "schema": "evuios-evpkg/v2",
   "app_id": "evui.connect",
-  "version": "0.11.3",
+  "version": "0.11.4",
   "name": "EVUI 投屏",
   "author": "EvuiOS",
   "summary": "车机原生支持无线 CarPlay、无线 Android Auto、EVUI 与 CarLife / CarWith，支持车机混音、车顶 GPS 与智驾告警避让",
@@ -20,6 +20,6 @@
   },
   "store": {
     "description": "车机原生多协议投屏引擎，支持 iPhone 无线 CarPlay、安卓无线 Android Auto（蓝牙 RFCOMM 无线触发 + 纯 Rust mTLS + AAP 音视频/触控/方向盘按键/夜间模式/车速与车顶 GPS 透传）、Android EVUI 及 CarLife / CarWith（兼容小米 CarWith、OPPO Car+、vivo Jovi InCar），复用独立「车机热点」。\n\n支持原车蓝牙声音或车机直出混音（导航播报自动压低原车音乐混音 + 播报时滚轮独立调导航音量 + 车内麦克风语音助手）、方向盘长按语音键唤醒 Siri/Google 助手及来电长按接听/挂断；倒车、摄像头、原车空调/控制/语音弹窗出现时自动避让隐藏，前碰/分心/疲劳/泊车辅助等智驾告警出现时自动缩至右半屏并在消除后恢复。",
-    "changelog": "重构投屏协议模式切换与独立重启：首页顶部五档标签直接控制后端真实运行协议（自动全部 / 仅 CarPlay / 仅 Android Auto / 仅 EVUI / 仅 CarLife·CarWith），切换为单一模式时实时关闭其余协议的 mDNS 广播、BlueZ RFCOMM 注册与局域网/UDP 发现扫描并自动断开不匹配会话；支持按协议独立一键重启（CarPlay / Android Auto / EVUI / CarLife）而不断开 5 GHz 热点或重启整个服务；延续支持纯净全屏顶栏驾驶 HUD、自定义 DPI 缩放、Dock 位置与投屏内快捷设置悬浮面板"
+    "changelog": "大幅优化小米 CarWith / CarLife 清晰度、比例与 60fps 流畅度：按实际视口协商 16 字节对齐原尺寸分辨率（纯净全屏 1920×1040 点对点、原车分屏 1184×1040 去大黑边、侧栏仪表 1728×1040）并支持布局切换动态重协商；移除 VA-API 热路径 CPU 阻塞同步、扩容解码缓冲池至 6 帧、消除每帧黑边重绘并立即 XFlush、合并高频触控移动并拆分 CarLife 独立触控与 64KB 缓冲视频通道；开启 VA_FILTER_SCALING_HQ 与 CPU 双线性兜底；将「纯净全屏」置为默认首选并精简侧栏仪表"
   }
 }

@@ -1680,14 +1680,23 @@ fn render_bar(bar: Bar, t: &Theme) -> Rendered {
     let mut cells = Vec::new();
     match bar.width {
         Width::Free => {
-            cells.push((Glyph::Cluster, "侧边仪表", idle(cluster), cluster.then_some(*BRAND), Some(UiAction::SetLayout(HeadunitViewportLayout::SideCluster))));
             cells.push((Glyph::Full, "全屏", idle(full), full.then_some(*BRAND), Some(UiAction::SetLayout(HeadunitViewportLayout::FullWidth))));
+            cells.push((Glyph::Split, "半屏", idle(split), split.then_some(*BRAND), Some(UiAction::SetLayout(HeadunitViewportLayout::RightSplit))));
+            cells.push((Glyph::Cluster, "侧栏仪表", idle(cluster), cluster.then_some(*BRAND), Some(UiAction::SetLayout(HeadunitViewportLayout::SideCluster))));
         }
-        Width::WhenParked => cells.push(later("需车速")),
-        Width::WhenBrakeReleased => cells.push(later("松开刹车")),
-        Width::WhenSideways => cells.push(later("横屏可用")),
+        Width::WhenParked => {
+            cells.push(later("需车速"));
+            cells.push((Glyph::Split, "半屏", idle(split), split.then_some(*BRAND), Some(UiAction::SetLayout(HeadunitViewportLayout::RightSplit))));
+        }
+        Width::WhenBrakeReleased => {
+            cells.push(later("松开刹车"));
+            cells.push((Glyph::Split, "半屏", idle(split), split.then_some(*BRAND), Some(UiAction::SetLayout(HeadunitViewportLayout::RightSplit))));
+        }
+        Width::WhenSideways => {
+            cells.push(later("横屏可用"));
+            cells.push((Glyph::Split, "半屏", idle(split), split.then_some(*BRAND), Some(UiAction::SetLayout(HeadunitViewportLayout::RightSplit))));
+        }
     }
-    cells.push((Glyph::Split, "半屏", idle(split), split.then_some(*BRAND), Some(UiAction::SetLayout(HeadunitViewportLayout::RightSplit))));
     cells.push((Glyph::Settings, "设置", t.text, None, Some(UiAction::ToggleQuickSettings)));
     cells.push((Glyph::Away, "收起", t.text, None, Some(UiAction::Minimize)));
     let divider_at = cells.len();
@@ -1869,147 +1878,94 @@ fn render_side_cluster(sc: SideCluster, t: &Theme) -> Rendered {
         c.label(&limit.to_string(), 22.0, [lim_cx - lr, badge_cy - lr, lr * 2.0, lr * 2.0], rgb(0x12, 0x15, 0x1B));
     }
 
-    // 5. Minimalist Battery SOC + Range + Slim Progress Bar (`y = 486..576`)
-    if let Some(soc) = sc.soc_percent {
-        let soc_color = if sc.charging {
-            t.good
-        } else if soc < 20 {
-            t.warning
-        } else {
-            t.text
-        };
-        let range_part = sc.rated_range_km.map(|km| {
-            let u = if sc.speed_unit_mph { "mi" } else { "km" };
-            format!("{km} {u}")
-        });
-        c.text(&format!("{soc}%"), 24.0, 488.0, 28.0, soc_color);
-        if let Some(r_txt) = &range_part {
-            let rw = text_width(r_txt, 19.0);
-            c.text(r_txt, (w - 24.0 - rw).max(96.0), 495.0, 19.0, t.muted);
-        }
-        let (bx, by, bw, bh) = (24.0, 532.0, w - 48.0, 6.0);
-        c.fill(&rounded(bx, by, bw, bh, 3.0), with_alpha(t.text, 0.11));
-        let fill_w = (bw * (f32::from(soc.min(100)) / 100.0)).max(6.0);
-        let bar_col = if sc.charging || soc >= 20 { t.good } else { t.warning };
-        c.fill(&rounded(bx, by, fill_w, bh, 3.0), bar_col);
-    }
-
+    // 5. Minimalist signal warning (battery % is already on Tesla's native top bar directly above;
+    //    do not duplicate it here so the 190px instrument strip stays airy and OEM-grade)
     if sc.link_weak {
-        c.fill(&rounded(24.0, 730.0, w - 48.0, 32.0, 10.0), with_alpha(t.warning, 0.14));
-        c.label("无线信号较弱", 16.0, [24.0, 730.0, w - 48.0, 32.0], t.warning);
+        c.fill(&rounded(22.0, 710.0, w - 44.0, 32.0, 10.0), with_alpha(t.warning, 0.14));
+        c.label("无线信号较弱", 15.0, [22.0, 710.0, w - 44.0, 32.0], t.warning);
     }
 
-    // Direct in-projection Quick Settings button (`y = 776..828`)
-    let tile_bg = with_alpha(t.text, 0.07);
-    c.fill(&rounded(16.0, 776.0, 158.0, 52.0, 15.0), tile_bg);
-    c.label("快捷设置", 18.0, [16.0, 776.0, 158.0, 52.0], t.text);
-    c.hits.push((Rect::from_xywh(16.0, 776.0, 158.0, 52.0).expect("cluster settings"), UiAction::ToggleQuickSettings));
-
-    // 6. Sleek 2x2 Tactile Icon Dock (`y = 842..1008`) — replaces the 4 stacked boxy debug buttons
-    let draw_dock_tile = |c: &mut Canvas,
-                          tx: f32,
-                          ty: f32,
-                          tw: f32,
-                          th: f32,
-                          glyph: Glyph,
-                          caption: &str,
-                          bg: Color,
-                          fg: Color,
-                          action: UiAction| {
-        c.fill(&rounded(tx, ty, tw, th, 16.0), bg);
-        c.glyph(glyph, tx + (tw - 52.0) / 2.0, ty + 6.0, fg);
-        c.label(caption, 15.0, [tx, ty + 48.0, tw, 22.0], with_alpha(fg, 0.88));
-        c.hits.push((Rect::from_xywh(tx, ty, tw, th).expect("dock tile"), action));
+    // 6. Clean minimalist bottom control stack (replaces the heavy 5-tile debug wall)
+    let pill_bg = with_alpha(t.text, 0.06);
+    let accent_bg = with_alpha(*BRAND, 0.18);
+    let draw_pill = |c: &mut Canvas,
+                     px: f32,
+                     py: f32,
+                     pw: f32,
+                     ph: f32,
+                     caption: &str,
+                     bg: Color,
+                     fg: Color,
+                     action: UiAction| {
+        c.fill(&rounded(px, py, pw, ph, 14.0), bg);
+        c.label(caption, 17.0, [px, py, pw, ph], fg);
+        c.hits.push((Rect::from_xywh(px, py, pw, ph).expect("cluster pill"), action));
     };
 
-    let tile_bg = with_alpha(t.text, 0.07);
-    let _ = tile_bg;
-    draw_dock_tile(
+    // Row 1: Primary layout switch (`纯净全屏` | `分屏`)
+    draw_pill(
         &mut c,
         16.0,
-        842.0,
-        74.0,
-        74.0,
-        Glyph::Split,
+        784.0,
+        76.0,
+        52.0,
+        "全屏",
+        accent_bg,
+        *BRAND,
+        UiAction::SetLayout(HeadunitViewportLayout::FullWidth),
+    );
+    draw_pill(
+        &mut c,
+        98.0,
+        784.0,
+        76.0,
+        52.0,
         "分屏",
-        tile_bg,
+        pill_bg,
         t.text,
         UiAction::SetLayout(HeadunitViewportLayout::RightSplit),
     );
-    draw_dock_tile(
+
+    // Row 2: Compact Quick Settings pill
+    draw_pill(
         &mut c,
-        100.0,
-        842.0,
-        74.0,
-        74.0,
-        Glyph::Full,
-        "全屏",
-        tile_bg,
-        t.text,
-        UiAction::SetLayout(HeadunitViewportLayout::FullWidth),
+        16.0,
+        848.0,
+        158.0,
+        48.0,
+        "投屏设置",
+        pill_bg,
+        t.muted,
+        UiAction::ToggleQuickSettings,
     );
 
+    // Row 3: Subtle Minimize / Disconnect bar
     match sc.disconnect {
         Disconnect::Unavailable => {
-            draw_dock_tile(
-                &mut c,
-                16.0,
-                926.0,
-                158.0,
-                74.0,
-                Glyph::Away,
-                "收起",
-                tile_bg,
-                t.text,
-                UiAction::Minimize,
-            );
+            draw_pill(&mut c, 16.0, 908.0, 158.0, 48.0, "收起投屏", pill_bg, t.muted, UiAction::Minimize);
         }
         Disconnect::Offered => {
-            draw_dock_tile(
+            draw_pill(&mut c, 16.0, 908.0, 76.0, 48.0, "收起", pill_bg, t.muted, UiAction::Minimize);
+            draw_pill(
                 &mut c,
-                16.0,
-                926.0,
-                74.0,
-                74.0,
-                Glyph::Away,
-                "收起",
-                tile_bg,
-                t.text,
-                UiAction::Minimize,
-            );
-            draw_dock_tile(
-                &mut c,
-                100.0,
-                926.0,
-                74.0,
-                74.0,
-                Glyph::PhoneOff,
+                98.0,
+                908.0,
+                76.0,
+                48.0,
                 "断开",
-                with_alpha(t.danger, 0.14),
+                with_alpha(t.danger, 0.12),
                 t.danger,
                 UiAction::AskDisconnect,
             );
         }
         Disconnect::Asked => {
-            draw_dock_tile(
+            draw_pill(&mut c, 16.0, 908.0, 76.0, 48.0, "收起", pill_bg, t.muted, UiAction::Minimize);
+            draw_pill(
                 &mut c,
-                16.0,
-                926.0,
-                74.0,
-                74.0,
-                Glyph::Away,
-                "收起",
-                tile_bg,
-                t.text,
-                UiAction::Minimize,
-            );
-            draw_dock_tile(
-                &mut c,
-                100.0,
-                926.0,
-                74.0,
-                74.0,
-                Glyph::PhoneOff,
+                98.0,
+                908.0,
+                76.0,
+                48.0,
                 "确认",
                 rgb(0xD9, 0x3A, 0x30),
                 Color::WHITE,
@@ -2193,10 +2149,12 @@ mod tests {
             save(format!("debug-hud-{light}"), &hud_r);
         }
         let choices = |bar| render_edge(EdgeView::Bar(bar), true).hits;
+        let split = UiAction::SetLayout(HeadunitViewportLayout::RightSplit);
         let cluster = UiAction::SetLayout(HeadunitViewportLayout::SideCluster);
         let full = UiAction::SetLayout(HeadunitViewportLayout::FullWidth);
-        assert_eq!(hit(&choices(parked), 80, 60), Some(cluster.clone()));
-        assert_eq!(hit(&choices(parked), 220, 60), Some(full.clone()));
+        assert_eq!(hit(&choices(parked), 80, 60), Some(full.clone()));
+        assert_eq!(hit(&choices(parked), 220, 60), Some(split));
+        assert_eq!(hit(&choices(parked), 360, 60), Some(cluster.clone()));
         assert_eq!(hit(&choices(parked), 14, 90), Some(UiAction::CloseBar));
         assert!(choices(driving).iter().all(|(_, a)| *a != full && *a != cluster));
     }
