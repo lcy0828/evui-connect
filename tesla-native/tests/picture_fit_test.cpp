@@ -67,6 +67,20 @@ int main() {
     assert(boxed.to == (Area{0, 0, 1052, 1040}) && std::abs(stretch(boxed) - 1) < 0.002);
     round_trip(narrower, 1920, 1040, 0.5, 0.25);
 
+    // Collapsing a letterboxed picture into a tiny 88x128 tab must clamp cleanly without negative extents.
+    const auto collapsed = stay_put(place_picture(1920, 1080, 1180, 1040), 1180, 88, 128);
+    assert(collapsed.to.width >= 0 && collapsed.to.height >= 0);
+    assert(collapsed.from.width >= 0 && collapsed.from.height >= 0);
+    const auto zero_win = stay_put(place_picture(1920, 1080, 1920, 1040), 1920, 0, 0);
+    assert(zero_win.to.width == 0 && zero_win.to.height == 0);
+    // Right-edge overflow (e.g. expanding from an 88px tab with a stale wide placement) must clamp within `ww`.
+    const auto right_overflow = stay_put(place_picture(1920, 1040, 1180, 1040), 88, 1180, 1040);
+    assert(right_overflow.to.x >= 0 && right_overflow.to.width >= 0 && right_overflow.to.x + right_overflow.to.width <= 1180);
+    assert(right_overflow.from.width >= 0 && right_overflow.from.width <= 1920);
+    // Full left-edge overflow (`overflow >= to.width`) must clamp cleanly to empty.
+    const auto full_left = stay_put(Placement{{0, 0, 100, 100}, {0, 0, 100, 100}}, 1000, 100, 100);
+    assert(full_left.to.width == 0 && full_left.from.width == 0);
+
     // How the phone is held.
     std::vector<uint8_t> luma(1920 * 1080, 16);
     const auto fill = [&](int x0, int x1, int y0, int y1, uint8_t v) {

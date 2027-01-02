@@ -431,9 +431,25 @@ impl From<&HotspotStatus> for HotspotInfo {
 }
 
 fn qr_rows(ssid: &str, passphrase: &str) -> String {
-    let Ok(code) = QrCode::encode_text(&wifi_qr_payload(ssid, passphrase), QrCodeEcc::Medium) else { return String::new() };
+    use std::sync::{Mutex, OnceLock};
+    static CACHE: OnceLock<Mutex<Option<(String, String, String)>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = cache.lock()
+        && let Some((c_ssid, c_pass, c_qr)) = g.as_ref()
+        && c_ssid == ssid
+        && c_pass == passphrase
+    {
+        return c_qr.clone();
+    }
+    let Ok(code) = QrCode::encode_text(&wifi_qr_payload(ssid, passphrase), QrCodeEcc::Medium) else {
+        return String::new();
+    };
     let row = |y| (0..code.size()).map(|x| if code.get_module(x, y) { '1' } else { '0' }).collect::<String>();
-    (0..code.size()).map(row).collect::<Vec<_>>().join("\n")
+    let qr = (0..code.size()).map(row).collect::<Vec<_>>().join("\n");
+    if let Ok(mut g) = cache.lock() {
+        *g = Some((ssid.to_owned(), passphrase.to_owned(), qr.clone()));
+    }
+    qr
 }
 
 /// Writes only what changed. The file holds the hotspot password, so nobody but root may read it.

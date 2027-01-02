@@ -343,10 +343,12 @@ private:
             : owner_(owner), is_prompt_(is_prompt), worker_([this] { run(); }) {}
 
         ~Channel() {
+            stop_write_.store(true, std::memory_order_release);
             {
                 std::lock_guard<std::mutex> lock(mu_);
                 quit_ = true;
                 reset_ = true;
+                stop_write_.store(true, std::memory_order_release);
                 raw_queue_.clear();
             }
             cv_.notify_one();
@@ -366,8 +368,10 @@ private:
         }
 
         void reset_stream() {
+            stop_write_.store(true, std::memory_order_release);
             std::lock_guard<std::mutex> lock(mu_);
             reset_ = true;
+            stop_write_.store(true, std::memory_order_release);
             raw_queue_.clear();
             cv_.notify_one();
         }
@@ -516,7 +520,6 @@ private:
 
         void run() {
             PcmSink pcm;
-            std::atomic<bool> stop_write{false};
             std::deque<std::vector<int16_t>> pcm_queue;
             size_t queued_samples = 0;
             bool prebuffer = true;
@@ -619,6 +622,7 @@ private:
                 {
                     std::lock_guard<std::mutex> lock(mu_);
                     if (quit_ || reset_) continue;
+                    stop_write_.store(false, std::memory_order_release);
                 }
                 if (pcm_queue.empty()) continue;
 
@@ -645,7 +649,7 @@ private:
                 if (!is_prompt_) {
                     apply_smooth_duck(block, pcm.channels);
                 }
-                if (pcm.write(block, stop_write) < 0) {
+                if (pcm.write(block, stop_write_) < 0) {
                     pcm.close();
                     prebuffer = true;
                 }
@@ -685,6 +689,7 @@ private:
         std::deque<RawPacket> raw_queue_;
         bool quit_ = false;
         bool reset_ = false;
+        std::atomic<bool> stop_write_{false};
         std::thread worker_;
 
         OpusDecoder* opus_dec_ = nullptr;
@@ -829,11 +834,9 @@ private:
                 if (encoded <= 0) break;
                 bytes = size_t(encoded);
             } else {
+                // Native little-endian S16_LE PCM (required by Android Auto AAP & CarPlay LPCM).
                 bytes = capture_frames * 2;
-                for (size_t i = 0; i < capture_frames; ++i) {
-                    out[2 * i] = uint8_t(uint16_t(samples[i]) >> 8);
-                    out[2 * i + 1] = uint8_t(samples[i] & 0xFF);
-                }
+                std::memcpy(out.data(), samples.data(), bytes);
             }
             if (cb_) cb_(spf, opus, out.data(), bytes);
         }

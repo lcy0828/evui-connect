@@ -65,9 +65,120 @@ eCXS4VrhEf4/HYMWP7GB5MFUOEVtlLiLM05ruUL7CrphdfgayDXVcTPfk75lLhmu\n\
 KAwp3tIHPoJOQiKNQ3/qks5km/9dujUGU2ARiU3qmxLMdgegFz8e\n\
 -----END RSA PRIVATE KEY-----\n";
 
+/// Parse one DER TLV `(tag, value_slice, rest_slice)` without allocating.
+fn der_read_tlv(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let &tag = input.first()?;
+    let &len0 = input.get(1)?;
+    let (len, hdr_len) = if (len0 & 0x80) == 0 {
+        (usize::from(len0), 2usize)
+    } else {
+        let count = usize::from(len0 & 0x7F);
+        if count == 0 || count > 4 || input.len() < 2 + count {
+            return None;
+        }
+        let mut n = 0usize;
+        for &b in &input[2..2 + count] {
+            n = (n << 8) | usize::from(b);
+        }
+        (n, 2 + count)
+    };
+    let end = hdr_len.checked_add(len)?;
+    if end > input.len() {
+        return None;
+    }
+    Some((tag, &input[hdr_len..end], &input[end..]))
+}
+
+/// Extracts the raw `subjectPublicKey` BIT STRING payload from an X.509 v1/v2/v3 DER certificate.
+///
+/// Android Auto phones present Google Automotive Link X.509 v1 certificates (often with `-0700`
+/// UTCTime offsets), which `webpki::EndEntityCert` rejects outright. Extracting SPKI directly lets
+/// us still run real cryptographic signature verification via `ring` (`SignatureVerificationAlgorithm`).
+fn extract_x509_spki_key_bytes(cert_der: &[u8]) -> Option<&[u8]> {
+    let (outer_tag, cert_seq, _) = der_read_tlv(cert_der)?;
+    if outer_tag != 0x30 {
+        return None;
+    }
+    let (tbs_tag, mut tbs, _) = der_read_tlv(cert_seq)?;
+    if tbs_tag != 0x30 {
+        return None;
+    }
+    // Optional `[0] EXPLICIT Version` (absent in X.509 v1)
+    if tbs.first() == Some(&0xA0) {
+        let (_, _, rest) = der_read_tlv(tbs)?;
+        tbs = rest;
+    }
+    // Skip: serialNumber, signature, issuer, validity, subject (5 DER elements)
+    for _ in 0..5 {
+        let (_, _, rest) = der_read_tlv(tbs)?;
+        tbs = rest;
+    }
+    // Next element is SubjectPublicKeyInfo ::= SEQUENCE { algorithm AlgorithmIdentifier, subjectPublicKey BIT STRING }
+    let (spki_tag, spki, _) = der_read_tlv(tbs)?;
+    if spki_tag != 0x30 {
+        return None;
+    }
+    let (alg_tag, _, rest) = der_read_tlv(spki)?;
+    if alg_tag != 0x30 {
+        return None;
+    }
+    let (bit_tag, bit_val, _) = der_read_tlv(rest)?;
+    if bit_tag != 0x03 || bit_val.is_empty() || bit_val[0] != 0 {
+        return None;
+    }
+    Some(&bit_val[1..])
+}
+
 #[derive(Debug)]
 struct AcceptPhoneCertVerifier {
     algs: rustls::crypto::WebPkiSupportedAlgorithms,
+}
+
+impl AcceptPhoneCertVerifier {
+    fn verify_spki_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+        tls13_strict: bool,
+    ) -> Result<HandshakeSignatureValid, RustlsError> {
+        let allowed_in_tls13 = matches!(
+            dss.scheme,
+            SignatureScheme::ECDSA_NISTP256_SHA256
+                | SignatureScheme::ECDSA_NISTP384_SHA384
+                | SignatureScheme::ECDSA_NISTP521_SHA512
+                | SignatureScheme::RSA_PSS_SHA256
+                | SignatureScheme::RSA_PSS_SHA384
+                | SignatureScheme::RSA_PSS_SHA512
+                | SignatureScheme::ED25519
+                | SignatureScheme::ED448
+        );
+        if tls13_strict && !allowed_in_tls13 {
+            return Err(RustlsError::PeerMisbehaved(
+                rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme,
+            ));
+        }
+        let pk_bytes = extract_x509_spki_key_bytes(cert.as_ref())
+            .ok_or(RustlsError::InvalidCertificate(rustls::CertificateError::BadEncoding))?;
+        let Some((_, candidates)) = self.algs.mapping.iter().find(|(scheme, _)| *scheme == dss.scheme) else {
+            return Err(RustlsError::PeerMisbehaved(
+                rustls::PeerMisbehaved::SignedHandshakeWithUnadvertisedSigScheme,
+            ));
+        };
+        let algs: &[_] = if tls13_strict {
+            &candidates[..candidates.len().min(1)]
+        } else {
+            candidates
+        };
+        for alg in algs {
+            if alg.verify_signature(pk_bytes, message, dss.signature()).is_ok() {
+                return Ok(HandshakeSignatureValid::assertion());
+            }
+        }
+        Err(RustlsError::InvalidCertificate(
+            rustls::CertificateError::BadSignature,
+        ))
+    }
 }
 
 impl ServerCertVerifier for AcceptPhoneCertVerifier {
@@ -90,7 +201,10 @@ impl ServerCertVerifier for AcceptPhoneCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        verify_tls12_signature(message, cert, dss, &self.algs)
+        match verify_tls12_signature(message, cert, dss, &self.algs) {
+            Ok(valid) => Ok(valid),
+            Err(_) => self.verify_spki_signature(message, cert, dss, false),
+        }
     }
 
     fn verify_tls13_signature(
@@ -99,7 +213,10 @@ impl ServerCertVerifier for AcceptPhoneCertVerifier {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, RustlsError> {
-        verify_tls13_signature(message, cert, dss, &self.algs)
+        match verify_tls13_signature(message, cert, dss, &self.algs) {
+            Ok(valid) => Ok(valid),
+            Err(_) => self.verify_spki_signature(message, cert, dss, true),
+        }
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
@@ -164,8 +281,9 @@ impl AaTls {
         let verifier = Arc::new(AcceptPhoneCertVerifier {
             algs: provider.signature_verification_algorithms,
         });
+        // Lock to TLS 1.2 as required by Android Auto AAP/GAL headunit specification.
         let config = ClientConfig::builder_with_provider(provider)
-            .with_safe_default_protocol_versions()
+            .with_protocol_versions(&[&rustls::version::TLS12])
             .map_err(|e| io::Error::other(format!("rustls versions: {e}")))?
             .dangerous()
             .with_custom_certificate_verifier(verifier)

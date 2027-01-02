@@ -332,18 +332,20 @@ pub fn encode_service_discovery_response(spec: &ServiceDiscoverySpec) -> Vec<u8>
         put_tag_bytes(&mut out, 1, &ch);
     }
 
-    // Ch 3: Video Sink (`AVStreamType::VIDEO = 3`)
+    // Ch 3: Video Sink (`AVStreamType::VIDEO = 3`, `VideoFPS`: 60fps = 1, 30fps = 2)
     {
+        const VIDEO_FPS_60: u32 = 1;
+        const VIDEO_FPS_30: u32 = 2;
         let mut av = Vec::with_capacity(128);
         put_tag_varint(&mut av, 1, 3); // VIDEO
-        // Config 0: 1080p @ 60fps
-        put_tag_bytes(&mut av, 4, &encode_video_config(3, 2, 0, 0, spec.dpi));
+        // Config 0: 1080p @ 60fps (keep margin=0 while presenter renders full 1920x1080 without source crop)
+        put_tag_bytes(&mut av, 4, &encode_video_config(3, VIDEO_FPS_60, 0, 0, spec.dpi));
         // Config 1: 720p @ 60fps
-        put_tag_bytes(&mut av, 4, &encode_video_config(2, 2, 0, 0, spec.dpi));
+        put_tag_bytes(&mut av, 4, &encode_video_config(2, VIDEO_FPS_60, 0, 0, spec.dpi));
         // Config 2: 720p @ 30fps
-        put_tag_bytes(&mut av, 4, &encode_video_config(2, 1, 0, 0, spec.dpi));
+        put_tag_bytes(&mut av, 4, &encode_video_config(2, VIDEO_FPS_30, 0, 0, spec.dpi));
         // Config 3: 480p @ 30fps
-        put_tag_bytes(&mut av, 4, &encode_video_config(1, 1, 0, 0, spec.dpi));
+        put_tag_bytes(&mut av, 4, &encode_video_config(1, VIDEO_FPS_30, 0, 0, spec.dpi));
         put_tag_bool(&mut av, 5, true);
 
         let mut ch = Vec::with_capacity(av.len() + 8);
@@ -556,10 +558,15 @@ pub fn encode_touch_input_event(
     action_index: u32,
     phase: TouchPhase,
 ) -> Vec<u8> {
+    // AAP PointerAction: PRESS=0, RELEASE=1, DRAG=2, POINTER_DOWN=5, POINTER_UP=6
     let action = match phase {
-        TouchPhase::Down => 0u64,   // PRESS
-        TouchPhase::Up | TouchPhase::Cancel => 1, // RELEASE
-        TouchPhase::Move => 2,      // DRAG
+        TouchPhase::Down => {
+            if active_pointers.len() > 1 { 5u64 } else { 0u64 }
+        }
+        TouchPhase::Up | TouchPhase::Cancel => {
+            if active_pointers.len() > 1 { 6u64 } else { 1u64 }
+        }
+        TouchPhase::Move => 2u64,
     };
     let mut te = Vec::with_capacity(32);
     for &(pid, x, y) in active_pointers {
@@ -624,9 +631,10 @@ pub fn map_touch_coords(t: NormalizedTouch, width: u32, height: u32) -> (u32, u3
 // ---------------------------------------------------------------------------
 
 pub fn encode_driving_status_event(restricted: bool) -> Vec<u8> {
-    // 0 = UNRESTRICTED (parked), 0x1F = NO_VIDEO | NO_KEYBOARD | NO_VOICE | NO_CONFIG | LIMIT_MESSAGE_LEN
+    // DrivingStatus flags: 0x00=UNRESTRICTED, 0x01=NO_VIDEO, 0x02=NO_KEYBOARD_INPUT, 0x04=NO_VOICE_INPUT.
+    // Deliberately omit NO_VOICE_INPUT (0x04) while driving so Google Assistant stays usable!
     let mut ds = Vec::with_capacity(4);
-    put_tag_i32(&mut ds, 1, if restricted { 0x06 } else { 0 });
+    put_tag_i32(&mut ds, 1, if restricted { 0x03 } else { 0 });
     let mut out = Vec::with_capacity(8);
     put_tag_bytes(&mut out, 13, &ds);
     out
@@ -651,12 +659,12 @@ pub fn encode_speed_event(speed_mps: f32) -> Vec<u8> {
 }
 
 pub fn encode_gear_event(gear: VehicleGear) -> Vec<u8> {
-    // AAP GearEnum: NEUTRAL=0, PARK=100, REVERSE=101, DRIVE=102
+    // AAP GearEnum: NEUTRAL=0, DRIVE=100, PARK=101, REVERSE=102
     let code = match gear {
         VehicleGear::Neutral | VehicleGear::Unknown => 0,
-        VehicleGear::Park => 100,
-        VehicleGear::Reverse => 101,
-        VehicleGear::Drive => 102,
+        VehicleGear::Drive => 100,
+        VehicleGear::Park => 101,
+        VehicleGear::Reverse => 102,
     };
     let mut g = Vec::with_capacity(6);
     put_tag_varint(&mut g, 1, code);

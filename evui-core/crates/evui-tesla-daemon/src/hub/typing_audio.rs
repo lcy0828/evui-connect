@@ -163,7 +163,7 @@ impl Hub {
     pub(super) fn silence(&self) -> Option<Silence> {
         let active = self.active.as_ref().filter(|a| a.phase == Phase::Playing)?;
         match active.phone.protocol {
-            ProtocolKind::CarPlay | ProtocolKind::Evui | ProtocolKind::CarLife
+            ProtocolKind::CarPlay | ProtocolKind::AndroidAuto | ProtocolKind::Evui | ProtocolKind::CarLife
                 if self.effective_audio_policy() == AudioRoutingPolicy::CabinPipeWire =>
             {
                 None

@@ -346,18 +346,29 @@ pub async fn run(
 }
 
 #[cfg(target_os = "linux")]
+struct CarPlayWorker {
+    id: u64,
+    abort: tokio::task::AbortHandle,
+    waiting: bool,
+}
+
+#[cfg(target_os = "linux")]
 struct SharedProfileState {
     cfg: CarPlayBtConfig,
     bt_mac: String,
     status_tx: watch::Sender<CarPlayBtStatus>,
     aa_status_tx: watch::Sender<AaBtStatus>,
     stop_rx: watch::Receiver<bool>,
-    workers: Mutex<HashMap<String, tokio::task::AbortHandle>>,
-    aa_workers: Mutex<HashMap<String, tokio::task::AbortHandle>>,
+    next_worker_id: std::sync::atomic::AtomicU64,
+    workers: Mutex<HashMap<String, CarPlayWorker>>,
+    aa_workers: Mutex<HashMap<String, (u64, tokio::task::AbortHandle)>>,
+    /// Devices currently executing a blocking `connect_rfcomm_direct` call (prevents overlapping poll spawns).
+    direct_connecting: Mutex<HashSet<String>>,
     /// Devices suppressed after manual user disconnect until Bluetooth reconnects or explicit `ReconnectNow`.
     held_back: Mutex<HashSet<String>>,
-    /// Explicit one-shot target iPhone MAC requested by the driver (overrides `carplay_no_auto_macs`).
-    forced_mac: Mutex<Option<String>>,
+    /// Explicit one-shot target iPhone MAC requested by the driver with expiry window
+    /// (overrides `carplay_no_auto_macs` across BlueZ `ConnectProfile` -> `NewConnection` callback).
+    forced_mac: Mutex<Option<(String, std::time::Instant)>>,
     aa_held_back: Mutex<HashSet<String>>,
     /// Latest Bluetooth device alias seen (`dev_path -> alias`).
     device_names: Mutex<HashMap<String, String>>,
@@ -368,6 +379,18 @@ struct SharedProfileState {
 
 #[cfg(target_os = "linux")]
 impl SharedProfileState {
+    fn is_forced_mac(&self, mac: &str) -> bool {
+        let mut g = self.forced_mac.lock().unwrap();
+        match g.as_ref() {
+            Some((m, expires)) if std::time::Instant::now() < *expires => m.eq_ignore_ascii_case(mac),
+            Some(_) => {
+                *g = None;
+                false
+            }
+            None => false,
+        }
+    }
+
     fn is_held_back(&self, device: &str) -> bool {
         self.held_back.lock().unwrap().contains(device)
     }
@@ -394,13 +417,13 @@ impl SharedProfileState {
 
     fn has_active_aa_worker(&self, device: &str) -> bool {
         let mut g = self.aa_workers.lock().unwrap();
-        g.retain(|_, h| !h.is_finished());
+        g.retain(|_, (_, h)| !h.is_finished());
         g.contains_key(device)
     }
 
     fn stop_all_aa(&self) {
         let mut g = self.aa_workers.lock().unwrap();
-        for (_, h) in g.drain() {
+        for (_, (_, h)) in g.drain() {
             h.abort();
         }
     }
@@ -418,7 +441,7 @@ impl SharedProfileState {
         };
         let bssid = read_ap_bssid().unwrap_or_else(|| self.bt_mac.clone());
         let mut workers = self.aa_workers.lock().unwrap();
-        workers.retain(|_, h| !h.is_finished());
+        workers.retain(|_, (_, h)| !h.is_finished());
         if workers.contains_key(&device) {
             return Ok(());
         }
@@ -433,6 +456,7 @@ impl SharedProfileState {
         let stop_rx = self.stop_rx.clone();
         let state = self.clone();
         let dev_key = device.clone();
+        let worker_id = self.next_worker_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         let handle = tokio::spawn(async move {
             tracing::info!(device = %dev_key, "starting Wireless Android Auto RFCOMM Wi-Fi bootstrap");
             let res = run_wireless_aa_trigger(stream, trigger_cfg, stop_rx, |stage| {
@@ -456,13 +480,21 @@ impl SharedProfileState {
                 Ok(started) => tracing::info!(device = %dev_key, started, "Android Auto RFCOMM bootstrap finished"),
                 Err(e) => tracing::warn!(device = %dev_key, "Android Auto RFCOMM bootstrap error: {e}"),
             }
-            state.aa_workers.lock().unwrap().remove(&dev_key);
+            let mut g = state.aa_workers.lock().unwrap();
+            if g.get(&dev_key).is_some_and(|(id, _)| *id == worker_id) {
+                g.remove(&dev_key);
+            }
         });
-        workers.insert(device, handle.abort_handle());
+        workers.insert(device, (worker_id, handle.abort_handle()));
         Ok(())
     }
 
-    fn spawn_rfcomm_fd(self: &Arc<Self>, device: String, fd: std::os::fd::OwnedFd) -> Result<(), String> {
+    fn spawn_rfcomm_fd(
+        self: &Arc<Self>,
+        device: String,
+        fd: std::os::fd::OwnedFd,
+        replace_if_waiting: bool,
+    ) -> Result<(), String> {
         if !*self.cfg.carplay_enabled.borrow() {
             return Err("CarPlay paused by active projection mode".to_owned());
         }
@@ -471,7 +503,7 @@ impl SharedProfileState {
             return Err("CarPlay held back after manual disconnect".to_owned());
         }
         if let Some(mac) = self.device_macs.lock().unwrap().get(&device).cloned() {
-            let forced = self.forced_mac.lock().unwrap().as_deref().is_some_and(|m| m.eq_ignore_ascii_case(&mac));
+            let forced = self.is_forced_mac(&mac);
             if !forced && self.cfg.carplay_no_auto_macs.borrow().contains(&mac) {
                 tracing::info!(%device, %mac, "ignoring CarPlay iAP2 because phone is marked manual-only");
                 return Err("CarPlay auto-connect disabled for this iPhone".to_owned());
@@ -485,10 +517,17 @@ impl SharedProfileState {
         };
 
         let mut workers = self.workers.lock().unwrap();
-        workers.retain(|_, h| !h.is_finished());
-        if workers.contains_key(&device) {
-            tracing::info!(%device, "iAP2 worker already running for device; ignoring duplicate connection");
-            return Ok(());
+        workers.retain(|_, w| !w.abort.is_finished());
+        if let Some(existing) = workers.get(&device) {
+            if replace_if_waiting && existing.waiting {
+                tracing::info!(%device, "replacing WaitingPhone iAP2 worker with incoming iPhone RFCOMM connection");
+                if let Some(old) = workers.remove(&device) {
+                    old.abort.abort();
+                }
+            } else {
+                tracing::info!(%device, "iAP2 worker already running for device; ignoring duplicate connection");
+                return Ok(());
+            }
         }
 
         let stream = AsyncRfcommStream::from_owned_fd(fd).map_err(|e| format!("wrap RFCOMM fd: {e}"))?;
@@ -507,6 +546,7 @@ impl SharedProfileState {
         let stop_rx = self.stop_rx.clone();
         let state = self.clone();
         let dev_key = device.clone();
+        let worker_id = self.next_worker_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
 
         let handle = tokio::spawn(async move {
             tracing::info!(device = %dev_key, "starting Wireless CarPlay iAP2 trigger worker");
@@ -524,6 +564,11 @@ impl SharedProfileState {
                         ("carplay_started", "已通知 iPhone 启动无线 CarPlay")
                     }
                     TriggerStage::WaitingPhone => {
+                        if let Some(w) = state.workers.lock().unwrap().get_mut(&dev_key)
+                            && w.id == worker_id
+                        {
+                            w.waiting = true;
+                        }
                         state.cfg.mdns_nudge_tx.send_modify(|n| *n = n.wrapping_add(1));
                         (
                             "carplay_waiting_phone",
@@ -554,33 +599,54 @@ impl SharedProfileState {
                 Ok(started) => tracing::info!(device = %dev_key, started, "iAP2 trigger worker finished"),
                 Err(e) => tracing::warn!(device = %dev_key, "iAP2 trigger worker error: {e}"),
             }
-            state.workers.lock().unwrap().remove(&dev_key);
+            let mut g = state.workers.lock().unwrap();
+            if g.get(&dev_key).is_some_and(|w| w.id == worker_id) {
+                g.remove(&dev_key);
+            }
         });
-        workers.insert(device, handle.abort_handle());
+        workers.insert(
+            device,
+            CarPlayWorker {
+                id: worker_id,
+                abort: handle.abort_handle(),
+                waiting: false,
+            },
+        );
         Ok(())
     }
 
-    fn disconnect_device(&self, device: &str) {
-        if let Some(h) = self.workers.lock().unwrap().remove(device) {
+    fn disconnect_carplay_device(&self, device: &str) {
+        if let Some(w) = self.workers.lock().unwrap().remove(device) {
+            w.abort.abort();
+        }
+    }
+
+    fn disconnect_aa_device(&self, device: &str) {
+        if let Some((_, h)) = self.aa_workers.lock().unwrap().remove(device) {
             h.abort();
         }
-        if let Some(h) = self.aa_workers.lock().unwrap().remove(device) {
-            h.abort();
+    }
+
+    fn disconnect_device(&self, device: &str) {
+        self.disconnect_carplay_device(device);
+        self.disconnect_aa_device(device);
+    }
+
+    fn stop_all_carplay(&self) {
+        let mut g = self.workers.lock().unwrap();
+        for (_, w) in g.drain() {
+            w.abort.abort();
         }
     }
 
     fn stop_all(&self) {
-        let mut g = self.workers.lock().unwrap();
-        for (_, h) in g.drain() {
-            h.abort();
-        }
-        drop(g);
+        self.stop_all_carplay();
         self.stop_all_aa();
     }
 
     fn has_active_worker(&self, device: &str) -> bool {
         let mut g = self.workers.lock().unwrap();
-        g.retain(|_, h| !h.is_finished());
+        g.retain(|_, w| !w.abort.is_finished());
         g.contains_key(device)
     }
 }
@@ -595,7 +661,7 @@ struct BluezIap2Profile {
 impl BluezIap2Profile {
     async fn release(&self) {
         tracing::info!("BlueZ released CarPlay Profile1 registration");
-        self.state.stop_all();
+        self.state.stop_all_carplay();
     }
 
     async fn new_connection(
@@ -608,14 +674,14 @@ impl BluezIap2Profile {
         tracing::info!(device = %dev_str, "BlueZ Profile1.NewConnection received");
         let std_fd: std::os::fd::OwnedFd = fd.into();
         self.state
-            .spawn_rfcomm_fd(dev_str, std_fd)
+            .spawn_rfcomm_fd(dev_str, std_fd, true)
             .map_err(zbus::fdo::Error::Failed)
     }
 
     async fn request_disconnection(&self, device: zbus::OwnedObjectPath) -> zbus::fdo::Result<()> {
         let dev_str = device.to_string();
         tracing::info!(device = %dev_str, "BlueZ Profile1.RequestDisconnection");
-        self.state.disconnect_device(&dev_str);
+        self.state.disconnect_carplay_device(&dev_str);
         Ok(())
     }
 }
@@ -650,7 +716,7 @@ impl BluezAaProfile {
     async fn request_disconnection(&self, device: zbus::OwnedObjectPath) -> zbus::fdo::Result<()> {
         let dev_str = device.to_string();
         tracing::info!(device = %dev_str, "BlueZ Android Auto Profile1.RequestDisconnection");
-        self.state.disconnect_device(&dev_str);
+        self.state.disconnect_aa_device(&dev_str);
         Ok(())
     }
 }
@@ -676,8 +742,10 @@ async fn serve_bluez_session(
         status_tx: status_tx.clone(),
         aa_status_tx: aa_status_tx.clone(),
         stop_rx: stop.clone(),
+        next_worker_id: std::sync::atomic::AtomicU64::new(0),
         workers: Mutex::new(HashMap::new()),
         aa_workers: Mutex::new(HashMap::new()),
+        direct_connecting: Mutex::new(HashSet::new()),
         held_back: Mutex::new(HashSet::new()),
         forced_mac: Mutex::new(None),
         aa_held_back: Mutex::new(HashSet::new()),
@@ -780,6 +848,7 @@ async fn serve_bluez_session(
     let mut aa_enabled_rx = cfg.android_auto_enabled.clone();
     let mut no_auto_rx = cfg.carplay_no_auto_macs.clone();
     let mut pending_ctrl = None;
+    let mut consecutive_dbus_errors: u8 = 0;
 
     loop {
         let mut try_trigger = false;
@@ -830,7 +899,8 @@ async fn serve_bluez_session(
             ctrl = control_rx.recv() => {
                 match ctrl {
                     Some(CarPlayBtControl::HoldBack) => {
-                        state.stop_all();
+                        state.stop_all_carplay();
+                        *state.forced_mac.lock().unwrap() = None;
                         let current: Vec<String> = state.device_names.lock().unwrap().keys().cloned().collect();
                         {
                             let mut hb = state.held_back.lock().unwrap();
@@ -849,7 +919,7 @@ async fn serve_bluez_session(
                         });
                     }
                     Some(CarPlayBtControl::ReconnectNow) => {
-                        state.stop_all();
+                        state.stop_all_carplay();
                         state.held_back.lock().unwrap().clear();
                         *state.forced_mac.lock().unwrap() = None;
                         status_tx.send_modify(|st| {
@@ -866,8 +936,9 @@ async fn serve_bluez_session(
                     }
                     Some(CarPlayBtControl::ConnectPhone(target_mac)) => {
                         let norm_mac = target_mac.trim().to_ascii_uppercase();
-                        state.stop_all();
-                        *state.forced_mac.lock().unwrap() = Some(norm_mac.clone());
+                        state.stop_all_carplay();
+                        *state.forced_mac.lock().unwrap() =
+                            Some((norm_mac.clone(), std::time::Instant::now() + Duration::from_secs(30)));
                         let mut target_path = None;
                         {
                             let macs = state.device_macs.lock().unwrap();
@@ -955,7 +1026,7 @@ async fn serve_bluez_session(
                     }
                     Some(CarPlayBtControl::RestartCarPlay) => {
                         tracing::info!("restarting Wireless CarPlay BlueZ iAP2 profile registration");
-                        state.stop_all();
+                        state.stop_all_carplay();
                         state.held_back.lock().unwrap().clear();
                         *state.forced_mac.lock().unwrap() = None;
                         unregister_group(&conn, &mut cp_registered).await;
@@ -1005,7 +1076,7 @@ async fn serve_bluez_session(
                     }
                     try_trigger = true;
                 } else {
-                    state.stop_all();
+                    state.stop_all_carplay();
                     unregister_group(&conn, &mut cp_registered).await;
                 }
             }
@@ -1025,16 +1096,28 @@ async fn serve_bluez_session(
                 try_trigger = true;
             }
             _ = poll.tick() => {
-                if probe_bluez_adapter().await.is_err() {
-                    break;
-                }
+                // Reuse existing system D-Bus connection instead of opening a fresh connection every 5s,
+                // and tolerate transient D-Bus slowdowns (require 3 consecutive failures before tearing down).
                 try_trigger = true;
             }
         }
         if !try_trigger {
             continue;
         }
-        let (paired_iphones, aa_devices) = list_bt_devices(&conn, adapter_path).await.unwrap_or_default();
+        let (paired_iphones, aa_devices) = match list_bt_devices(&conn, adapter_path).await {
+            Ok(v) => {
+                consecutive_dbus_errors = 0;
+                v
+            }
+            Err(e) => {
+                consecutive_dbus_errors = consecutive_dbus_errors.saturating_add(1);
+                tracing::warn!(attempt = consecutive_dbus_errors, "BlueZ GetManagedObjects failed: {e}");
+                if consecutive_dbus_errors >= 3 {
+                    break;
+                }
+                continue;
+            }
+        };
         let connected_iphones: Vec<&(String, String, String, bool)> =
             paired_iphones.iter().filter(|(_, _, _, c)| *c).collect();
         let connected_paths: HashSet<&str> = connected_iphones.iter().map(|(p, _, _, _)| p.as_str()).collect();
@@ -1158,6 +1241,9 @@ async fn serve_bluez_session(
             }
         }
 
+        if cfg.airplay_connected.load(Ordering::Acquire) {
+            *state.forced_mac.lock().unwrap() = None;
+        }
         if !*cfg.carplay_enabled.borrow()
             || cfg.mfi.current().is_none()
             || cfg.airplay_connected.load(Ordering::Acquire)
@@ -1166,10 +1252,9 @@ async fn serve_bluez_session(
             continue;
         }
         let no_auto = cfg.carplay_no_auto_macs.borrow().clone();
-        let forced = state.forced_mac.lock().unwrap().clone();
         for (dev_path, dev_mac, _alias, _) in connected_iphones {
             let upper = dev_mac.to_ascii_uppercase();
-            let is_forced = forced.as_deref().is_some_and(|f| f.eq_ignore_ascii_case(&upper));
+            let is_forced = state.is_forced_mac(&upper);
             if state.has_active_worker(dev_path)
                 || state.is_held_back(dev_path)
                 || state.is_held_back("*")
@@ -1177,9 +1262,8 @@ async fn serve_bluez_session(
             {
                 continue;
             }
-            if is_forced {
-                *state.forced_mac.lock().unwrap() = None;
-            }
+            // Keep `forced_mac` active across `ConnectProfile` -> BlueZ `NewConnection` callback!
+            // It expires automatically after 30s or as soon as AirPlay connects.
             tracing::info!(device = %dev_path, mac = %dev_mac, "proactively initiating Wireless CarPlay iAP2");
             if conn
                 .call_method(
@@ -1194,15 +1278,28 @@ async fn serve_bluez_session(
             {
                 continue;
             }
+            if !state.direct_connecting.lock().unwrap().insert(dev_path.clone()) {
+                continue;
+            }
             let mac_clone = dev_mac.clone();
-            if let Ok(Ok(fd)) = tokio::task::spawn_blocking(move || connect_rfcomm_direct(&mac_clone)).await {
-                let _ = state.spawn_rfcomm_fd(dev_path.clone(), fd);
+            let st_clear = state.clone();
+            let path_clear = dev_path.clone();
+            if let Ok(Ok(Ok(fd))) = tokio::time::timeout(
+                Duration::from_secs(6),
+                tokio::task::spawn_blocking(move || {
+                    let res = connect_rfcomm_direct(&mac_clone);
+                    st_clear.direct_connecting.lock().unwrap().remove(&path_clear);
+                    res
+                }),
+            )
+            .await
+            {
+                let _ = state.spawn_rfcomm_fd(dev_path.clone(), fd, false);
             }
         }
     }
 
     state.stop_all();
-    state.stop_all_aa();
     unregister_group(&conn, &mut cp_registered).await;
     unregister_group(&conn, &mut aa_registered).await;
     Ok(pending_ctrl)
@@ -1252,9 +1349,14 @@ async fn list_bt_devices(
         .deserialize()
         .map_err(|e| e.to_string())?;
     let prefix = format!("{adapter_path}/");
+    let mut adapter_present = false;
     let mut iphones = Vec::new();
     let mut androids = Vec::new();
     for (path, ifaces) in objs {
+        if path.as_str() == adapter_path && ifaces.contains_key("org.bluez.Adapter1") {
+            adapter_present = true;
+            continue;
+        }
         if !path.as_str().starts_with(&prefix) {
             continue;
         }
@@ -1288,6 +1390,9 @@ async fn list_bt_devices(
                 androids.push((path.to_string(), mac.to_owned(), alias, has_aa));
             }
         }
+    }
+    if !adapter_present {
+        return Err(format!("BlueZ adapter {adapter_path} missing"));
     }
     iphones.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| a.2.cmp(&b.2)));
     Ok((iphones, androids))
@@ -1512,6 +1617,63 @@ fn connect_rfcomm_direct(mac: &str) -> io::Result<std::os::fd::OwnedFd> {
     }
     let bdaddr = BdAddr { b };
 
+    let overall_deadline = std::time::Instant::now() + Duration::from_millis(4500);
+
+    let connect_with_deadline = |fd: libc::c_int, addr: *const libc::sockaddr, len: libc::socklen_t, deadline: std::time::Instant| -> io::Result<()> {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        if flags < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if unsafe { libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let rc = unsafe { libc::connect(fd, addr, len) };
+        if rc != 0 {
+            let err = io::Error::last_os_error();
+            if err.raw_os_error() != Some(libc::EINPROGRESS) {
+                return Err(err);
+            }
+            let revents = loop {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "Bluetooth connect timed out"));
+                }
+                let wait_ms = rem.as_millis().min(i32::MAX as u128).max(1) as libc::c_int;
+                let mut pfd = libc::pollfd { fd, events: libc::POLLOUT, revents: 0 };
+                let prc = unsafe { libc::poll(&raw mut pfd, 1, wait_ms) };
+                if prc == 0 {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "Bluetooth connect timed out"));
+                }
+                if prc < 0 {
+                    let perr = io::Error::last_os_error();
+                    if perr.kind() == io::ErrorKind::Interrupted {
+                        continue;
+                    }
+                    return Err(perr);
+                }
+                break pfd.revents;
+            };
+            let mut so_err: libc::c_int = 0;
+            let mut so_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+            if unsafe {
+                libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_ERROR, (&raw mut so_err).cast(), &raw mut so_len)
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if so_err != 0 {
+                return Err(io::Error::from_raw_os_error(so_err));
+            }
+            if (revents & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL)) != 0
+                || (revents & libc::POLLOUT) == 0
+            {
+                return Err(io::Error::new(io::ErrorKind::ConnectionRefused, "Bluetooth connect closed"));
+            }
+        }
+        let _ = unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
+        Ok(())
+    };
+
     const IAP2_UUID_BYTES: [u8; 16] = [
         0x00, 0x00, 0x00, 0x00, 0xDE, 0xCA, 0xFA, 0xDE,
         0xDE, 0xCA, 0xDE, 0xAF, 0xDE, 0xCA, 0xCA, 0xFE,
@@ -1522,7 +1684,7 @@ fn connect_rfcomm_direct(mac: &str) -> io::Result<std::os::fd::OwnedFd> {
             return None;
         }
         let _guard = unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) };
-        let tv = libc::timeval { tv_sec: 4, tv_usec: 0 };
+        let tv = libc::timeval { tv_sec: 1, tv_usec: 0 };
         unsafe {
             libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_RCVTIMEO, (&raw const tv).cast(), std::mem::size_of::<libc::timeval>() as libc::socklen_t);
             libc::setsockopt(fd, libc::SOL_SOCKET, libc::SO_SNDTIMEO, (&raw const tv).cast(), std::mem::size_of::<libc::timeval>() as libc::socklen_t);
@@ -1534,7 +1696,8 @@ fn connect_rfcomm_direct(mac: &str) -> io::Result<std::os::fd::OwnedFd> {
             l2_cid: 0,
             l2_bdaddr_type: 0,
         };
-        if unsafe { libc::connect(fd, (&raw const addr).cast(), std::mem::size_of::<SockAddrL2>() as libc::socklen_t) } != 0 {
+        let sdp_deadline = (std::time::Instant::now() + Duration::from_millis(1500)).min(overall_deadline);
+        if connect_with_deadline(fd, (&raw const addr).cast(), std::mem::size_of::<SockAddrL2>() as libc::socklen_t, sdp_deadline).is_err() {
             return None;
         }
         let mut params = vec![0x35, 17, 0x1C];
@@ -1570,8 +1733,12 @@ fn connect_rfcomm_direct(mac: &str) -> io::Result<std::os::fd::OwnedFd> {
         rc_bdaddr: bdaddr,
         rc_channel: channel,
     };
-    if unsafe { libc::connect(fd, (&raw const addr).cast(), std::mem::size_of::<SockAddrRc>() as libc::socklen_t) } != 0 {
-        let err = io::Error::last_os_error();
+    if let Err(err) = connect_with_deadline(
+        fd,
+        (&raw const addr).cast(),
+        std::mem::size_of::<SockAddrRc>() as libc::socklen_t,
+        overall_deadline,
+    ) {
         unsafe { libc::close(fd) };
         return Err(err);
     }

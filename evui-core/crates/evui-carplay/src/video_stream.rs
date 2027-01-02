@@ -61,20 +61,63 @@ pub fn normalize_avcc_or_annex_b(raw: &[u8]) -> Result<Bytes, ScreenStreamError>
     Ok(out.freeze())
 }
 
+fn is_bare_hvcc(body: &[u8]) -> bool {
+    if body.len() < 23 || body[0] != 1 {
+        return false;
+    }
+    let num_arrays = body[22] as usize;
+    if num_arrays == 0 {
+        return false;
+    }
+    let mut pos = 23usize;
+    let mut saw_param_set = false;
+    for _ in 0..num_arrays {
+        if pos + 3 > body.len() {
+            return false;
+        }
+        let nal_type = body[pos] & 0x3F;
+        let count = u16::from_be_bytes([body[pos + 1], body[pos + 2]]) as usize;
+        pos += 3;
+        for _ in 0..count {
+            if pos + 2 > body.len() {
+                return false;
+            }
+            let len = u16::from_be_bytes([body[pos], body[pos + 1]]) as usize;
+            pos += 2;
+            if len < 2 || pos + len > body.len() {
+                return false;
+            }
+            // Verify the first byte of the HEVC NAL matches the declared array nal_unit_type.
+            if ((body[pos] >> 1) & 0x3F) != nal_type {
+                return false;
+            }
+            if matches!(nal_type, 32..=34) {
+                saw_param_set = true;
+            }
+            pos += len;
+        }
+    }
+    saw_param_set
+}
+
 /// Locate an `"hvcC"` or `"avcC"` configuration record inside an AirPlay opcode=1 config packet.
 pub fn detect_codec_config(body: &[u8]) -> Option<(VideoCodecKind, &[u8])> {
-    for i in 0..body.len().saturating_sub(3) {
-        if &body[i..i + 4] == b"hvcC" && i + 4 < body.len() {
+    for i in 0..body.len().saturating_sub(4) {
+        if &body[i..i + 4] == b"hvcC" && body[i + 4] == 1 {
             return Some((VideoCodecKind::Hevc, &body[i + 4..]));
         }
-        if &body[i..i + 4] == b"avcC" && i + 4 < body.len() {
+        if &body[i..i + 4] == b"avcC" && body[i + 4] == 1 {
             return Some((VideoCodecKind::H264, &body[i + 4..]));
         }
     }
-    // Bare avcC without fourcc wrapper
-    if body.len() >= 9 && body[0] == 1 && (body[5] & 0x1F) >= 1 {
+    // Bare HEVCDecoderConfigurationRecord without `"hvcC"` fourcc wrapper
+    if is_bare_hvcc(body) {
+        return Some((VideoCodecKind::Hevc, body));
+    }
+    // Bare AVCDecoderConfigurationRecord without `"avcC"` fourcc wrapper
+    if body.len() >= 9 && body[0] == 1 && (body[4] & 0xFC) == 0xFC && (body[5] & 0x1F) >= 1 {
         let sps_len = u16::from_be_bytes([body[6], body[7]]) as usize;
-        if sps_len > 0 && (body[8] & 0x1F) == 7 {
+        if sps_len > 0 && 8 + sps_len <= body.len() && (body[8] & 0x1F) == 7 {
             return Some((VideoCodecKind::H264, body));
         }
     }
@@ -299,5 +342,54 @@ mod tests {
         assert_eq!(frames.len(), 1);
         assert!(frames[0].key_frame);
         assert!(frames[0].annex_b.starts_with(&[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A]));
+    }
+
+    #[tokio::test]
+    async fn detects_bare_hvcc_without_fourcc_and_emits_hevc_irap_frames() {
+        let mut hvcc = vec![0u8; 23];
+        hvcc[0] = 1;
+        hvcc[1] = 1;
+        hvcc[12] = 123;
+        hvcc[21] = 0xFF;
+        hvcc[22] = 3;
+        hvcc.extend_from_slice(&[32, 0, 1, 0, 4, 0x40, 0x01, 0x0C, 0x01]);
+        hvcc.extend_from_slice(&[33, 0, 1, 0, 4, 0x42, 0x01, 0x01, 0x01]);
+        hvcc.extend_from_slice(&[34, 0, 1, 0, 3, 0x44, 0x01, 0xC1]);
+
+        assert_eq!(detect_codec_config(&hvcc), Some((VideoCodecKind::Hevc, hvcc.as_slice())));
+
+        let mut stream_wire = BytesMut::new();
+        let mut hdr1 = [0u8; 128];
+        hdr1[0..4].copy_from_slice(&(hvcc.len() as u32).to_le_bytes());
+        hdr1[4] = 1;
+        hdr1[16..20].copy_from_slice(&(1920.0f32).to_le_bytes());
+        hdr1[20..24].copy_from_slice(&(1040.0f32).to_le_bytes());
+        stream_wire.put_slice(&hdr1);
+        stream_wire.put_slice(&hvcc);
+
+        // Bare HEVC IDR_W_RADL (NAL type 19 -> 0x26 0x01)
+        let idr_hvcc = vec![0x00, 0x00, 0x00, 0x04, 0x26, 0x01, 0xAA, 0xBB];
+        let mut hdr2 = [0u8; 128];
+        hdr2[0..4].copy_from_slice(&(idr_hvcc.len() as u32).to_le_bytes());
+        hdr2[4] = 0;
+        stream_wire.put_slice(&hdr2);
+        stream_wire.put_slice(&idr_hvcc);
+
+        let sink = Arc::new(CaptureSink {
+            configs: Mutex::new(Vec::new()),
+            frames: Mutex::new(Vec::new()),
+        });
+        run_airplay_screen_stream(&stream_wire[..], None, (1920, 1040), sink.clone(), None)
+            .await
+            .unwrap();
+
+        let cfgs = sink.configs.lock().unwrap();
+        assert_eq!(cfgs.len(), 1);
+        assert_eq!(cfgs[0].codec, VideoCodecKind::Hevc);
+        let frames = sink.frames.lock().unwrap();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0].codec, VideoCodecKind::Hevc);
+        assert!(frames[0].key_frame);
+        assert!(frames[0].annex_b.starts_with(&[0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01]));
     }
 }

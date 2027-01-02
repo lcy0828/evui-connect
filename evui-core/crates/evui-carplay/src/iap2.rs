@@ -242,13 +242,32 @@ pub struct CsmFramer {
 }
 
 impl CsmFramer {
+    const MAX_BUF_BYTES: usize = 128 * 1024;
+
     pub fn feed(&mut self, data: &[u8]) {
+        if self.buf.len().saturating_add(data.len()) > Self::MAX_BUF_BYTES {
+            self.buf.clear();
+            if data.len() > Self::MAX_BUF_BYTES {
+                return;
+            }
+        }
         self.buf.extend_from_slice(data);
     }
 
     pub fn next_message(&mut self) -> Option<(u16, Vec<u8>)> {
         loop {
-            let pos = self.buf.windows(2).position(|w| w == [0x40, 0x40])?;
+            let Some(pos) = self.buf.windows(2).position(|w| w == [0x40, 0x40]) else {
+                // Discard misaligned junk while keeping a possible trailing `0x40` sync byte.
+                if self.buf.last() == Some(&0x40) {
+                    let drop_n = self.buf.len() - 1;
+                    if drop_n > 0 {
+                        self.buf.drain(..drop_n);
+                    }
+                } else {
+                    self.buf.clear();
+                }
+                return None;
+            };
             if pos > 0 {
                 self.buf.drain(..pos);
             }

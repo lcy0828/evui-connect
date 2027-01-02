@@ -3,7 +3,8 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 
 use evui_carplay::mfi::{
     MfiAuthenticator, MfiError, SoftwareP256Mfi, certificate_sha256_short, load_software_mfi,
@@ -62,6 +63,7 @@ struct SharedMfiInner {
     managed_dir: PathBuf,
     search_dirs: Vec<PathBuf>,
     upload_dir: PathBuf,
+    io_lock: Mutex<()>,
     state: RwLock<MfiState>,
     watch_tx: watch::Sender<MfiStatusSummary>,
 }
@@ -97,6 +99,7 @@ impl SharedMfi {
             managed_dir,
             search_dirs,
             upload_dir,
+            io_lock: Mutex::new(()),
             state: RwLock::new(MfiState {
                 policy,
                 software,
@@ -153,6 +156,7 @@ impl SharedMfi {
     /// Validate raw key + cert bytes (from Web upload, phone QR upload, or USB scan), persist atomically on
     /// success, and hot-reload the active MFi identity without restarting the daemon.
     pub fn import_bytes(&self, key_bytes: &[u8], cert_bytes: &[u8], via_label: &str) -> MfiStatusSummary {
+        let _io_guard = self.0.io_lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let result: Result<Arc<dyn MfiAuthenticator>, String> = (|| {
             if key_bytes.is_empty() || key_bytes.len() as u64 > MAX_UPLOAD_BYTES {
                 return Err("私钥文件大小异常（需为 32 KB 以内的 P-256 PKCS#8 文件）".to_owned());
@@ -373,16 +377,29 @@ fn read_bounded(path: &Path, max_bytes: u64) -> Result<Vec<u8>, String> {
 }
 
 fn write_atomic(path: &Path, bytes: &[u8], mode: u32) -> std::io::Result<()> {
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("mfi");
+    let tmp = path.with_file_name(format!("{name}.tmp.{}.{seq}", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, mode);
-    let mut file = opts.open(&tmp)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    std::fs::rename(&tmp, path)
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn friendly_mfi_error(err: MfiError) -> String {

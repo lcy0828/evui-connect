@@ -1,8 +1,13 @@
 //! The single running projection session: where driver input goes, and the sink its media comes through.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::time::{Duration, Instant};
+
+fn monotonic_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
 
 use evui_android_auto::AndroidAutoCommand;
 use evui_carlife::CarLifeInputCommand;
@@ -376,23 +381,27 @@ impl ProjectionSink for SessionSink {
             return;
         }
         if self.router.is_active(self.id) {
-            let now_ms = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64);
+            let now_ms = monotonic_ms().saturating_add(1);
             if matches!(frame.role, AudioChannelRole::NavigationTts | AudioChannelRole::VoicePrompt) {
                 let prev = self.last_prompt_notify_ms.load(Ordering::Relaxed);
-                if now_ms.saturating_sub(prev) >= 300
-                    && self.last_prompt_notify_ms.compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-                {
-                    let _ = self.events.send((self.id, SessionEvent::PromptAudio));
+                if prev == 0 || now_ms.saturating_sub(prev) >= 300 {
+                    if self.last_prompt_notify_ms.compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                        let _ = self.events.send((self.id, SessionEvent::PromptAudio));
+                    }
                 }
             } else if frame.role == AudioChannelRole::Media {
                 let prev = self.last_media_notify_ms.load(Ordering::Relaxed);
-                if now_ms.saturating_sub(prev) >= 2000
-                    && self.last_media_notify_ms.compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-                {
-                    let _ = self.events.send((self.id, SessionEvent::MediaAudio));
+                if prev == 0 || now_ms.saturating_sub(prev) >= 2000 {
+                    if self.last_media_notify_ms.compare_exchange(prev, now_ms, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                        let _ = self.events.send((self.id, SessionEvent::MediaAudio));
+                    }
                 }
             }
-            self.fanout.publish_audio(encode_audio_frame_ipc(&frame));
+            self.fanout.publish_audio(
+                self.id,
+                frame.role == AudioChannelRole::Media,
+                encode_audio_frame_ipc(&frame),
+            );
         }
     }
 }

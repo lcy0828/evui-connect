@@ -383,6 +383,7 @@ pub struct DeviceStore {
     path: PathBuf,
     state: StoredState,
     async_tx: Option<tokio::sync::watch::Sender<StoredState>>,
+    async_worker: Option<tokio::task::JoinHandle<()>>,
 }
 
 impl DeviceStore {
@@ -411,7 +412,7 @@ impl DeviceStore {
             state.hotspot_passphrase = random_chars(10, b"0123456789");
             changed = true;
         }
-        let store = Self { path, state, async_tx: None };
+        let store = Self { path, state, async_tx: None, async_worker: None };
         if changed {
             store.save();
         }
@@ -429,7 +430,7 @@ impl DeviceStore {
         };
         let (tx, mut rx) = tokio::sync::watch::channel(self.state.clone());
         let worker_path = self.path.clone();
-        handle.spawn(async move {
+        let worker = handle.spawn(async move {
             while rx.changed().await.is_ok() {
                 let snapshot = rx.borrow_and_update().clone();
                 let p = worker_path.clone();
@@ -442,6 +443,7 @@ impl DeviceStore {
             }
         });
         self.async_tx = Some(tx);
+        self.async_worker = Some(worker);
     }
 
     pub fn client_id(&self) -> &str {
@@ -795,6 +797,23 @@ impl DeviceStore {
         self.save();
     }
 
+    /// Cleanly drains any in-flight async flush worker and persists the latest in-memory state to disk
+    /// (used on graceful SIGTERM shutdown so newly rotated EVUI session tokens are never lost or corrupted).
+    pub async fn flush(&mut self) {
+        self.async_tx.take();
+        if let Some(worker) = self.async_worker.take() {
+            let _ = worker.await;
+        }
+        let path = self.path.clone();
+        let snapshot = self.state.clone();
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Err(e) = write_state_atomic(&path, &snapshot) {
+                tracing::error!("cannot flush {}: {e}", path.display());
+            }
+        })
+        .await;
+    }
+
     fn save(&self) {
         if let Some(tx) = &self.async_tx {
             tx.send_replace(self.state.clone());
@@ -807,16 +826,29 @@ impl DeviceStore {
 }
 
 fn write_state_atomic(path: &Path, state: &StoredState) -> std::io::Result<()> {
-    let tmp = path.with_extension("json.tmp");
-    let _ = std::fs::remove_file(&tmp);
+    static TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("receiver.json");
+    let tmp = path.with_file_name(format!("{name}.tmp.{}.{seq}", std::process::id()));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
-    let mut file = opts.open(&tmp)?;
-    file.write_all(&serde_json::to_vec_pretty(state)?)?;
-    file.sync_all()?;
-    std::fs::rename(&tmp, path)
+    let write_res = (|| -> std::io::Result<()> {
+        let mut file = opts.open(&tmp)?;
+        file.write_all(&serde_json::to_vec_pretty(state)?)?;
+        file.sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    Ok(())
 }
 
 fn random_chars(len: usize, alphabet: &[u8]) -> String {

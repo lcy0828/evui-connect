@@ -64,16 +64,45 @@ constexpr Placement place_picture(int pw, int ph, int ww, int wh, int column = 0
 constexpr Placement stay_put(const Placement& was, int old_ww, int ww, int wh) {
     Placement p = was;
     p.to.x += ww - old_ww;
-    if (p.to.width <= 0 || p.to.height <= 0) return p;
+    if (p.to.width <= 0 || p.to.height <= 0 || p.from.width <= 0 || p.from.height <= 0 || ww <= 0 || wh <= 0) {
+        p.to.width = 0;
+        p.to.height = 0;
+        p.from.width = 0;
+        p.from.height = 0;
+        return p;
+    }
     if (p.to.x < 0) {
-        const int cut = int(int64_t(-p.to.x) * p.from.width / p.to.width) & ~1; // Chroma comes in pairs.
+        const int overflow = -p.to.x;
+        if (overflow >= p.to.width) {
+            p.to.x = 0;
+            p.to.width = 0;
+            p.from.width = 0;
+            return p;
+        }
+        const int cut = int(int64_t(overflow) * p.from.width / p.to.width) & ~1; // Chroma comes in pairs.
         p.from.x += cut;
-        p.from.width -= cut;
-        p.to.width += p.to.x;
+        p.from.width = (p.from.width > cut) ? (p.from.width - cut) : 0;
+        p.to.width -= overflow;
         p.to.x = 0;
+    }
+    if (p.to.x >= ww) {
+        p.to.x = 0;
+        p.to.width = 0;
+        p.from.width = 0;
+        return p;
+    }
+    if (p.to.x + p.to.width > ww) {
+        const int kept = ww - p.to.x;
+        p.from.width = int(int64_t(kept) * p.from.width / p.to.width) & ~1;
+        p.to.width = kept;
     }
     if (p.to.y + p.to.height > wh) {
         const int kept = wh - p.to.y;
+        if (kept <= 0) {
+            p.to.height = 0;
+            p.from.height = 0;
+            return p;
+        }
         p.from.height = int(int64_t(kept) * p.from.height / p.to.height);
         p.to.height = kept;
     }

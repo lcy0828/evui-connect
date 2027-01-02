@@ -155,6 +155,7 @@ pub async fn follow_external(
 ) {
     let fixed = leases.borrow().clone();
     let mut advertised_control: Option<PathBuf> = None;
+    let mut ctrl_open = true;
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -190,7 +191,12 @@ pub async fn follow_external(
 
         let next_ctrl = tokio::select! {
             _ = tick.tick() => None,
-            ctrl = control_rx.recv() => ctrl,
+            ctrl = control_rx.recv(), if ctrl_open => {
+                if ctrl.is_none() {
+                    ctrl_open = false;
+                }
+                ctrl
+            }
             _ = stop.wait_for(|s| *s) => return,
         };
         if let Some(ctrl) = next_ctrl {

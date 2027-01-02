@@ -714,7 +714,7 @@ impl Hub {
             };
             (a.phone.name.clone(), proto_str(a.phone.protocol), phase)
         } else if let Some(f) = &self.failure {
-            (f.name.clone(), "", "failed")
+            (f.name.clone(), proto_str(f.protocol), "failed")
         } else if let Some(p) = self.retrying_phone() {
             (p.name.clone(), proto_str(p.protocol), "retrying")
         } else {

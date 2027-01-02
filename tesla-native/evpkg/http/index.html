@@ -12,6 +12,7 @@
     --well: color-mix(in srgb, var(--evui-bg) 56%, var(--evui-card));
     --active-bg: color-mix(in srgb, var(--accent) 8%, var(--evui-card));
     --accent: var(--evui-primary);
+    --evui-accent: var(--accent);
     --amber: #d99429;
     --r-card: var(--evui-radius-card, 18px);
     --r-well: 13px;
@@ -891,6 +892,26 @@
     gap: 8px;
     cursor: pointer;
   }
+  .dock-pill.sure {
+    background: var(--evui-danger) !important;
+    color: #fff !important;
+    border-color: transparent !important;
+  }
+  .toast-err {
+    position: fixed;
+    left: 50%;
+    bottom: 22px;
+    transform: translateX(-50%);
+    z-index: 80;
+    max-width: min(560px, calc(100vw - 32px));
+    padding: 11px 16px;
+    border-radius: var(--r-btn);
+    background: var(--evui-danger);
+    color: #fff;
+    font-size: 14px;
+    font-weight: 600;
+    box-shadow: 0 10px 28px rgba(0, 0, 0, .34);
+  }
 
   /* Modals (Settings Sheet & Zoomed QR Dialog) */
   .sheet-backdrop {
@@ -1180,6 +1201,14 @@
     border-color: transparent;
     color: #fff;
   }
+  body[data-style="oem"] .np-btn.primary {
+    background: var(--evui-text);
+    color: var(--evui-bg);
+  }
+  body[data-style="tactile"] .np-btn.primary {
+    background: var(--amber);
+    color: #141517;
+  }
 
   /* CarPlay Tuning Sub-panel & Multi-iPhone rows */
   .cp-tune-row {
@@ -1372,6 +1401,8 @@
   </section>
 </div>
 
+<div id="toast-err" class="toast-err" role="alert" hidden></div>
+
 <input id="mfi-key-input" type="file" accept=".pk8,.pem,.key,.der" hidden>
 <input id="mfi-cert-input" type="file" accept=".p7b,.cer,.crt,.der,.pem" hidden>
 
@@ -1430,6 +1461,14 @@ let optimisticStyle = null;
 let optimisticStyleUntil = 0;
 let optimisticMode = null;
 let optimisticModeUntil = 0;
+let optimisticDpi = null;
+let optimisticDpiUntil = 0;
+let dpiDragging = false;
+let dpiDragVal = null;
+let dpiFinishTimer = 0;
+let sendQueue = Promise.resolve();
+let lastSendWriteAt = 0;
+let toastTimer = 0;
 let localProtoNotice = '';
 let localProtoNoticeUntil = 0;
 let dismissedNoticeMs = 0;
@@ -1591,9 +1630,9 @@ function renderNowPlayingHtml(np) {
   const timeStr = dur > 0 ? `${fmtTimeMs(elap)} / ${fmtTimeMs(dur)}` : '';
   if (timeStr) subParts.push(timeStr);
 
-  const prevAct = regCustom(() => send({ do: 'key', phone: 'media-previous' }));
-  const toggleAct = regCustom(() => send({ do: 'key', phone: 'media-play-pause' }));
-  const nextAct = regCustom(() => send({ do: 'key', phone: 'media-next' }));
+  const prevAct = regCustom(() => fireSend({ do: 'key', phone: 'media-previous' }));
+  const toggleAct = regCustom(() => fireSend({ do: 'key', phone: 'media-play-pause' }));
+  const nextAct = regCustom(() => fireSend({ do: 'key', phone: 'media-next' }));
 
   const playIcon = np.playing
     ? `<svg width="16" height="16" viewBox="0 0 24 24" fill="currentColor"><rect x="6" y="5" width="4" height="14" rx="1"/><rect x="14" y="5" width="4" height="14" rx="1"/></svg>`
@@ -1794,6 +1833,13 @@ function deriveModel(payload) {
     restoreDelaySecs: Number.isFinite(Number(s.restore_delay_secs)) ? Math.max(1, Math.min(10, Number(s.restore_delay_secs))) : 5,
     debugHud: Boolean(s.debug_hud),
     cpScale: s.carplay_scale || 'standard',
+    cpDpi: (() => {
+      const serverDpi = Number((cp && cp.dpi) || (s.carplay_scale === 'large' ? 185 : s.carplay_scale === 'compact' ? 110 : 142));
+      if (optimisticDpi != null && (optimisticDpi === serverDpi || Date.now() > optimisticDpiUntil)) {
+        optimisticDpi = null;
+      }
+      return optimisticDpi != null ? optimisticDpi : serverDpi;
+    })(),
     autoHotspot: Boolean(s.auto_hotspot),
     guidance: (running && s.guidance && s.guidance.active) ? s.guidance : null,
     nowPlaying: (running && s.now_playing && s.now_playing.active) ? s.now_playing : null,
@@ -1815,7 +1861,7 @@ function switchProjectionMode(modeId) {
   localProtoNoticeUntil = 0;
   shownKey = '';
   if (lastPayload) show(lastPayload);
-  send({ do: 'set_projection_mode', phone: modeId });
+  fireSend({ do: 'set_projection_mode', phone: modeId });
 }
 
 function restartProtocol(protoId) {
@@ -1826,7 +1872,7 @@ function restartProtocol(protoId) {
   dismissedNoticeMs = 0;
   shownKey = '';
   if (lastPayload) show(lastPayload);
-  send({ do: 'restart_protocol', phone: protoId });
+  fireSend({ do: 'restart_protocol', phone: protoId });
 }
 
 function currentProtocolNotice(m) {
@@ -2067,9 +2113,13 @@ function buildGuideContent(m) {
       </div>` : '';
 
     const cpReady = Boolean(cp && cp.ready);
+    const cpHeldBack = Boolean(cp && (cp.held_back || cp.stage === 'held_back'));
+    const cpTriggering = Boolean(cp && ['iap2_starting', 'iap2_identified', 'iap2_authenticated', 'wifi_sent', 'carplay_started', 'carplay_waiting_phone'].includes(cp.stage));
     const cpBadge = !hsReady ? { cls: 'warn', text: '待开热点' }
       : (cp && !cp.bluez_ready) ? { cls: 'warn', text: '待启蓝牙' }
       : (cp && !cp.mfi_ready) ? { cls: 'warn', text: '缺少证书' }
+      : cpHeldBack ? { cls: 'warn', text: '手动断开' }
+      : cpTriggering ? { cls: 'warn', text: '连接中' }
       : cpReady ? { cls: 'ok', text: '待命' }
       : { cls: '', text: '检查中' };
     const cpDesc = !hsReady
@@ -2078,19 +2128,31 @@ function buildGuideContent(m) {
       ? '启用兼容蓝牙栈后，iPhone 连原车蓝牙自动拉起'
       : (cp && !cp.mfi_ready)
       ? '未检测到车载 MFi 芯片，可扫码或 U 盘导入证书'
+      : cpHeldBack
+      ? '已手动断开无线 CarPlay，点下方按钮可立即重新拉起'
+      : cpTriggering
+      ? (cp.detail || '正在拉起无线 CarPlay，请保持 iPhone 解锁')
       : (cp && cp.connected_phone)
       ? `蓝牙已连「${cp.connected_phone}」，等待拉起无线 CarPlay`
       : 'iPhone 连车机蓝牙自动弹出，无需扫码或开手机热点';
 
     const aaReady = Boolean(aa && aa.ready);
+    const aaHeldBack = Boolean(aa && (aa.held_back || aa.stage === 'held_back'));
+    const aaTriggering = Boolean(aa && ['aa_starting', 'aa_wifi_requested', 'aa_wifi_sent', 'aa_start_accepted', 'aa_wifi_connected'].includes(aa.stage));
     const aaBadge = !hsReady ? { cls: 'warn', text: '待开热点' }
       : (aa && !aa.bluez_ready) ? { cls: 'warn', text: '待启蓝牙' }
+      : aaHeldBack ? { cls: 'warn', text: '手动断开' }
+      : aaTriggering ? { cls: 'warn', text: '连接中' }
       : aaReady ? { cls: 'ok', text: '待命' }
       : { cls: '', text: '检查中' };
     const aaDesc = !hsReady
       ? '需先开启车机 5 GHz 热点'
       : (aa && !aa.bluez_ready)
       ? '启用兼容蓝牙栈即可支持（无需 MFi 芯片）'
+      : aaHeldBack
+      ? '已手动断开无线 Android Auto，点下方按钮可立即重新拉起'
+      : aaTriggering
+      ? (aa.detail || '正在拉起无线 Android Auto…')
       : (aa && aa.connected_phone)
       ? `蓝牙已连「${aa.connected_phone}」，等待拉起无线 Android Auto`
       : `Pixel / 三星 / 国际版安卓连蓝牙自动拉起（监听 :${(aa && aa.tcp_port) || 7019}）`;
@@ -2138,6 +2200,14 @@ function buildGuideContent(m) {
       cpExtra.push(regBtn({ label: '导入证书', variant: 'primary', onClick: openMfiQrUpload }, 'sm'));
     } else if (cp && !cp.bluez_ready && cp.can_switch_bluez) {
       cpExtra.push(regBtn({ label: '启用蓝牙栈', variant: 'primary', confirm: '确认切换', request: { do: 'enable_carplay_bt' } }, 'sm'));
+    } else if (hsReady && cp && cp.bluez_ready && cp.mfi_ready && (cpHeldBack || cp.stage === 'carplay_waiting_phone' || cp.stage === 'carplay_started' || cp.connected_phone)) {
+      cpExtra.push(regBtn({ label: '重新拉起', variant: 'primary', request: { do: 'reconnect_carplay' } }, 'sm'));
+    }
+    const aaExtra = [];
+    if (aa && !aa.bluez_ready && aa.can_switch_bluez) {
+      aaExtra.push(regBtn({ label: '启用蓝牙栈', variant: 'primary', confirm: '确认切换', request: { do: 'enable_carplay_bt' } }, 'sm'));
+    } else if (hsReady && aa && aa.bluez_ready && (aaHeldBack || aa.connected_phone)) {
+      aaExtra.push(regBtn({ label: '重新拉起', variant: 'primary', request: { do: 'reconnect_android_auto' } }, 'sm'));
     }
     const evuiExtra = readyEvui.length
       ? [regBtn({ label: '立即连接', variant: 'primary', request: { do: 'connect', phone: readyEvui[0].device_id } }, 'sm')]
@@ -2160,7 +2230,7 @@ function buildGuideContent(m) {
       <div class="guide-body ${companionHtml ? '' : 'single'}">
         <div class="auto-grid">
           ${makeCard('carplay', '无线 CarPlay', cpBadge, cpDesc, cpExtra)}
-          ${makeCard('android_auto', 'Android Auto', aaBadge, aaDesc)}
+          ${makeCard('android_auto', 'Android Auto', aaBadge, aaDesc, aaExtra)}
           ${makeCard('evui', 'EVUI 投屏', evuiBadge, evuiDesc, evuiExtra)}
           ${makeCard('carlife', 'CarLife / CarWith', clBadge, clDesc, clExtra)}
         </div>
@@ -2267,7 +2337,7 @@ function buildGuideContent(m) {
       const extraCount = cpIphones.length - visiblePhones.length;
       const pillsHtml = visiblePhones.map((p) => {
         const isCurrent = Boolean(p.active || (cp && cp.connected_phone && cp.connected_phone === p.name));
-        const actId = regCustom(() => send({ do: 'select_carplay_phone', phone: p.mac }));
+        const actId = regCustom(() => fireSend({ do: 'select_carplay_phone', phone: p.mac }));
         return `<button type="button" data-act="${actId}" class="iphone-pill ${isCurrent ? 'active' : ''}" title="${esc(p.name || p.mac)}">
           <span class="dot ${p.connected || p.active ? 'ok' : ''}"></span>
           <span>${esc(p.name || p.mac)}</span>
@@ -2459,11 +2529,14 @@ function buildGuideContent(m) {
 function renderSessionPane(m) {
   const { running, s, phone, page, phase, isPlaying, isHandshaking, isFailed, minutes, hsReady } = m;
   const noticeBar = renderProtocolNoticeBar(m);
-  const protoLabel = (phone.protocol && PROTO_NAMES[phone.protocol]) || '';
-  const protoIco = (phone.protocol && PROTO_ICONS[phone.protocol]) || '';
-  const canRestartProto = Boolean(running && phone.protocol && PROTO_NAMES[phone.protocol]);
+  const effectiveProto = (phone.protocol && PROTO_NAMES[phone.protocol])
+    ? phone.protocol
+    : (m.mode !== 'auto' && PROTO_NAMES[m.mode] ? m.mode : '');
+  const protoLabel = (effectiveProto && PROTO_NAMES[effectiveProto]) || '';
+  const protoIco = (effectiveProto && PROTO_ICONS[effectiveProto]) || '';
+  const canRestartProto = Boolean(running && s.state !== 'error' && effectiveProto && PROTO_NAMES[effectiveProto]);
   const restartProtoBtn = canRestartProto
-    ? regRestartBtn(phone.protocol, '重启此协议', 'lg', isPlaying ? '确认重启' : null)
+    ? regRestartBtn(effectiveProto, '重启此协议', 'lg', isPlaying ? '确认重启' : null)
     : '';
   const btns = (page.buttons || []).map((b, idx) => regBtn({
     ...b,
@@ -2492,7 +2565,7 @@ function renderSessionPane(m) {
           <h1>${esc(page.title)}</h1>
           <p class="session-sub">${esc(page.body)}</p>
         </div>
-        <span class="proto-badge" style="color:var(--evui-warning)">连接未完成</span>
+        <span class="proto-badge" style="color:var(--evui-warning)">${protoIco}${protoLabel ? `${esc(protoLabel)} · ` : ''}连接未完成</span>
       </div>
       ${page.note ? `<div class="notice-bar warn"><span>${esc(page.note)}</span></div>` : ''}
       ${btns ? `<div class="session-actions">${btns}</div>` : ''}`;
@@ -2553,7 +2626,7 @@ function renderSideControls(m) {
 
   const layoutTiles = LAYOUTS.map((l) => {
     const active = m.defLayout === l.id;
-    const actId = regCustom(() => { if (!active) send({ do: 'set_default_layout', phone: l.id }); });
+    const actId = regCustom(() => { if (!active) fireSend({ do: 'set_default_layout', phone: l.id }); });
     return `<button type="button" data-act="${actId}" class="tile-btn" aria-pressed="${active}" ${busy || !running ? 'disabled' : ''}>
       ${layoutSvg(l.id, active)}
       <span>${esc(l.label)}</span>
@@ -2562,8 +2635,8 @@ function renderSideControls(m) {
   }).join('');
 
   const isCabin = m.audioMode === 'cabin_pipewire';
-  const actCabin = regCustom(() => { if (!isCabin) send({ do: 'set_audio_mode', phone: 'cabin_pipewire' }); });
-  const actBt = regCustom(() => { if (isCabin) send({ do: 'set_audio_mode', phone: 'bluetooth_safe' }); });
+  const actCabin = regCustom(() => { if (!isCabin) fireSend({ do: 'set_audio_mode', phone: 'cabin_pipewire' }); });
+  const actBt = regCustom(() => { if (isCabin) fireSend({ do: 'set_audio_mode', phone: 'bluetooth_safe' }); });
 
   const hsActs = [];
   if (running && canToggleHs) {
@@ -2636,17 +2709,39 @@ function renderStudioDock(m) {
   const { running, hotspot, hsReady, hsState, canToggleHs, shareKnown, shareActive } = m;
   const nextLayout = LAYOUTS[(LAYOUTS.findIndex((l) => l.id === m.defLayout) + 1) % LAYOUTS.length];
   const curLayout = (LAYOUTS.find((l) => l.id === m.defLayout) || LAYOUTS[2]).label;
-  const cycleLayout = regCustom(() => send({ do: 'set_default_layout', phone: nextLayout.id }));
+  const cycleLayout = regCustom(() => fireSend({ do: 'set_default_layout', phone: nextLayout.id }));
   const isCabin = m.audioMode === 'cabin_pipewire';
-  const toggleAudio = regCustom(() => send({ do: 'set_audio_mode', phone: isCabin ? 'bluetooth_safe' : 'cabin_pipewire' }));
-  const toggleHs = regCustom(() => canToggleHs && send({ do: 'set_hotspot_enabled', phone: hsReady ? 'off' : 'on' }));
-  const toggleShare = regCustom(() => send({ do: 'set_share_cellular', phone: shareActive ? 'off' : 'on' }));
+  const toggleAudio = regCustom(() => fireSend({ do: 'set_audio_mode', phone: isCabin ? 'bluetooth_safe' : 'cabin_pipewire' }));
+  const hsTurnOff = hsReady || hsState === 'starting';
+  const hsFailed = hsState === 'failed';
+  const hsKey = 'studio:hotspot:off';
+  const hsSure = Boolean(hsTurnOff && askingKey === hsKey);
+  const toggleHs = `a_${++actionSeq}`;
+  actionRegistry.set(toggleHs, {
+    key: hsKey,
+    confirm: hsTurnOff ? '再次点击关闭热点' : null,
+    sure: hsSure,
+    request: (canToggleHs && !hsFailed) ? { do: 'set_hotspot_enabled', phone: hsTurnOff ? 'off' : 'on' } : null,
+  });
+  const toggleShare = regCustom(() => fireSend({ do: 'set_share_cellular', phone: shareActive ? 'off' : 'on' }));
+  const hsStatusText = hsReady
+    ? (hotspot.ssid || '已开启')
+    : hsState === 'starting'
+    ? '启动中'
+    : hsState === 'waiting'
+    ? '等待车机 Wi-Fi'
+    : hsFailed
+    ? '不支持内置热点'
+    : '已关闭';
+  const hsLabel = hsSure
+    ? '再次点击确认关闭 5 GHz 热点'
+    : `5 GHz 热点：${hsStatusText}`;
   return `
     <footer class="studio-dock">
       <div class="dock-group">
-        <button type="button" data-act="${toggleHs}" class="dock-pill" ${busy || !running || !canToggleHs ? 'disabled' : ''}>
-          <span class="dot ${hsReady ? 'ok' : ''}"></span>
-          <span>5 GHz 热点：${esc(hsReady ? (hotspot.ssid || '已开启') : (hsState === 'starting' ? '启动中' : '已关闭'))}</span>
+        <button type="button" data-act="${toggleHs}" class="dock-pill ${hsSure ? 'sure' : ''}" ${busy || !running || !canToggleHs || hsFailed ? 'disabled' : ''}>
+          ${hsSure ? '' : `<span class="dot ${hsReady ? 'ok' : hsFailed ? 'bad' : ''}"></span>`}
+          <span>${esc(hsLabel)}</span>
         </button>
         ${hsReady && shareKnown && canToggleHs ? `
           <button type="button" data-act="${toggleShare}" class="dock-pill" ${busy ? 'disabled' : ''}>
@@ -2763,6 +2858,7 @@ function renderSettingsSheet(m) {
         <div class="sheet-tabs" role="tablist" aria-label="设置分类">
           ${tabSpecs.map((t) => {
             const act = regCustom(() => {
+              clearDpiDrag();
               settingsTab = t.id;
               shownKey = '';
               if (lastPayload) show(lastPayload);
@@ -2789,13 +2885,13 @@ function renderSettingsSheet(m) {
       rows.push(`
         <div class="sheet-row">
           <div class="sheet-label"><b>启动投屏时自动开热点</b><small>关闭投屏不会中断热点</small></div>
-          ${segHtml([{ id: 'off', label: '关闭' }, { id: 'on', label: '开启' }], m.autoHotspot ? 'on' : 'off', (id) => send({ do: 'set_auto_hotspot', phone: id }))}
+          ${segHtml([{ id: 'off', label: '关闭' }, { id: 'on', label: '开启' }], m.autoHotspot ? 'on' : 'off', (id) => fireSend({ do: 'set_auto_hotspot', phone: id }))}
         </div>`);
     }
 
     if (running) {
-      const decDelay = regCustom(() => { if (m.restoreDelaySecs > 1) send({ do: 'set_restore_delay', phone: String(m.restoreDelaySecs - 1) }); });
-      const incDelay = regCustom(() => { if (m.restoreDelaySecs < 10) send({ do: 'set_restore_delay', phone: String(m.restoreDelaySecs + 1) }); });
+      const decDelay = regCustom(() => { if (m.restoreDelaySecs > 1) fireSend({ do: 'set_restore_delay', phone: String(m.restoreDelaySecs - 1) }); });
+      const incDelay = regCustom(() => { if (m.restoreDelaySecs < 10) fireSend({ do: 'set_restore_delay', phone: String(m.restoreDelaySecs + 1) }); });
       rows.push(`
         <div class="sheet-row" style="display:grid;gap:10px">
           <div class="mfi-panel">
@@ -2805,11 +2901,11 @@ function renderSettingsSheet(m) {
             </div>
             <div class="cp-tune-row">
               <span>固定窗口大小<small>开启后行车与一般警示不自动收窄（倒车与原车弹窗仍自动隐藏）</small></span>
-              ${segHtml([{ id: 'off', label: '智能避让' }, { id: 'on', label: '固定大小' }], m.fixedSize ? 'on' : 'off', (id) => send({ do: 'set_fixed_size', phone: id }))}
+              ${segHtml([{ id: 'off', label: '智能避让' }, { id: 'on', label: '固定大小' }], m.fixedSize ? 'on' : 'off', (id) => fireSend({ do: 'set_fixed_size', phone: id }))}
             </div>
             <div class="cp-tune-row">
               <span>上车自动恢复窗口<small>关闭后每次新上车默认从原车半屏开始，防止误遮左侧仪表面板</small></span>
-              ${segHtml([{ id: 'on', label: '自动恢复' }, { id: 'off', label: '默认分屏' }], m.autoRestore ? 'on' : 'off', (id) => send({ do: 'set_auto_restore', phone: id }))}
+              ${segHtml([{ id: 'on', label: '自动恢复' }, { id: 'off', label: '默认分屏' }], m.autoRestore ? 'on' : 'off', (id) => fireSend({ do: 'set_auto_restore', phone: id }))}
             </div>
             <div class="cp-tune-row">
               <span>恢复全屏延时<small>倒车或驾驶警示结束后等待几秒自动恢复宽屏（1–10 秒）</small></span>
@@ -2821,7 +2917,7 @@ function renderSettingsSheet(m) {
             </div>
             <div class="cp-tune-row">
               <span>实时性能调试 HUD<small>在画面右上角悬浮显示 FPS / 延迟 10 秒实时曲线、硬解编码与码率</small></span>
-              ${segHtml([{ id: 'off', label: '关闭' }, { id: 'on', label: '开启' }], m.debugHud ? 'on' : 'off', (id) => send({ do: 'set_debug_hud', phone: id }))}
+              ${segHtml([{ id: 'off', label: '关闭' }, { id: 'on', label: '开启' }], m.debugHud ? 'on' : 'off', (id) => fireSend({ do: 'set_debug_hud', phone: id }))}
             </div>
           </div>
         </div>`);
@@ -2829,7 +2925,7 @@ function renderSettingsSheet(m) {
   }
 
   if (running && settingsTab === 'carplay') {
-    const cpDpi = Number((cp && cp.dpi) || (m.cpScale === 'large' ? 185 : m.cpScale === 'compact' ? 110 : 142));
+    const cpDpi = dpiDragging && dpiDragVal != null ? dpiDragVal : m.cpDpi;
     const cpDock = (cp && cp.dock_position) || 'auto';
     const cpFps = String((cp && cp.fps) || 60);
     const cpCodec = (cp && cp.hevc === false) ? 'h264' : 'hevc';
@@ -2837,7 +2933,7 @@ function renderSettingsSheet(m) {
     const cpGps = (cp && cp.gps_mode) || 'auto';
     const dpiTag = cpDpi <= 124 ? '紧凑' : cpDpi <= 164 ? '标准' : cpDpi <= 198 ? '大图标' : '超大';
     const isCpLive = Boolean(m.isPlaying && m.phone && m.phone.protocol === 'carplay');
-    const reconnectCpAct = regCustom(() => send({ do: 'reconnect_carplay' }));
+    const reconnectCpAct = regCustom(() => fireSend({ do: 'reconnect_carplay' }));
     rows.push(`
       <div class="sheet-row" style="display:grid;gap:10px">
         <div class="mfi-panel">
@@ -2854,7 +2950,7 @@ function renderSettingsSheet(m) {
               <span class="mfi-chip evui-num" id="cp-dpi-readout">${cpDpi} DPI · ${dpiTag}</span>
             </div>
             <div class="evui-row" style="gap:10px;align-items:center">
-              <input id="cp-dpi-slider" type="range" min="100" max="220" step="2" value="${cpDpi}" style="flex:1;accent-color:var(--evui-accent);cursor:pointer" ${busy ? 'disabled' : ''}>
+              <input id="cp-dpi-slider" type="range" min="100" max="220" step="2" value="${cpDpi}" style="flex:1;accent-color:var(--accent);cursor:pointer" ${busy ? 'disabled' : ''}>
             </div>
             <div class="evui-row evui-wrap" style="gap:6px">
               ${[
@@ -2863,7 +2959,13 @@ function renderSettingsSheet(m) {
                 { v: 185, label: '大图标 185' },
                 { v: 210, label: '超大 210' },
               ].map((p) => {
-                const act = regCustom(() => send({ do: 'set_carplay_dpi', phone: String(p.v) }));
+                const act = regCustom(() => {
+                  optimisticDpi = p.v;
+                  optimisticDpiUntil = Date.now() + 3500;
+                  shownKey = '';
+                  if (lastPayload) show(lastPayload);
+                  fireSend({ do: 'set_carplay_dpi', phone: String(p.v) });
+                });
                 return `<button type="button" data-act="${act}" class="btn sm ${cpDpi === p.v ? 'primary' : ''}" ${busy ? 'disabled' : ''}>${p.label}</button>`;
               }).join('')}
             </div>
@@ -2875,19 +2977,19 @@ function renderSettingsSheet(m) {
               { id: 'left', label: '靠左' },
               { id: 'right', label: '靠右' },
               { id: 'bottom', label: '底部(实验)' },
-            ], cpDock, (id) => send({ do: 'set_carplay_dock', phone: id }))}
+            ], cpDock, (id) => fireSend({ do: 'set_carplay_dock', phone: id }))}
           </div>
           <div class="cp-tune-row">
             <span>画面帧率<small>老款 iPhone 发热或弱干扰环境可选 30 fps</small></span>
-            ${segHtml([{ id: '60', label: '60 fps' }, { id: '30', label: '30 fps' }], cpFps, (id) => send({ do: 'set_carplay_fps', phone: id }))}
+            ${segHtml([{ id: '60', label: '60 fps' }, { id: '30', label: '30 fps' }], cpFps, (id) => fireSend({ do: 'set_carplay_fps', phone: id }))}
           </div>
           <div class="cp-tune-row">
             <span>视频编码<small>偶发花屏或兼容问题可强制切回 H.264</small></span>
-            ${segHtml([{ id: 'hevc', label: '优先 H.265' }, { id: 'h264', label: '强制 H.264' }], cpCodec, (id) => send({ do: 'set_carplay_codec', phone: id }))}
+            ${segHtml([{ id: 'hevc', label: '优先 H.265' }, { id: 'h264', label: '强制 H.264' }], cpCodec, (id) => fireSend({ do: 'set_carplay_codec', phone: id }))}
           </div>
           <div class="cp-tune-row">
             <span>夜间模式<small>控制 CarPlay 地图与界面日夜配色</small></span>
-            ${segHtml([{ id: 'auto', label: '跟随车机' }, { id: 'light', label: '始终浅色' }, { id: 'dark', label: '始终深色' }], cpNight, (id) => send({ do: 'set_carplay_night_mode', phone: id }))}
+            ${segHtml([{ id: 'auto', label: '跟随车机' }, { id: 'light', label: '始终浅色' }, { id: 'dark', label: '始终深色' }], cpNight, (id) => fireSend({ do: 'set_carplay_night_mode', phone: id }))}
           </div>
           <div class="cp-tune-row">
             <span>车顶 GPS 定位<small>导航漂移可切换 GCJ-02 纠偏或改用手机 GPS</small></span>
@@ -2896,7 +2998,7 @@ function renderSettingsSheet(m) {
               { id: 'gcj02', label: 'GCJ-02 纠偏' },
               { id: 'wgs84', label: 'WGS-84' },
               { id: 'off', label: '关闭' },
-            ], cpGps, (id) => send({ do: 'set_carplay_gps_mode', phone: id }))}
+            ], cpGps, (id) => fireSend({ do: 'set_carplay_gps_mode', phone: id }))}
           </div>
         </div>
       </div>`);
@@ -3019,7 +3121,7 @@ function renderSettingsSheet(m) {
                     { id: 'custom_first', label: '优先自定义证书' },
                   ],
                   mfiPolicy,
-                  (id) => send({ do: 'set_mfi_policy', phone: id })
+                  (id) => fireSend({ do: 'set_mfi_policy', phone: id })
                 )}
               </div>` : ''}
 
@@ -3104,7 +3206,7 @@ function renderSettingsSheet(m) {
           ${segHtml([
             { id: 'on', label: '开启' },
             { id: 'off', label: '关闭' },
-          ], erEnabled ? 'on' : 'off', (id) => send({ do: 'set_auto_error_upload', phone: id }))}
+          ], erEnabled ? 'on' : 'off', (id) => fireSend({ do: 'set_auto_error_upload', phone: id }))}
         </div>
         <div class="evui-row evui-wrap" style="justify-content:space-between;gap:8px;font-size:12px;color:var(--evui-muted)">
           <span>${esc(erMetaParts.join(' · '))}</span>
@@ -3174,13 +3276,19 @@ function pickStyle(id) {
   shownKey = '';
   if (lastPayload) show(lastPayload);
   if (lastPayload && lastPayload.running) {
-    send({ do: 'set_ui_style', phone: id });
+    fireSend({ do: 'set_ui_style', phone: id });
   }
 }
 
 function show(payload) {
   lastPayload = payload;
   const m = deriveModel(payload);
+  if (sheetOpen && dpiDragging) {
+    $('lead-dot').className = `dot ${m.dotCls}`;
+    $('lead-text').innerHTML = m.leadHtml;
+    syncMediaKeys(Boolean(m.isPlaying && !m.phone.minimized && m.audioMode === 'cabin_pipewire'));
+    return;
+  }
   if (!m.hsReady || !m.hotspot.qr) qrOpen = false;
   const sig = JSON.stringify([
     m, busy, askingKey, sheetOpen, settingsTab, qrOpen,
@@ -3217,6 +3325,8 @@ function show(payload) {
 
   $('sheet-backdrop').hidden = !sheetOpen;
   if (sheetOpen) {
+    const sheetEl = document.querySelector('#sheet-backdrop .sheet');
+    const prevScroll = sheetEl ? sheetEl.scrollTop : 0;
     $('sheet-body').innerHTML = renderSettingsSheet(m);
     if (sheetScrollTarget) {
       const targetId = sheetScrollTarget;
@@ -3225,6 +3335,8 @@ function show(payload) {
       if (el && typeof el.scrollIntoView === 'function') {
         el.scrollIntoView({ behavior: 'smooth', block: 'center' });
       }
+    } else if (sheetEl) {
+      sheetEl.scrollTop = prevScroll;
     }
   }
 
@@ -3241,7 +3353,7 @@ function show(payload) {
         : `<div style="font-size:13px;color:var(--evui-muted)">用手机相机或 Wi-Fi 扫一扫直连，不影响手机 5G 上网</div>`}`;
   }
 
-  syncMediaKeys(m.isPlaying);
+  syncMediaKeys(Boolean(m.isPlaying && !m.phone.minimized && m.audioMode === 'cabin_pipewire'));
 }
 
 document.addEventListener('click', (ev) => {
@@ -3261,12 +3373,19 @@ document.addEventListener('click', (ev) => {
   askingKey = '';
   if (typeof spec.onClick === 'function') return spec.onClick();
   if (spec.action) return control(spec.action);
-  if (spec.request) return send(spec.request);
+  if (spec.request) return fireSend(spec.request);
 });
 
-$('close-settings').onclick = () => { sheetOpen = false; shownKey = ''; if (lastPayload) show(lastPayload); };
+function clearDpiDrag() {
+  clearTimeout(dpiFinishTimer);
+  dpiFinishTimer = 0;
+  dpiDragging = false;
+  dpiDragVal = null;
+}
+
+$('close-settings').onclick = () => { clearDpiDrag(); sheetOpen = false; shownKey = ''; if (lastPayload) show(lastPayload); };
 $('sheet-backdrop').addEventListener('click', (ev) => {
-  if (ev.target === $('sheet-backdrop')) { sheetOpen = false; shownKey = ''; if (lastPayload) show(lastPayload); }
+  if (ev.target === $('sheet-backdrop')) { clearDpiDrag(); sheetOpen = false; shownKey = ''; if (lastPayload) show(lastPayload); }
 });
 $('close-qr').onclick = () => { qrOpen = false; shownKey = ''; if (lastPayload) show(lastPayload); };
 $('qr-backdrop').addEventListener('click', (ev) => {
@@ -3295,7 +3414,7 @@ function openMfiQrUpload() {
   sheetScrollTarget = 'mfi-section';
   shownKey = '';
   if (lastPayload) show(lastPayload);
-  send({ do: 'start_mfi_upload' });
+  fireSend({ do: 'start_mfi_upload' });
 }
 
 function triggerUsbMfiImport() {
@@ -3304,7 +3423,7 @@ function triggerUsbMfiImport() {
   sheetScrollTarget = 'mfi-section';
   shownKey = '';
   if (lastPayload) show(lastPayload);
-  send({ do: 'import_mfi_usb' });
+  fireSend({ do: 'import_mfi_usb' });
 }
 
 function bytesToBase64(bytes) {
@@ -3411,9 +3530,46 @@ async function exportDiagnosticsBundle() {
   }
 }
 
+const startDpiDrag = (ev) => {
+  if (ev.target && ev.target.id === 'cp-dpi-slider') {
+    clearTimeout(dpiFinishTimer);
+    dpiFinishTimer = 0;
+    dpiDragging = true;
+    dpiDragVal = Number(ev.target.value);
+  }
+};
+$('sheet-body').addEventListener('pointerdown', startDpiDrag);
+$('sheet-body').addEventListener('mousedown', startDpiDrag);
+$('sheet-body').addEventListener('touchstart', startDpiDrag, { passive: true });
+const scheduleFinishDpiDrag = () => {
+  if (!dpiDragging) return;
+  clearTimeout(dpiFinishTimer);
+  // Wait briefly so native `change` fires on the live `<input type="range">` before any `#sheet-body` rebuild.
+  dpiFinishTimer = setTimeout(() => {
+    dpiFinishTimer = 0;
+    if (!dpiDragging) return;
+    dpiDragging = false;
+    dpiDragVal = null;
+    if (lastPayload) {
+      shownKey = '';
+      show(lastPayload);
+    }
+  }, 120);
+};
+window.addEventListener('pointerup', scheduleFinishDpiDrag);
+window.addEventListener('pointercancel', scheduleFinishDpiDrag);
+window.addEventListener('mouseup', scheduleFinishDpiDrag);
+window.addEventListener('touchend', scheduleFinishDpiDrag);
+window.addEventListener('touchcancel', scheduleFinishDpiDrag);
+window.addEventListener('blur', scheduleFinishDpiDrag);
+
 $('sheet-body').addEventListener('input', (ev) => {
   if (ev.target && ev.target.id === 'cp-dpi-slider') {
     const v = Number(ev.target.value);
+    clearTimeout(dpiFinishTimer);
+    dpiFinishTimer = 0;
+    dpiDragging = true;
+    dpiDragVal = v;
     const tag = v <= 124 ? '紧凑' : v <= 164 ? '标准' : v <= 198 ? '大图标' : '超大';
     const el = $('cp-dpi-readout');
     if (el) el.textContent = `${v} DPI · ${tag}`;
@@ -3422,7 +3578,15 @@ $('sheet-body').addEventListener('input', (ev) => {
 
 $('sheet-body').addEventListener('change', (ev) => {
   if (ev.target && ev.target.id === 'cp-dpi-slider') {
-    send({ do: 'set_carplay_dpi', phone: String(ev.target.value) });
+    const v = Number(ev.target.value);
+    clearDpiDrag();
+    optimisticDpi = v;
+    optimisticDpiUntil = Date.now() + 3500;
+    if (lastPayload) {
+      shownKey = '';
+      show(lastPayload);
+    }
+    fireSend({ do: 'set_carplay_dpi', phone: String(v) });
   }
 });
 
@@ -3483,6 +3647,13 @@ function showTransientError(title, detail) {
   shownKey = '';
   $('lead-dot').className = 'dot bad';
   $('lead-text').innerHTML = `<b>${esc(title)}</b>${detail ? ` · ${esc(detail)}` : ''}`;
+  const toast = $('toast-err');
+  if (toast) {
+    toast.textContent = detail ? `${title}：${detail}` : title;
+    toast.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => { toast.hidden = true; }, 4500);
+  }
 }
 
 const pause = (ms) => new Promise((done) => setTimeout(done, ms));
@@ -3493,19 +3664,34 @@ async function refresh() {
   catch (e) { showTransientError('读不到投屏状态', e.message); }
 }
 
-async function send(request) {
-  try {
-    await evuios.call('files.write', {
-      path: 'request.json',
-      base64: btoa(unescape(encodeURIComponent(JSON.stringify(request)))),
-    });
-  } catch (e) {
-    return showTransientError('指令未发出', e.message);
-  }
-  for (const ms of [260, 420, 850]) {
-    await pause(ms);
-    await refresh();
-  }
+function encodeUtf8Base64(text) {
+  return bytesToBase64(new TextEncoder().encode(text));
+}
+
+function send(request) {
+  const payloadB64 = encodeUtf8Base64(JSON.stringify(request));
+  const writeJob = sendQueue.then(async () => {
+    const waitMs = Math.max(0, 180 - (Date.now() - lastSendWriteAt));
+    if (waitMs > 0) await pause(waitMs);
+    try {
+      await evuios.call('files.write', { path: 'request.json', base64: payloadB64 });
+      lastSendWriteAt = Date.now();
+    } catch (e) {
+      showTransientError('指令未发出', e && e.message ? e.message : '写入失败');
+      throw e;
+    }
+  });
+  sendQueue = writeJob.catch(() => {});
+  return writeJob.then(async () => {
+    for (const ms of [260, 420, 850]) {
+      await pause(ms);
+      await refresh();
+    }
+  });
+}
+
+function fireSend(request) {
+  send(request).catch(() => {});
 }
 
 async function control(action) {
@@ -3529,7 +3715,7 @@ let mediaKeysClaimed = false;
 function syncMediaKeys(want) {
   if (typeof evuios === 'undefined' || mediaKeysClaimed === want) return;
   mediaKeysClaimed = want;
-  evuios.call('media.keys.claim', { active: want }).catch(() => { mediaKeysClaimed = false; });
+  evuios.call('media.keys.claim', { active: want }).catch(() => { mediaKeysClaimed = !want; });
 }
 if (typeof evuios !== 'undefined' && typeof evuios.on === 'function') {
   const keyMap = {
@@ -3542,7 +3728,16 @@ if (typeof evuios !== 'undefined' && typeof evuios.on === 'function') {
   };
   evuios.on('media.key', ({ key }) => {
     const mapped = keyMap[key];
-    if (mapped) send({ do: 'key', phone: mapped });
+    if (!mapped || !lastPayload || !lastPayload.running) return;
+    const st = lastPayload.status;
+    const ph = st && st.phone;
+    const playing = Boolean(ph && (ph.phase === 'playing' || (!ph.phase && st.state === 'projecting' && ph.connected)));
+    if (key === 'next' || key === 'prev' || key === 'play_pause') {
+      if (!playing || ph.minimized || st.audio_mode === 'bluetooth_safe') {
+        return;
+      }
+    }
+    fireSend({ do: 'key', phone: mapped });
   });
 }
 

@@ -579,20 +579,29 @@ impl H264AnnexBInjector {
                 }
                 if nal_type == 7 {
                     let sps_slice = raw.slice(start..end);
+                    let normalized = normalize_four_byte_start_code(&sps_slice);
                     self.rfc6381_codec = Some(format!(
                         "avc1.{:02X}{:02X}{:02X}",
                         raw[nal_pos + 1],
                         raw[nal_pos + 2],
                         raw[nal_pos + 3]
                     ));
-                    self.sps = Some(normalize_four_byte_start_code(&sps_slice));
+                    let changed = self.sps.as_ref() != Some(&normalized);
+                    self.sps = Some(normalized);
                     saw_inline_sps = true;
+                    if changed {
+                        self.synchronized = false;
+                    }
                 } else {
                     let pps_slice = raw.slice(start..end);
-                    self.pps = Some(normalize_four_byte_start_code(&pps_slice));
+                    let normalized = normalize_four_byte_start_code(&pps_slice);
+                    let changed = self.pps.as_ref() != Some(&normalized);
+                    self.pps = Some(normalized);
                     saw_inline_pps = true;
+                    if changed {
+                        self.synchronized = false;
+                    }
                 }
-                self.synchronized = false;
             }
             let Some(next_pos) = next else {
                 // Config-only packet (SPS/PPS without slice): cached for the upcoming IDR.
@@ -741,22 +750,30 @@ impl HevcAnnexBInjector {
                     return Err(AnnexBError::OversizedParameterSet);
                 }
                 let slice = normalize_four_byte_start_code(&raw.slice(start..end));
-                match nal_type {
+                let changed = match nal_type {
                     32 => {
+                        let c = self.vps.as_ref() != Some(&slice);
                         self.vps = Some(slice);
                         saw_vps = true;
+                        c
                     }
                     33 => {
+                        let c = self.sps.as_ref() != Some(&slice);
                         self.sps = Some(slice);
                         saw_sps = true;
+                        c
                     }
                     34 => {
+                        let c = self.pps.as_ref() != Some(&slice);
                         self.pps = Some(slice);
                         saw_pps = true;
+                        c
                     }
-                    _ => {}
+                    _ => false,
+                };
+                if changed {
+                    self.synchronized = false;
                 }
-                self.synchronized = false;
             }
             let Some(next_pos) = next else {
                 return Ok(None);
@@ -921,5 +938,42 @@ mod tests {
         let (is_key2, out2) = inj.process_access_unit(trail.clone()).unwrap().unwrap();
         assert!(!is_key2);
         assert_eq!(out2, trail);
+    }
+
+    #[test]
+    fn repeated_identical_sps_pps_does_not_drop_subsequent_p_frames() {
+        let mut h264 = H264AnnexBInjector::new();
+        let sps_pps = Bytes::from_static(&[
+            0, 0, 0, 1, 0x67, 0x64, 0x00, 0x2A, 0xAC,
+            0, 0, 0, 1, 0x68, 0xEE, 0x3C, 0x80,
+        ]);
+        let idr = Bytes::from_static(&[0, 0, 0, 1, 0x65, 0x88, 0x84]);
+        let p_frame = Bytes::from_static(&[0, 0, 0, 1, 0x41, 0x9A, 0x01, 0x02]);
+
+        assert!(h264.process_access_unit(sps_pps.clone()).unwrap().is_none());
+        assert!(h264.process_access_unit(idr).unwrap().is_some());
+        // Qualcomm/MTK hardware encoders periodically re-emit identical SPS/PPS config packets:
+        assert!(h264.process_access_unit(sps_pps).unwrap().is_none());
+        // Must stay synchronized so the very next P-frame is NOT dropped!
+        assert!(h264.process_access_unit(p_frame.clone()).unwrap().is_some());
+
+        // Changing SPS (e.g. resolution switch) MUST resync and drop old P-frames until next IDR.
+        let new_sps = Bytes::from_static(&[0, 0, 0, 1, 0x67, 0x4D, 0x40, 0x1F, 0xAC]);
+        assert!(h264.process_access_unit(new_sps).unwrap().is_none());
+        assert!(h264.process_access_unit(p_frame).unwrap().is_none());
+
+        // Same invariant for HEVC
+        let mut hevc = HevcAnnexBInjector::new();
+        let hevc_cfg = Bytes::from_static(&[
+            0, 0, 0, 1, 0x40, 0x01, 0x0C, 0x01,
+            0, 0, 0, 1, 0x42, 0x01, 0x01, 0x01,
+            0, 0, 0, 1, 0x44, 0x01, 0xC1,
+        ]);
+        let irap = Bytes::from_static(&[0, 0, 0, 1, 0x26, 0x01, 0xBB]);
+        let trail = Bytes::from_static(&[0, 0, 0, 1, 0x02, 0x01, 0xAA]);
+        assert!(hevc.process_access_unit(hevc_cfg.clone()).unwrap().is_none());
+        assert!(hevc.process_access_unit(irap).unwrap().is_some());
+        assert!(hevc.process_access_unit(hevc_cfg).unwrap().is_none());
+        assert!(hevc.process_access_unit(trail).unwrap().is_some());
     }
 }

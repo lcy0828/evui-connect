@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
 
 use evui_android_auto::{AndroidAutoError, AndroidAutoSessionConfig, run_android_auto_session};
-use evui_carlife::{CarLifeError, CarLifeFormat, run_wireless_carlife_session_with_cmd};
+use evui_carlife::{CarLifeError, CarLifeFormat, run_wireless_carlife_session_with_options};
 use evui_carplay::airplay_info::{CarPlayStatusBarEdge, EnhancedCarPlayDisplaySpec};
 use evui_carplay::crypto::AccessoryIdentity;
 use evui_carplay::pairing::PairingStore;
@@ -128,6 +128,7 @@ pub struct HubConfig {
     pub scan_mode: watch::Sender<ProjectionMode>,
     pub carplay_restart: watch::Sender<u64>,
     pub scan_restart: watch::Sender<u64>,
+    pub suppress_carlife_tcp: Option<watch::Sender<std::collections::BTreeSet<Ipv4Addr>>>,
     pub carplay_no_auto_macs: watch::Sender<HashSet<String>>,
     pub carplay_airplay_active: Arc<AtomicBool>,
     pub android_auto_active: Arc<AtomicBool>,
@@ -148,6 +149,13 @@ pub struct HubConfig {
     pub error_reporter: ErrorReporter,
     /// Optional steering-wheel state sync to EvuiOS (voice capture, call state, nav prompt volume).
     pub wheel_state: Option<watch::Sender<WheelControlState>>,
+    /// Optional graceful shutdown signal so `Hub` flushes `DeviceStore` synchronously before SIGTERM exit.
+    pub shutdown: Option<watch::Receiver<bool>>,
+}
+
+pub(super) enum BgResult {
+    DiagnosticsExported(Result<usize, String>),
+    MfiImported(crate::mfi_manager::MfiStatusSummary),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -171,6 +179,7 @@ struct Active {
     /// It leaves its sound to a browser.
     muted: bool,
     link: LinkHealth,
+    negotiated_layout: Option<HeadunitViewportLayout>,
 }
 
 impl Active {
@@ -197,6 +206,7 @@ struct Retry {
 struct Failure {
     device_id: String,
     name: String,
+    protocol: ProtocolKind,
     trouble: Trouble,
     at: Instant,
 }
@@ -303,6 +313,9 @@ pub struct Hub {
     busy: watch::Sender<bool>,
     session_tx: mpsc::UnboundedSender<(SessionId, SessionEvent)>,
     session_rx: Option<mpsc::UnboundedReceiver<(SessionId, SessionEvent)>>,
+    bg_tx: mpsc::UnboundedSender<BgResult>,
+    bg_rx: Option<mpsc::UnboundedReceiver<BgResult>>,
+    last_semantic_key: Option<(evui_media_bus::SemanticKey, Instant)>,
     next_id: SessionId,
     has_page: bool,
 
@@ -385,6 +398,7 @@ impl Hub {
         busy: watch::Sender<bool>,
     ) -> Self {
         let (session_tx, session_rx) = mpsc::unbounded_channel();
+        let (bg_tx, bg_rx) = mpsc::unbounded_channel();
         let (telemetry_tx, _) = watch::channel(VehicleTelemetry::default());
         let (carplay_gps_mode, _) = watch::channel(store.carplay_gps_mode());
         let has_page = cfg.requests.is_some();
@@ -410,6 +424,9 @@ impl Hub {
             busy,
             session_tx,
             session_rx: Some(session_rx),
+            bg_tx,
+            bg_rx: Some(bg_rx),
+            last_semantic_key: None,
             next_id: 1,
             has_page,
             phones: Vec::new(),
@@ -477,6 +494,8 @@ impl Hub {
         mut android_auto: mpsc::Receiver<(TcpStream, SocketAddr)>,
     ) {
         let mut sessions = self.session_rx.take().expect("run is called once");
+        let mut bg_rx = self.bg_rx.take().expect("run is called once");
+        let mut shutdown_rx = self.cfg.shutdown.take();
         let mut hotspot = self.cfg.hotspot.clone();
         let mut hotspot_share = self.cfg.hotspot_share_cellular.clone();
         let mut bt_status = self.cfg.carplay_bt_status.clone();
@@ -505,9 +524,22 @@ impl Hub {
             .into_iter()
             .flatten()
             .min();
+            let mut needs_refresh = true;
             tokio::select! {
-                Some(ev) = clients.recv() => self.on_client(ev),
+                _ = async {
+                    match &mut shutdown_rx {
+                        Some(rx) => { let _ = rx.wait_for(|v| *v).await; }
+                        None => std::future::pending::<()>().await,
+                    }
+                } => {
+                    self.stop_active_gracefully(false);
+                    break;
+                }
+                Some(ev) = clients.recv() => {
+                    needs_refresh = self.on_client(ev);
+                }
                 Some((id, ev)) = sessions.recv() => self.on_session(id, ev),
+                Some(bg) = bg_rx.recv() => self.on_bg_result(bg),
                 Some(found) = phones.recv() => self.on_phones(found),
                 Some((sock, peer)) = carplay.recv() => self.on_carplay(sock, peer),
                 Some((sock, peer)) = android_auto.recv() => self.on_android_auto(sock, peer),
@@ -549,8 +581,33 @@ impl Hub {
                 _ = tick.tick() => self.on_tick(),
                 () = tokio::time::sleep_until(typing_due.unwrap_or_else(Instant::now)), if typing_due.is_some() => self.on_typing_due(),
             }
-            self.refresh_screen();
-            self.sync_car_poll_tier();
+            if needs_refresh {
+                self.refresh_screen();
+                self.sync_car_poll_tier();
+            }
+        }
+        self.store.flush().await;
+    }
+
+    fn on_bg_result(&mut self, res: BgResult) {
+        match res {
+            BgResult::DiagnosticsExported(Ok(bytes)) => {
+                tracing::info!(bytes, "exported sanitized diagnostic bundle");
+                self.diagnostics_exported_ms = Some(now_epoch_ms());
+                self.diagnostics_error = None;
+            }
+            BgResult::DiagnosticsExported(Err(e)) => {
+                tracing::warn!(error = %e, "failed to export sanitized diagnostics");
+                self.diagnostics_error = Some(e);
+            }
+            BgResult::MfiImported(summary) => {
+                if !summary.notice_error {
+                    self.mfi_upload = None;
+                    if !summary.chip_available && summary.custom_installed {
+                        let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectNow);
+                    }
+                }
+            }
         }
     }
 
@@ -560,6 +617,32 @@ impl Hub {
             tx.send_if_modified(|cur| {
                 let changed = *cur != want_fast;
                 *cur = want_fast;
+                changed
+            });
+        }
+        if let Some(tx) = &self.cfg.suppress_carlife_tcp {
+            let now = Instant::now();
+            let mut next = std::collections::BTreeSet::new();
+            for id in &self.held_back {
+                if let Some(ip) = id.strip_prefix("carlife-").and_then(|s| s.parse::<Ipv4Addr>().ok()) {
+                    next.insert(ip);
+                }
+            }
+            for (id, r) in &self.retries {
+                if now < r.at
+                    && let Some(ip) = id.strip_prefix("carlife-").and_then(|s| s.parse::<Ipv4Addr>().ok())
+                {
+                    next.insert(ip);
+                }
+            }
+            if let Some(f) = &self.failure
+                && let Some(ip) = f.device_id.strip_prefix("carlife-").and_then(|s| s.parse::<Ipv4Addr>().ok())
+            {
+                next.insert(ip);
+            }
+            tx.send_if_modified(|cur| {
+                let changed = *cur != next;
+                *cur = next;
                 changed
             });
         }
@@ -586,7 +669,11 @@ impl Hub {
         if self.has_page && !self.retries.is_empty() && self.retrying_phone().is_none() {
             // The retrying phone is no longer advertising (e.g. user closed CarWith or turned off Wi-Fi):
             // yield the screen immediately instead of leaving an X11 standby window covering QtCar.
-            self.retries.retain(|id, _| self.phones.iter().any(|p| &p.device_id == id));
+            // Keep CarLife retries whose TCP `:7240` probe is intentionally suppressed during backoff.
+            self.retries.retain(|id, r| {
+                self.phones.iter().any(|p| &p.device_id == id)
+                    || (id.starts_with("carlife-") && now < r.at)
+            });
             self.minimized = true;
         }
         self.connect_automatically();
@@ -619,7 +706,7 @@ impl Hub {
             let last_seen = &self.last_seen;
             let gone = |id: &String| last_seen.get(id).is_none_or(|t| now - *t > PHONE_LEFT_AFTER);
             self.held_back.retain(|id| !gone(id));
-            self.retries.retain(|id, _| !gone(id));
+            self.retries.retain(|id, r| !gone(id) || (id.starts_with("carlife-") && now < r.at));
             self.silence_told.take_if(|(id, _)| gone(id));
             // A phone that ended casting is always gone soon after; that must not take the explanation with it.
             if self.failure.as_ref().is_some_and(|f| !f.trouble.ended_casting() && gone(&f.device_id)) {
@@ -667,6 +754,7 @@ impl Hub {
         self.held_back.remove(&phone.device_id);
         let cabin_audio = self.effective_audio_policy() == AudioRoutingPolicy::CabinPipeWire;
         self.cabin_audio_live.store(cabin_audio, Ordering::Release);
+        self.fanout.begin_audio_session(id);
         let sink = Arc::new(SessionSink {
             id,
             router: self.router.clone(),
@@ -684,13 +772,25 @@ impl Hub {
         } else {
             HeadunitViewportLayout::RightSplit
         };
-        let viewport = if self.minimized {
-            target_layout.dimensions()
+        let effective_initial = if self.store.auto_restore() && self.vehicle.layout != HeadunitViewportLayout::Hidden {
+            self.vehicle.layout
         } else {
-            self.vehicle.layout.dimensions().or_else(|| target_layout.dimensions())
-        }
-        .or(HeadunitViewportLayout::FullWidth.dimensions())
-        .expect("full width has a size");
+            crate::vehicle::decide_with_opts(
+                self.cfg.car.borrow().as_ref(),
+                target_layout,
+                crate::vehicle::LayoutPolicyOpts {
+                    fixed_size: self.store.fixed_size(),
+                    manual_covered_mask: self.manual_covered_mask,
+                },
+            )
+            .layout
+        };
+        let viewport = effective_initial
+            .dimensions()
+            .or_else(|| self.vehicle.layout.dimensions())
+            .or_else(|| target_layout.dimensions())
+            .or(HeadunitViewportLayout::FullWidth.dimensions())
+            .expect("full width has a size");
         let carlife_fps = self.store.carplay_fps().clamp(30, 60);
         let ip = phone.ip;
         tracing::info!(id, %ip, protocol = ?phone.protocol, ?viewport, "starting session");
@@ -701,7 +801,16 @@ impl Hub {
                 let preconnected = phone.take_preconnected_cmd();
                 tokio::spawn(async move {
                     let fmt = CarLifeFormat::for_headunit_viewport(viewport.0, viewport.1, carlife_fps);
-                    let end = match run_wireless_carlife_session_with_cmd(IpAddr::V4(ip), fmt, sink, rx, preconnected).await {
+                    let end = match run_wireless_carlife_session_with_options(
+                        IpAddr::V4(ip),
+                        fmt,
+                        sink,
+                        rx,
+                        preconnected,
+                        cabin_audio,
+                    )
+                    .await
+                    {
                         Ok(()) => SessionEnd::LocalRequest,
                         Err(CarLifeError::Incompatible(why)) => SessionEnd::Unsupported(why.to_owned()),
                         Err(e) => SessionEnd::LinkLost(e.to_string()),
@@ -748,6 +857,7 @@ impl Hub {
             was_playing: false,
             muted: false,
             link: LinkHealth::Good,
+            negotiated_layout: (effective_initial != HeadunitViewportLayout::Hidden).then_some(effective_initial),
         });
         let _ = self.busy.send(true);
         self.sync_wheel_state();
@@ -772,6 +882,7 @@ impl Hub {
         let audio_policy = self.effective_audio_policy();
         let cabin_audio = audio_policy == AudioRoutingPolicy::CabinPipeWire;
         self.cabin_audio_live.store(cabin_audio, Ordering::Release);
+        self.fanout.begin_audio_session(id);
         let sink = Arc::new(SessionSink {
             id,
             router: self.router.clone(),
@@ -791,6 +902,13 @@ impl Hub {
         };
         let (width_mm, height_mm) = self.store.carplay_physical_mm();
         self.quick_settings_reconnect_needed = false;
+        let initial_layout = if !self.store.auto_restore() {
+            HeadunitViewportLayout::RightSplit
+        } else if self.vehicle.layout != HeadunitViewportLayout::Hidden {
+            self.vehicle.layout
+        } else {
+            self.store.driving_layout().to_layout()
+        };
         let spec = EnhancedCarPlayDisplaySpec {
             device_id: self.cfg.carplay_identity.device_id.clone(),
             pi: self.cfg.carplay_identity.accessory_id.clone(),
@@ -804,7 +922,7 @@ impl Hub {
             supports_microphone: cabin_audio,
             right_hand_drive,
             status_bar_edge,
-            initial_layout: self.vehicle.layout,
+            initial_layout,
             parked_video_enabled: self.vehicle.parked_video_allowed(),
             ..EnhancedCarPlayDisplaySpec::default()
         };
@@ -819,13 +937,11 @@ impl Hub {
         let identity = self.cfg.carplay_identity.clone();
         let local = sock.local_addr().map_or(IpAddr::V4(Ipv4Addr::LOCALHOST), |a| a.ip());
         let events = self.session_tx.clone();
-        let airplay_flag = self.cfg.carplay_airplay_active.clone();
         let task = tokio::spawn(async move {
             let end = match run_carplay_rtsp_session_with_options(sock, local, identity, spec, options, sink, rx).await {
                 Ok(()) => SessionEnd::EndedByPhone,
                 Err(e) => SessionEnd::LinkLost(e.to_string()),
             };
-            airplay_flag.store(false, Ordering::Release);
             let _ = events.send((id, SessionEvent::Ended(end)));
         });
         let initial_name = self
@@ -860,6 +976,7 @@ impl Hub {
             was_playing: false,
             muted: false,
             link: LinkHealth::Good,
+            negotiated_layout: Some(initial_layout),
         });
         let _ = self.busy.send(true);
         self.sync_wheel_state();
@@ -874,6 +991,7 @@ impl Hub {
             tracing::warn!(%peer, "another session is running; Android Auto connection refused");
             return;
         }
+        let _ = sock.set_nodelay(true);
         let id = self.next_id;
         self.next_id += 1;
         self.failure = None;
@@ -882,6 +1000,7 @@ impl Hub {
         self.router.activate(id, SessionCommands::AndroidAuto(tx));
         let cabin_audio = self.effective_audio_policy() == AudioRoutingPolicy::CabinPipeWire;
         self.cabin_audio_live.store(cabin_audio, Ordering::Release);
+        self.fanout.begin_audio_session(id);
         let sink = Arc::new(SessionSink {
             id,
             router: self.router.clone(),
@@ -904,14 +1023,12 @@ impl Hub {
             telemetry: Some(self.telemetry_tx.subscribe()),
         };
         let events = self.session_tx.clone();
-        let aa_flag = self.cfg.android_auto_active.clone();
         let task = tokio::spawn(async move {
             let end = match run_android_auto_session(sock, aa_cfg, sink, rx).await {
                 Ok(()) => SessionEnd::LocalRequest,
                 Err(AndroidAutoError::ShutdownByPhone) => SessionEnd::EndedByPhone,
                 Err(e) => SessionEnd::LinkLost(e.to_string()),
             };
-            aa_flag.store(false, Ordering::Release);
             let _ = events.send((id, SessionEvent::Ended(end)));
         });
         let initial_name = self
@@ -946,6 +1063,7 @@ impl Hub {
             was_playing: false,
             muted: false,
             link: LinkHealth::Good,
+            negotiated_layout: None,
         });
         let _ = self.busy.send(true);
         self.sync_wheel_state();
@@ -1001,6 +1119,15 @@ impl Hub {
                     if !self.store.knows_controls() {
                         self.hint_until = Some(Instant::now() + HINT_SHOWN);
                     }
+                }
+                // Ensure the active phone's viewport matches the live headunit layout without sending
+                // duplicate SetLayout / changeViewArea commands when it already matches.
+                if self.vehicle.layout != HeadunitViewportLayout::Hidden
+                    && let Some(a) = self.active.as_mut()
+                    && a.negotiated_layout != Some(self.vehicle.layout)
+                {
+                    a.negotiated_layout = Some(self.vehicle.layout);
+                    self.router.layout(self.vehicle.layout);
                 }
                 self.hud_tracker.reset(self.fanout.hud_snapshot());
             }
@@ -1075,7 +1202,7 @@ impl Hub {
         let Some(active) = self.active.take() else { return };
         tracing::info!(id = active.id, ?end, "session ended");
         self.release_session();
-        let FoundPhone { device_id, name, .. } = active.phone;
+        let FoundPhone { device_id, name, protocol, .. } = active.phone;
         self.last_seen.insert(device_id.clone(), Instant::now());
         let give_up = |hub: &mut Self, trouble: Trouble| {
             hub.held_back.insert(device_id.clone());
@@ -1083,6 +1210,7 @@ impl Hub {
             hub.failure = Some(Failure {
                 device_id: device_id.clone(),
                 name: name.clone(),
+                protocol,
                 trouble,
                 at: Instant::now(),
             });
@@ -1092,6 +1220,7 @@ impl Hub {
         };
         match end {
             SessionEnd::LocalRequest | SessionEnd::EndedByPhone => {
+                self.retries.remove(&device_id);
                 self.held_back.insert(device_id);
                 if self.has_page {
                     self.minimized = true;
@@ -1122,7 +1251,7 @@ impl Hub {
                     self.phones.retain(|p| p.device_id != device_id);
                     self.retries.remove(&device_id);
                     if trouble != Trouble::Stopped {
-                        self.failure = Some(Failure { device_id, name, trouble, at: Instant::now() });
+                        self.failure = Some(Failure { device_id, name, protocol, trouble, at: Instant::now() });
                     }
                     if self.has_page {
                         self.minimized = true;
@@ -1138,7 +1267,7 @@ impl Hub {
                     .get(&device_id)
                     .map_or((0, false), |r| (r.attempts, r.had_picture));
                 let had_picture = had_picture || active.was_playing;
-                let proto = match active.phone.protocol {
+                let proto = match protocol {
                     ProtocolKind::CarPlay => "carplay",
                     ProtocolKind::AndroidAuto => "android_auto",
                     ProtocolKind::Evui => "evui",
@@ -1146,7 +1275,8 @@ impl Hub {
                 };
                 // Inbound protocols (CarPlay / Android Auto) are re-initiated by the phone rather than
                 // `self.retries`, so do not insert dead outbound retries that would strand the Guide window.
-                if matches!(active.phone.protocol, ProtocolKind::CarPlay | ProtocolKind::AndroidAuto) {
+                if matches!(protocol, ProtocolKind::CarPlay | ProtocolKind::AndroidAuto) {
+                    self.retries.remove(&device_id);
                     if !had_picture {
                         let status_snap = self.app_status();
                         self.cfg.error_reporter.report_runtime_error(
@@ -1159,7 +1289,7 @@ impl Hub {
                         );
                         give_up(
                             self,
-                            Trouble::Silent(match active.phone.protocol {
+                            Trouble::Silent(match protocol {
                                 ProtocolKind::AndroidAuto => Some("Android Auto"),
                                 _ => None,
                             }),
@@ -1189,7 +1319,7 @@ impl Hub {
                         } else {
                             give_up(
                                 self,
-                                Trouble::Silent(match active.phone.protocol {
+                                Trouble::Silent(match protocol {
                                     ProtocolKind::Evui => Some("EVUI"),
                                     ProtocolKind::CarLife => Some("CarLife"),
                                     ProtocolKind::AndroidAuto => Some("Android Auto"),
@@ -1240,6 +1370,31 @@ impl Hub {
         self.sync_wheel_state();
     }
 
+    /// Gracefully stops the active session (giving 300ms to flush TEARDOWN / SHUTDOWN before aborting)
+    /// without flashing the X11 standby Guide page over QtCar.
+    pub(super) fn stop_active_gracefully(&mut self, hold_back_bt: bool) {
+        let active_proto = self.active.as_ref().map(|a| a.phone.protocol);
+        self.router.disconnect();
+        if let Some(active) = self.active.take() {
+            let task = active.task;
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                task.abort();
+            });
+            self.release_session();
+            if self.has_page {
+                self.minimized = true;
+            }
+        }
+        if hold_back_bt {
+            if active_proto == Some(ProtocolKind::CarPlay) {
+                let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::HoldBack);
+            } else if active_proto == Some(ProtocolKind::AndroidAuto) {
+                let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::HoldBackAndroidAuto);
+            }
+        }
+    }
+
     /// Ends the session now, even if the phone no longer answers.
     fn disconnect(&mut self) {
         let active_proto = self.active.as_ref().map(|a| a.phone.protocol);
@@ -1247,7 +1402,7 @@ impl Hub {
         if let Some(active) = &self.active {
             let task = active.task.clone();
             tokio::spawn(async move {
-                tokio::time::sleep(Duration::from_millis(400)).await;
+                tokio::time::sleep(Duration::from_millis(300)).await;
                 task.abort();
             });
             self.on_ended(SessionEnd::LocalRequest);

@@ -325,6 +325,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (scan_mode_tx, scan_mode_rx) = watch::channel(store.projection_mode());
     let (carplay_restart_tx, carplay_restart_rx) = watch::channel(0u64);
     let (scan_restart_tx, scan_restart_rx) = watch::channel(0u64);
+    let (suppress_carlife_tcp_tx, suppress_carlife_tcp_rx) = watch::channel(BTreeSet::<Ipv4Addr>::new());
     let (carplay_no_auto_tx, carplay_no_auto_rx) = watch::channel(store.carplay_no_auto_macs());
     let (carplay_bt_mac_tx, carplay_bt_mac) = watch::channel(None);
     let (carplay_bt_status_tx, carplay_bt_status) = watch::channel(CarPlayBtStatus::default());
@@ -387,9 +388,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match listen_for_carplay(using_car_hotspot, opts.carplay_port) {
         Ok(listener) => {
             tokio::spawn(async move {
-                while let Ok(conn) = listener.accept().await {
-                    if carplay_tx.send(conn).await.is_err() {
-                        return;
+                loop {
+                    match listener.accept().await {
+                        Ok(conn) => {
+                            if carplay_tx.send(conn).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("CarPlay TCP accept error (retrying): {e}");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
                     }
                 }
             });
@@ -401,9 +410,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(listener) => {
             tracing::info!(port = opts.android_auto_port, "Wireless Android Auto TCP listener ready");
             tokio::spawn(async move {
-                while let Ok(conn) = listener.accept().await {
-                    if android_auto_tx.send(conn).await.is_err() {
-                        return;
+                loop {
+                    match listener.accept().await {
+                        Ok(conn) => {
+                            if android_auto_tx.send(conn).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!("Android Auto TCP accept error (retrying): {e}");
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                        }
                     }
                 }
             });
@@ -411,7 +428,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Err(e) => tracing::error!("Android Auto port {} unavailable: {e}", opts.android_auto_port),
     }
 
-    tokio::spawn(run_link_scan(leases_rx, busy_rx, scan_mode_rx, scan_restart_rx, phones_tx));
+    tokio::spawn(run_link_scan(
+        leases_rx,
+        busy_rx,
+        scan_mode_rx,
+        scan_restart_rx,
+        suppress_carlife_tcp_rx,
+        phones_tx,
+    ));
     tokio::spawn(evuios_feed::run(
         opts.evuios_vehicle_socket.clone(),
         car_tx,
@@ -439,6 +463,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let carplay_port_range = using_car_hotspot
         .then(|| opts.carplay_port.saturating_add(1)..=opts.carplay_port.saturating_add(CARPLAY_PORT_SPAN));
+    let (stop_hub, hub_stopped) = watch::channel(false);
     let hub_cfg = HubConfig {
         hotspot,
         hotspot_share_cellular,
@@ -460,6 +485,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         scan_mode: scan_mode_tx,
         carplay_restart: carplay_restart_tx,
         scan_restart: scan_restart_tx,
+        suppress_carlife_tcp: Some(suppress_carlife_tcp_tx),
         carplay_no_auto_macs: carplay_no_auto_tx,
         carplay_airplay_active,
         android_auto_active,
@@ -474,15 +500,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         diagnostics_ring: log_ring,
         error_reporter,
         wheel_state: Some(wheel_state_tx),
+        shutdown: Some(hub_stopped),
     };
     let hub = Hub::new(hub_cfg, store, fanout.clone(), router, busy_tx);
     let mut hub_task = tokio::spawn(hub.run(phones_rx, clients_rx, carplay_rx, android_auto_rx));
 
+    let mut hub_exited = false;
     let result = loop {
         tokio::select! {
             _ = tokio::signal::ctrl_c() => break Ok(()),
             _ = terminate.recv() => break Ok(()),
-            ended = &mut hub_task => break Err(format!("session hub stopped: {ended:?}").into()),
+            ended = &mut hub_task => {
+                hub_exited = true;
+                break Err(format!("session hub stopped: {ended:?}").into());
+            }
             conn = ipc_listener.accept() => match conn {
                 Ok((stream, _)) => drop(tokio::spawn(serve_client(stream, fanout.clone(), clients_tx.clone()))),
                 Err(e) => tracing::warn!("IPC accept failed: {e}"),
@@ -490,6 +521,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
     tracing::info!("shutting down evui-tesla-daemon");
+    if !hub_exited {
+        stop_hub.send_replace(true);
+        let _ = tokio::time::timeout(Duration::from_millis(600), hub_task).await;
+    }
     error_report::clear_alive_marker(&opts.data_dir);
     let _ = std::fs::remove_file(&opts.ipc_socket);
     stop_carplay.send_replace(true);

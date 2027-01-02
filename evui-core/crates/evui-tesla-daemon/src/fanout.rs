@@ -60,6 +60,7 @@ pub struct MediaPacket {
 /// can never drop an `unduck(100%)`, `stop_all`, `flush`, or `mic.stop()` transition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AudioControlState {
+    pub active_audio_session: Option<u64>,
     pub stop_gen: u64,
     pub flush_gen: u64,
     pub duck: (u8, u16),
@@ -69,6 +70,7 @@ pub struct AudioControlState {
 impl Default for AudioControlState {
     fn default() -> Self {
         Self {
+            active_audio_session: None,
             stop_gen: 0,
             flush_gen: 0,
             duck: (100, 250),
@@ -120,9 +122,17 @@ pub enum ClientEvent {
     Gone,
 }
 
+#[derive(Clone, Debug)]
+struct AudioPacket {
+    stop_gen: u64,
+    flush_gen: u64,
+    is_media: bool,
+    bytes: Bytes,
+}
+
 pub struct Fanout {
     video: broadcast::Sender<MediaPacket>,
-    audio: broadcast::Sender<Bytes>,
+    audio: broadcast::Sender<AudioPacket>,
     audio_ctrl: watch::Sender<AudioControlState>,
     pub config: RwLock<Option<Bytes>>,
     last_key: RwLock<Option<Bytes>>,
@@ -182,9 +192,27 @@ impl Fanout {
         let _ = self.video.send(MediaPacket { kind, bytes, at: Instant::now() });
     }
 
-    /// Publishes an encoded real-time audio frame (`IPC_MSG_AUDIO_FRAME`) on its dedicated non-video-gated channel.
-    pub fn publish_audio(&self, bytes: Bytes) {
-        let _ = self.audio.send(bytes);
+    /// Authorizes `session_id` to publish real-time cabin audio frames.
+    pub fn begin_audio_session(&self, session_id: u64) {
+        self.audio_ctrl.send_modify(|cur| {
+            cur.active_audio_session = Some(session_id);
+        });
+    }
+
+    /// Publishes an encoded real-time audio frame (`IPC_MSG_AUDIO_FRAME`) on its dedicated non-video-gated channel,
+    /// stamped with the active `stop_gen`/`flush_gen` and gated on `active_audio_session == Some(session_id)`
+    /// so stale frames from a stopped session can never re-grab cabin focus after `stop_audio()`.
+    pub fn publish_audio(&self, session_id: u64, is_media: bool, bytes: Bytes) {
+        let ctrl = *self.audio_ctrl.borrow();
+        if ctrl.active_audio_session != Some(session_id) {
+            return;
+        }
+        let _ = self.audio.send(AudioPacket {
+            stop_gen: ctrl.stop_gen,
+            flush_gen: ctrl.flush_gen,
+            is_media,
+            bytes,
+        });
     }
 
     /// Sets or restores media ducking (`gain_pct` in `5..=100`) idempotently via stateful control watch.
@@ -216,6 +244,7 @@ impl Fanout {
     /// Stops all cabin audio playback and microphone capture, resetting duck gain back to `100%`.
     pub fn stop_audio(&self) {
         self.audio_ctrl.send_modify(|cur| {
+            cur.active_audio_session = None;
             cur.stop_gen = cur.stop_gen.wrapping_add(1);
             cur.duck = (100, 250);
             cur.mic = None;
@@ -374,6 +403,7 @@ async fn write_presenter(
 
     let init_ctrl = *audio_ctrl.borrow_and_update();
     let mut seen_ctrl = AudioControlState {
+        active_audio_session: init_ctrl.active_audio_session,
         stop_gen: init_ctrl.stop_gen,
         flush_gen: init_ctrl.flush_gen,
         duck: (100, 250),
@@ -402,6 +432,9 @@ async fn write_presenter(
     if had_video {
         let _ = events.send(ClientEvent::NeedKeyFrame);
     }
+    let pkt_valid = |pkt: &AudioPacket, ctrl: AudioControlState| -> bool {
+        pkt.stop_gen >= ctrl.stop_gen && (!pkt.is_media || pkt.flush_gen >= ctrl.flush_gen)
+    };
     loop {
         let busy = in_flight.arrived.lock().unwrap().len();
         stuck_at = if busy < IN_FLIGHT { None } else { stuck_at.or_else(|| Some(Instant::now() + NO_REPORT)) };
@@ -412,8 +445,30 @@ async fn write_presenter(
             r = audio_ctrl.changed() => {
                 if r.is_err() { return; }
                 let next = *audio_ctrl.borrow_and_update();
+                let should_drain = next.stop_gen != seen_ctrl.stop_gen || next.flush_gen != seen_ctrl.flush_gen;
                 if flush_audio_ctrl_diff(&mut wr, &mut seen_ctrl, next).await.is_err() {
                     return;
+                }
+                if should_drain {
+                    // Drain stale audio frames queued before this stop/flush without starving `select!`
+                    // (e.g. a subsequent `stop_audio()` or Reverse-gear `layout.changed()`).
+                    loop {
+                        match audio.try_recv() {
+                            Ok(pkt) if pkt_valid(&pkt, seen_ctrl) => {
+                                let latest = *audio_ctrl.borrow();
+                                if pkt_valid(&pkt, latest)
+                                    && write_ipc_raw(&mut wr, &pkt.bytes).await.is_err()
+                                {
+                                    return;
+                                }
+                                // FIFO channel: all pre-stop/pre-flush packets are now drained; yield back to `select!`.
+                                break;
+                            }
+                            Ok(_) | Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
+                            Err(broadcast::error::TryRecvError::Empty) => break,
+                            Err(broadcast::error::TryRecvError::Closed) => return,
+                        }
+                    }
                 }
                 continue;
             }
@@ -423,7 +478,13 @@ async fn write_presenter(
                 pkt
             }
             a = audio.recv() => match a {
-                Ok(bytes) => bytes,
+                Ok(pkt) => {
+                    let latest = *audio_ctrl.borrow();
+                    if !pkt_valid(&pkt, seen_ctrl) || !pkt_valid(&pkt, latest) {
+                        continue;
+                    }
+                    pkt.bytes
+                }
                 Err(broadcast::error::RecvError::Lagged(skipped)) => {
                     tracing::debug!(skipped, "presenter audio stream skipped stale buffered packets");
                     continue;
@@ -607,8 +668,9 @@ mod tests {
         }
 
         // 3. Even while video is completely stalled (`stuck_at.is_some()`) and overflowing, audio frames and AudioControl arrive immediately!
+        fanout.begin_audio_session(1);
         fanout.set_audio_duck(25, 200);
-        fanout.publish_audio(Bytes::from(message(IPC_MSG_AUDIO_FRAME, &[0xAA, 0x55])));
+        fanout.publish_audio(1, true, Bytes::from(message(IPC_MSG_AUDIO_FRAME, &[0xAA, 0x55])));
         fanout.set_audio_duck(100, 300);
 
         let mut saw_audio = false;
@@ -625,6 +687,56 @@ mod tests {
         }
         assert!(saw_audio, "audio frame must bypass video IN_FLIGHT backpressure");
         assert_eq!(last_duck, Some(100), "unduck(100%) must never be dropped even under video overflow");
+    }
+
+    #[tokio::test]
+    async fn stop_and_flush_drop_previously_queued_audio_frames() {
+        let fanout = Arc::new(Fanout::default());
+        let (mut client, _events) = attach(&fanout).await;
+        for _ in [SURFACE_FULL, SURFACE_OVERLAY, SURFACE_EDGE, SURFACE_KEYBOARD] {
+            assert_eq!(next_packet(&mut client).await[4], IPC_MSG_UI_SURFACE);
+        }
+
+        // Queue several media frames + one prompt frame, call flush_audio() -> media dropped, prompt preserved!
+        fanout.begin_audio_session(1);
+        fanout.publish_audio(1, true, Bytes::from(message(IPC_MSG_AUDIO_FRAME, &[0x01])));
+        fanout.publish_audio(1, false, Bytes::from(message(IPC_MSG_AUDIO_FRAME, &[0xF0])));
+        fanout.flush_audio();
+        let mut saw_flush = false;
+        let mut saw_prompt = false;
+        let mut saw_stale_media = false;
+        while let Ok(pkt) = tokio::time::timeout(Duration::from_millis(60), next_packet(&mut client)).await {
+            if pkt[4] == IPC_MSG_AUDIO_CONTROL && pkt[12] == 4 {
+                saw_flush = true;
+            } else if saw_flush && pkt[4] == IPC_MSG_AUDIO_FRAME {
+                if pkt.last() == Some(&0xF0) {
+                    saw_prompt = true;
+                } else {
+                    saw_stale_media = true;
+                }
+            }
+        }
+        assert!(saw_flush && saw_prompt && !saw_stale_media, "flush_audio must drop stale media while preserving prompts");
+
+        // Queue several audio frames, then immediately call stop_audio() + attempt a post-stop stale publish.
+        for i in 0..8u8 {
+            fanout.publish_audio(1, true, Bytes::from(message(IPC_MSG_AUDIO_FRAME, &[i])));
+        }
+        fanout.stop_audio();
+        fanout.publish_audio(1, true, Bytes::from(message(IPC_MSG_AUDIO_FRAME, &[0xEE])));
+
+        // First control packet received should be stop (action=0), and NO stale audio frame may follow it.
+        let mut saw_stop = false;
+        let mut audio_after_stop = false;
+        while let Ok(pkt) = tokio::time::timeout(Duration::from_millis(80), next_packet(&mut client)).await {
+            if pkt[4] == IPC_MSG_AUDIO_CONTROL && pkt[12] == 0 {
+                saw_stop = true;
+            } else if saw_stop && pkt[4] == IPC_MSG_AUDIO_FRAME {
+                audio_after_stop = true;
+            }
+        }
+        assert!(saw_stop, "expected IPC_MSG_AUDIO_CONTROL(stop)");
+        assert!(!audio_after_stop, "stale queued audio frames must never arrive after stop_audio()");
     }
 
     #[tokio::test]

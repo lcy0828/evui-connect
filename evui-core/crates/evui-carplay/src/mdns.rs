@@ -312,19 +312,43 @@ impl MdnsTransport {
         }
     }
 
-    fn send(&self, payload: &[u8]) {
+    fn is_fatal_iface_error(e: &io::Error) -> bool {
+        matches!(
+            e.raw_os_error(),
+            Some(libc::ENETDOWN | libc::ENETUNREACH | libc::ENODEV | libc::ENXIO | libc::EBADF)
+        )
+    }
+
+    fn send(&self, payload: &[u8]) -> io::Result<()> {
         match self {
-            Self::Standard(sock) => {
-                let _ = sock.send_to(payload, SocketAddrV4::new(MDNS_V4, MDNS_PORT));
-            }
+            Self::Standard(sock) => match sock.send_to(payload, SocketAddrV4::new(MDNS_V4, MDNS_PORT)) {
+                Ok(_) => Ok(()),
+                Err(e) if Self::is_fatal_iface_error(&e) => Err(e),
+                Err(_) => Ok(()),
+            },
             #[cfg(target_os = "linux")]
             Self::Raw(raw) => raw.send(payload),
         }
     }
 
-    fn recv(&self, buf: &mut [u8]) -> Option<Vec<u8>> {
+    fn recv(&self, buf: &mut [u8]) -> io::Result<Option<Vec<u8>>> {
         match self {
-            Self::Standard(sock) => sock.recv(buf).ok().map(|n| buf[..n].to_vec()),
+            Self::Standard(sock) => match sock.recv(buf) {
+                Ok(n) => Ok(Some(buf[..n].to_vec())),
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    Ok(None)
+                }
+                Err(e) if Self::is_fatal_iface_error(&e) => Err(e),
+                Err(_) => {
+                    std::thread::sleep(Duration::from_millis(50));
+                    Ok(None)
+                }
+            },
             #[cfg(target_os = "linux")]
             Self::Raw(raw) => raw.recv(buf),
         }
@@ -514,7 +538,7 @@ impl RawLinuxMdns {
         Ok(Self { ipv4, rx_fd, tx_fd, _mcast_fd: mcast_fd })
     }
 
-    fn send(&self, payload: &[u8]) {
+    fn send(&self, payload: &[u8]) -> io::Result<()> {
         let pkt = build_udp_v4_datagram(self.ipv4, MDNS_V4, MDNS_PORT, MDNS_PORT, payload);
         let mut dst: libc::sockaddr_in = unsafe { std::mem::zeroed() };
         dst.sin_family = libc::AF_INET as libc::sa_family_t;
@@ -531,29 +555,48 @@ impl RawLinuxMdns {
             )
         };
         if rc < 0 {
-            tracing::debug!(err = %io::Error::last_os_error(), "raw mDNS sendto failed");
+            let err = io::Error::last_os_error();
+            if MdnsTransport::is_fatal_iface_error(&err) {
+                return Err(err);
+            }
+            tracing::debug!(%err, "raw mDNS sendto failed");
         }
+        Ok(())
     }
 
-    fn recv(&self, buf: &mut [u8]) -> Option<Vec<u8>> {
+    fn recv(&self, buf: &mut [u8]) -> io::Result<Option<Vec<u8>>> {
         let n = unsafe { libc::recv(self.rx_fd.0, buf.as_mut_ptr().cast(), buf.len(), 0) };
-        if n <= 0 {
-            return None;
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if matches!(
+                err.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut | io::ErrorKind::Interrupted
+            ) {
+                return Ok(None);
+            }
+            if MdnsTransport::is_fatal_iface_error(&err) {
+                return Err(err);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+            return Ok(None);
+        }
+        if n == 0 {
+            return Ok(None);
         }
         let pkt = &buf[..n as usize];
         if pkt.len() < 28 || (pkt[0] >> 4) != 4 || pkt[9] != 17 {
-            return None;
+            return Ok(None);
         }
         let ihl = usize::from(pkt[0] & 0x0F) * 4;
         if ihl < 20 || pkt.len() < ihl + 8 {
-            return None;
+            return Ok(None);
         }
         let dport = u16::from_be_bytes([pkt[ihl + 2], pkt[ihl + 3]]);
         let ulen = u16::from_be_bytes([pkt[ihl + 4], pkt[ihl + 5]]) as usize;
         if dport != MDNS_PORT || ulen < 8 || ihl + ulen > pkt.len() {
-            return None;
+            return Ok(None);
         }
-        Some(pkt[ihl + 8..ihl + ulen].to_vec())
+        Ok(Some(pkt[ihl + 8..ihl + ulen].to_vec()))
     }
 }
 
@@ -577,12 +620,13 @@ pub async fn run_mdns_advertiser_with_nudge(
         let bye_airplay = build_service_packet(&cfg, "_airplay._tcp.local.", 0);
         let bye_ctrl = build_service_packet(&cfg, "_carplay-ctrl._tcp.local.", 0);
 
-        let announce = |t: &MdnsTransport| {
-            t.send(&airplay_pkt);
-            t.send(&ctrl_pkt);
+        let announce = |t: &MdnsTransport| -> io::Result<()> {
+            t.send(&airplay_pkt)?;
+            t.send(&ctrl_pkt)?;
+            Ok(())
         };
 
-        announce(&transport);
+        announce(&transport)?;
         let mut burst_origin = std::time::Instant::now();
         let mut next_burst_idx = 0usize;
         const BURST_MS: [u128; 4] = [500, 1500, 3500, 8000];
@@ -594,32 +638,32 @@ pub async fn run_mdns_advertiser_with_nudge(
             let cur_nudge = *nudge.borrow();
             if cur_nudge != last_nudge {
                 last_nudge = cur_nudge;
-                announce(&transport);
+                announce(&transport)?;
                 burst_origin = std::time::Instant::now();
                 next_burst_idx = 0;
                 last_periodic = burst_origin;
             }
-            if let Some(query) = transport.recv(&mut buf) {
+            if let Some(query) = transport.recv(&mut buf)? {
                 for svc in matched_query_services(&query, &cfg) {
                     if svc == "_airplay._tcp.local." {
-                        transport.send(&airplay_pkt);
+                        transport.send(&airplay_pkt)?;
                     } else {
-                        transport.send(&ctrl_pkt);
+                        transport.send(&ctrl_pkt)?;
                     }
                 }
             }
             let now = std::time::Instant::now();
             if next_burst_idx < BURST_MS.len() && now.duration_since(burst_origin).as_millis() >= BURST_MS[next_burst_idx] {
-                announce(&transport);
+                announce(&transport)?;
                 next_burst_idx += 1;
                 last_periodic = now;
             } else if now.duration_since(last_periodic) >= Duration::from_secs(15) {
-                announce(&transport);
+                announce(&transport)?;
                 last_periodic = now;
             }
         }
-        transport.send(&bye_airplay);
-        transport.send(&bye_ctrl);
+        let _ = transport.send(&bye_airplay);
+        let _ = transport.send(&bye_ctrl);
         Ok(())
     })
     .await

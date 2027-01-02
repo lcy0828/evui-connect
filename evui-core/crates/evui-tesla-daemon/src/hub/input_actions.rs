@@ -3,7 +3,7 @@
 use std::sync::atomic::Ordering;
 
 use evui_carplay::vehicle_telemetry::CarPlayGpsMode;
-use evui_media_bus::{HeadunitViewportLayout, TouchPhase, VehicleGear, VehicleStateSnapshot};
+use evui_media_bus::{HeadunitViewportLayout, SemanticKey, TouchPhase, VehicleGear, VehicleStateSnapshot};
 use evui_proto::now_epoch_ms;
 use tokio::time::Instant;
 
@@ -18,43 +18,63 @@ use crate::store::{
     ProjectionMode, UiStyle,
 };
 use crate::ui::{self, Silence, Switch, UiAction, Width};
-use crate::vehicle::{ALERT_CRITICAL_MASK, LayoutPolicyOpts, decide_with_opts};
+use crate::vehicle::{ALERT_CRITICAL_MASK, Bluetooth, LayoutPolicyOpts, Source, decide_with_opts};
 
-use super::{BAR_TIMEOUT, FULL_WIDTH_AFTER, Hub, Phase, QUICK_SETTINGS_TIMEOUT, SWITCH_TAKES};
+use super::{BAR_TIMEOUT, BgResult, FULL_WIDTH_AFTER, Hub, Phase, QUICK_SETTINGS_TIMEOUT, SWITCH_TAKES};
 
 impl Hub {
-    pub(super) fn on_client(&mut self, event: ClientEvent) {
+    /// Returns `true` if UI/status surfaces may have changed and need a `refresh_screen()` pass.
+    /// High-rate touch-move and mic-frame hot paths return `false` to avoid 133 Hz status/QR recomputation.
+    pub(super) fn on_client(&mut self, event: ClientEvent) -> bool {
         match event {
-            ClientEvent::Connected => {}
+            ClientEvent::Connected => true,
             ClientEvent::Gone => {
                 self.upright = false;
                 self.router.cancel_touches();
                 self.lift_keys();
+                true
             }
-            ClientEvent::NeedKeyFrame => self.router.request_keyframe(),
-            ClientEvent::OsMinimize => self.on_action(UiAction::Minimize),
-            ClientEvent::OsRestore => self.minimized = false,
+            ClientEvent::NeedKeyFrame => {
+                self.router.request_keyframe();
+                false
+            }
+            ClientEvent::OsMinimize => {
+                self.on_action(UiAction::Minimize);
+                true
+            }
+            ClientEvent::OsRestore => {
+                self.minimized = false;
+                true
+            }
             ClientEvent::Input(ev) => match ev {
                 PresenterInboundEvent::Touch(t) => {
+                    let mut ui_changed = false;
                     if t.phase == TouchPhase::Down {
-                        self.bar_until = None; // The driver went on with the phone; that tap counts there.
-                        self.quick_settings_until = None;
-                        self.asked_disconnect = false;
+                        let had_bar = self.bar_until.take().is_some();
+                        let had_qs = self.quick_settings_until.take().is_some();
+                        let had_ask = std::mem::take(&mut self.asked_disconnect);
+                        ui_changed = had_bar || had_qs || had_ask;
                     }
                     self.router.touch(t);
+                    ui_changed
                 }
-                PresenterInboundEvent::UiPull { smaller } => self.on_pull(smaller),
+                PresenterInboundEvent::UiPull { smaller } => {
+                    self.on_pull(smaller);
+                    true
+                }
                 PresenterInboundEvent::TabMoved { y } => {
                     self.store.set_tab_y(y);
                     if self.minimized {
                         self.store.set_knows_tab();
                     }
+                    true
                 }
                 PresenterInboundEvent::KeyboardTouch { down: true, slot, x, y } => {
                     if let (Some(UiAction::Key(key)), Some(k)) = (ui::hit(&self.keyboard_hits, x, y), &mut self.keyboard) {
                         let commands = k.finger_down(slot, key);
                         self.typed(key, commands);
                     }
+                    true
                 }
                 PresenterInboundEvent::KeyboardTouch { down: false, slot, .. } => {
                     if let Some(k) = &mut self.keyboard {
@@ -63,16 +83,31 @@ impl Hub {
                             self.delete_again = None;
                         }
                     }
+                    true
                 }
                 PresenterInboundEvent::Upright(upright) => {
                     self.upright = upright;
                     self.apply_car();
+                    true
                 }
-                PresenterInboundEvent::VideoDone { .. } | PresenterInboundEvent::Hello => {}
-                PresenterInboundEvent::MicFrame(frame) => self.router.mic_frame(frame),
-                PresenterInboundEvent::Key(k) => self.router.key(k),
-                PresenterInboundEvent::RequestKeyFrame => self.router.request_keyframe(),
-                PresenterInboundEvent::WindowSize { width, height } => self.window = (width, height),
+                PresenterInboundEvent::VideoDone { .. } | PresenterInboundEvent::Hello => false,
+                PresenterInboundEvent::MicFrame(frame) => {
+                    self.router.mic_frame(frame);
+                    false
+                }
+                PresenterInboundEvent::Key(k) => {
+                    self.route_semantic_key(k, true);
+                    false
+                }
+                PresenterInboundEvent::RequestKeyFrame => {
+                    self.router.request_keyframe();
+                    false
+                }
+                PresenterInboundEvent::WindowSize { width, height } => {
+                    let changed = self.window != (width, height);
+                    self.window = (width, height);
+                    changed
+                }
                 PresenterInboundEvent::UiTap { surface, x, y } => {
                     let hits = match surface {
                         SURFACE_EDGE => &self.edge_hits,
@@ -81,10 +116,63 @@ impl Hub {
                     };
                     if let Some(action) = ui::hit(hits, x, y) {
                         self.on_action(action);
+                        true
+                    } else {
+                        false
                     }
                 }
             },
         }
+    }
+
+    pub(super) fn route_semantic_key(&mut self, key: SemanticKey, from_wheel: bool) {
+        let is_media_transport = matches!(
+            key,
+            SemanticKey::MediaNext
+                | SemanticKey::MediaPrevious
+                | SemanticKey::MediaPlayPause
+                | SemanticKey::MediaPlay
+                | SemanticKey::MediaPause
+        );
+        let is_wheel_duplicable = is_media_transport
+            || matches!(
+                key,
+                SemanticKey::VoiceLongAssistant | SemanticKey::CallAccept | SemanticKey::CallReject
+            );
+        if is_wheel_duplicable {
+            let now = Instant::now();
+            // Deduplicate identical steering keys arriving via both `evuios_feed` and `index.html`
+            // (500 ms covers the 120 ms `request.json` poller plus WebView IPC jitter).
+            if let Some((prev_key, at)) = self.last_semantic_key
+                && prev_key == key
+                && now.duration_since(at) < std::time::Duration::from_millis(500)
+            {
+                return;
+            }
+            if is_media_transport && from_wheel {
+                // Never hijack native Tesla media or fire track skips while minimized!
+                let sound = self.sound();
+                if self.active.is_none()
+                    || self.minimized
+                    || (sound.source == Source::Other && sound.native_playing)
+                {
+                    // Record suppression timestamp so a delayed `index.html` mirror (`from_wheel=false`)
+                    // is also deduplicated instead of bypassing native-media protection.
+                    self.last_semantic_key = Some((key, now));
+                    return;
+                }
+                // In BluetoothSafe mode with phone BT connected, Tesla natively controls tracks via AVRCP;
+                // forwarding again over CarPlay/AA/CarLife/EVUI would double-skip two tracks.
+                if self.effective_audio_policy() == AudioRoutingPolicy::BluetoothSafe
+                    && self.bluetooth() != Bluetooth::Off
+                {
+                    self.last_semantic_key = Some((key, now));
+                    return;
+                }
+            }
+            self.last_semantic_key = Some((key, now));
+        }
+        self.router.key(key);
     }
 
     /// Single authoritative layout & driving-safety evaluator (`vehicle.rs` + `evuios_feed.rs`).
@@ -155,6 +243,9 @@ impl Hub {
                 self.bar_until = None;
                 self.asked_disconnect = false;
             }
+            if let Some(a) = self.active.as_mut() {
+                a.negotiated_layout = Some(v.layout);
+            }
             self.router.layout(v.layout);
         }
         let next_effective_dark = self.effective_dark_mode();
@@ -180,10 +271,14 @@ impl Hub {
                 return;
             }
             Request::ReconnectCarplay => {
+                self.failure = None;
+                self.held_back.retain(|id| !id.starts_with("carplay-"));
                 let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectNow);
                 return;
             }
             Request::ReconnectAndroidAuto => {
+                self.failure = None;
+                self.held_back.retain(|id| !id.starts_with("aa-"));
                 let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectAndroidAuto);
                 return;
             }
@@ -205,26 +300,28 @@ impl Hub {
                     if !cabin {
                         self.fanout.stop_audio();
                     }
-                    // CarPlay & Android Auto negotiate audio sinks at connect time;
+                    // CarPlay, Android Auto & CarLife negotiate audio routes at connect time;
                     // cleanly bounce the active session and re-trigger so the new audio route takes effect.
                     if prev_cabin != cabin
-                        && let Some(proto) = self.active.as_ref().map(|a| a.phone.protocol)
-                        && matches!(
-                            proto,
-                            evui_media_bus::ProtocolKind::CarPlay | evui_media_bus::ProtocolKind::AndroidAuto
-                        )
+                        && let Some(active_phone) = self.active.as_ref().map(|a| a.phone.clone())
                     {
-                        self.router.disconnect();
-                        if let Some(active) = self.active.take() {
-                            active.task.abort();
-                            self.release_session();
+                        match active_phone.protocol {
+                            evui_media_bus::ProtocolKind::CarPlay => {
+                                self.stop_active_gracefully(false);
+                                let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectNow);
+                            }
+                            evui_media_bus::ProtocolKind::AndroidAuto => {
+                                self.stop_active_gracefully(false);
+                                let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectAndroidAuto);
+                            }
+                            evui_media_bus::ProtocolKind::CarLife => {
+                                self.stop_active_gracefully(false);
+                                let mut fresh = active_phone;
+                                fresh.preconnected_cmd = Default::default();
+                                self.start(fresh);
+                            }
+                            evui_media_bus::ProtocolKind::Evui => {}
                         }
-                        let ctrl = if proto == evui_media_bus::ProtocolKind::CarPlay {
-                            CarPlayBtControl::ReconnectNow
-                        } else {
-                            CarPlayBtControl::ReconnectAndroidAuto
-                        };
-                        let _ = self.cfg.carplay_bt_control.send(ctrl);
                     }
                 }
                 return;
@@ -242,11 +339,7 @@ impl Hub {
                     if let Some(active_proto) = self.active.as_ref().map(|a| a.phone.protocol)
                         && !parsed.allows_phone(active_proto)
                     {
-                        self.router.disconnect();
-                        if let Some(active) = self.active.take() {
-                            active.task.abort();
-                            self.release_session();
-                        }
+                        self.stop_active_gracefully(false);
                     }
                     // Drop stale discovered phones and clear holdback/retries for newly enabled protocols.
                     self.phones.retain(|p| parsed.allows_phone(p.protocol));
@@ -278,13 +371,9 @@ impl Hub {
                     _ => None,
                 };
                 if let Some(proto) = target {
-                    // Abort active session if it belongs to the protocol being restarted.
+                    // Gracefully stop active session if it belongs to the protocol being restarted.
                     if self.active.as_ref().is_some_and(|a| a.phone.protocol == proto) {
-                        self.router.disconnect();
-                        if let Some(active) = self.active.take() {
-                            active.task.abort();
-                            self.release_session();
-                        }
+                        self.stop_active_gracefully(false);
                     }
                     self.held_back.clear();
                     self.retries.clear();
@@ -478,11 +567,7 @@ impl Hub {
                 if !mac.is_empty() {
                     // Disconnect active CarPlay/other session cleanly before pulling up the selected iPhone.
                     if self.active.is_some() {
-                        self.router.disconnect();
-                        if let Some(active) = self.active.take() {
-                            active.task.abort();
-                            self.release_session();
-                        }
+                        self.stop_active_gracefully(false);
                     }
                     let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ConnectPhone(mac));
                 }
@@ -508,23 +593,20 @@ impl Hub {
             Request::ExportDiagnostics => {
                 let status_snap = self.app_status();
                 let logs = self.cfg.diagnostics_ring.snapshot();
-                match crate::diagnostics::export_sanitized_bundle(
-                    &self.cfg.upload_dir,
-                    self.cfg.runtime_dir.as_deref(),
-                    &status_snap,
-                    &logs,
-                    env!("CARGO_PKG_VERSION"),
-                ) {
-                    Ok((_, bytes)) => {
-                        tracing::info!(bytes, "exported sanitized diagnostic bundle");
-                        self.diagnostics_exported_ms = Some(now_epoch_ms());
-                        self.diagnostics_error = None;
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "failed to export sanitized diagnostics");
-                        self.diagnostics_error = Some(e);
-                    }
-                }
+                let upload_dir = self.cfg.upload_dir.clone();
+                let runtime_dir = self.cfg.runtime_dir.clone();
+                let bg_tx = self.bg_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let res = crate::diagnostics::export_sanitized_bundle(
+                        &upload_dir,
+                        runtime_dir.as_deref(),
+                        &status_snap,
+                        &logs,
+                        env!("CARGO_PKG_VERSION"),
+                    )
+                    .map(|(_, bytes)| bytes);
+                    let _ = bg_tx.send(BgResult::DiagnosticsExported(res));
+                });
                 return;
             }
             Request::SetAutoErrorUpload(val) => {
@@ -556,23 +638,21 @@ impl Hub {
                 return;
             }
             Request::ImportMfiCert => {
-                let summary = self.cfg.carplay_mfi.import_staged_files();
-                if !summary.notice_error {
-                    self.mfi_upload = None;
-                    if !summary.chip_available && summary.custom_installed {
-                        let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectNow);
-                    }
-                }
+                let mfi = self.cfg.carplay_mfi.clone();
+                let bg_tx = self.bg_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let summary = mfi.import_staged_files();
+                    let _ = bg_tx.send(BgResult::MfiImported(summary));
+                });
                 return;
             }
             Request::ImportMfiUsb => {
-                let summary = self.cfg.carplay_mfi.import_from_usb();
-                if !summary.notice_error {
-                    self.mfi_upload = None;
-                    if !summary.chip_available && summary.custom_installed {
-                        let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectNow);
-                    }
-                }
+                let mfi = self.cfg.carplay_mfi.clone();
+                let bg_tx = self.bg_tx.clone();
+                tokio::task::spawn_blocking(move || {
+                    let summary = mfi.import_from_usb();
+                    let _ = bg_tx.send(BgResult::MfiImported(summary));
+                });
                 return;
             }
             Request::StartMfiUpload => {
@@ -613,7 +693,7 @@ impl Hub {
                 return;
             }
             Request::Key(k) => {
-                self.router.key(k);
+                self.route_semantic_key(k, false);
                 return;
             }
             Request::Hide => UiAction::Minimize,
@@ -630,6 +710,11 @@ impl Hub {
         match action {
             UiAction::Connect(device_id) => {
                 // Either the same phone once more, or another one instead.
+                let failed_proto = self
+                    .failure
+                    .as_ref()
+                    .filter(|f| f.device_id == device_id)
+                    .map(|f| f.protocol);
                 self.disconnect();
                 self.failure = None;
                 self.retries.remove(&device_id);
@@ -641,6 +726,14 @@ impl Hub {
                     .cloned()
                 {
                     self.start(phone);
+                } else if failed_proto == Some(evui_media_bus::ProtocolKind::CarPlay)
+                    || device_id.starts_with("carplay-")
+                {
+                    let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectNow);
+                } else if failed_proto == Some(evui_media_bus::ProtocolKind::AndroidAuto)
+                    || device_id.starts_with("aa-")
+                {
+                    let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectAndroidAuto);
                 }
             }
             UiAction::Forget(device_id) => self.store.forget(&device_id),
@@ -716,11 +809,7 @@ impl Hub {
                 self.quick_settings_until = None;
                 self.quick_settings_reconnect_needed = false;
                 if self.active.as_ref().is_some_and(|a| a.phone.protocol == evui_media_bus::ProtocolKind::CarPlay) {
-                    self.router.disconnect();
-                    if let Some(active) = self.active.take() {
-                        active.task.abort();
-                        self.release_session();
-                    }
+                    self.stop_active_gracefully(false);
                 }
                 let _ = self.cfg.carplay_bt_control.send(CarPlayBtControl::ReconnectNow);
             }
@@ -815,21 +904,21 @@ impl Hub {
         let critical_alert = car
             .as_ref()
             .is_some_and(|r| (r.effective_warning_mask() & ALERT_CRITICAL_MASK) != 0);
+        let speed_ok = self.vehicle.gear == VehicleGear::Park
+            || (matches!(self.vehicle.gear, VehicleGear::Drive | VehicleGear::Neutral)
+                && car.as_ref().is_some_and(|r| r.speed_fresh));
         if self.slim() {
             Width::WhenSideways
-        } else if self.store.fixed_size() {
-            Width::Free
         } else if critical_alert {
-            Width::WhenParked
+            Width::WhenAlertClear
         } else if car.as_ref().is_some_and(|r| r.gear_strip) {
             Width::WhenBrakeReleased
-        } else if self.vehicle.gear == VehicleGear::Park
-            || (matches!(self.vehicle.gear, VehicleGear::Drive | VehicleGear::Neutral)
-                && car.as_ref().is_some_and(|r| r.speed_fresh))
-        {
-            Width::Free
-        } else {
+        } else if !speed_ok {
             Width::WhenParked
+        } else if !self.store.fixed_size() && car.as_ref().is_some_and(|r| r.camera_on_the_left) {
+            Width::WhenAlertClear
+        } else {
+            Width::Free
         }
     }
 }

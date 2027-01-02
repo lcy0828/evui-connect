@@ -671,30 +671,107 @@ where
 
             Some(cmd) = cmd_rx.recv() => match cmd {
                 AndroidAutoCommand::Touch(t) => {
-                    let (x, y) = map_touch_coords(t, sd_spec.touch_width, sd_spec.touch_height);
-                    let idx = if let Some(pos) = active_pointers.iter().position(|(id, _, _)| *id == t.pointer_id) {
-                        active_pointers[pos] = (t.pointer_id, x, y);
-                        pos
-                    } else {
-                        active_pointers.push((t.pointer_id, x, y));
-                        active_pointers.len() - 1
-                    };
                     let ts_us = started_at.elapsed().as_micros() as u64;
-                    let ev = encode_touch_input_event(ts_us, &active_pointers, idx as u32, t.phase);
-                    if matches!(t.phase, TouchPhase::Up | TouchPhase::Cancel) {
-                        active_pointers.retain(|(id, _, _)| *id != t.pointer_id);
+                    match t.phase {
+                        TouchPhase::Down => {
+                            let (x, y) = map_touch_coords(t, sd_spec.touch_width, sd_spec.touch_height);
+                            let idx = if let Some(pos) = active_pointers.iter().position(|(id, _, _)| *id == t.pointer_id) {
+                                active_pointers[pos] = (t.pointer_id, x, y);
+                                pos
+                            } else {
+                                active_pointers.push((t.pointer_id, x, y));
+                                active_pointers.len() - 1
+                            };
+                            let ev = encode_touch_input_event(ts_us, &active_pointers, idx as u32, TouchPhase::Down);
+                            write_message(
+                                &mut stream,
+                                &AapMessage {
+                                    channel: CH_INPUT,
+                                    encrypted: true,
+                                    control: false,
+                                    payload: with_msg_id(INPUT_EVENT_INDICATION, &ev),
+                                },
+                                |b| tls.encrypt(b),
+                            )
+                            .await?;
+                        }
+                        TouchPhase::Move => {
+                            let Some(pos) = active_pointers.iter().position(|(id, _, _)| *id == t.pointer_id) else {
+                                continue;
+                            };
+                            let (x, y) = map_touch_coords(t, sd_spec.touch_width, sd_spec.touch_height);
+                            active_pointers[pos] = (t.pointer_id, x, y);
+                            let ev = encode_touch_input_event(ts_us, &active_pointers, pos as u32, TouchPhase::Move);
+                            write_message(
+                                &mut stream,
+                                &AapMessage {
+                                    channel: CH_INPUT,
+                                    encrypted: true,
+                                    control: false,
+                                    payload: with_msg_id(INPUT_EVENT_INDICATION, &ev),
+                                },
+                                |b| tls.encrypt(b),
+                            )
+                            .await?;
+                        }
+                        TouchPhase::Up => {
+                            let Some(pos) = active_pointers.iter().position(|(id, _, _)| *id == t.pointer_id) else {
+                                continue;
+                            };
+                            let (x, y) = map_touch_coords(t, sd_spec.touch_width, sd_spec.touch_height);
+                            active_pointers[pos] = (t.pointer_id, x, y);
+                            let ev = encode_touch_input_event(ts_us, &active_pointers, pos as u32, TouchPhase::Up);
+                            active_pointers.remove(pos);
+                            write_message(
+                                &mut stream,
+                                &AapMessage {
+                                    channel: CH_INPUT,
+                                    encrypted: true,
+                                    control: false,
+                                    payload: with_msg_id(INPUT_EVENT_INDICATION, &ev),
+                                },
+                                |b| tls.encrypt(b),
+                            )
+                            .await?;
+                        }
+                        TouchPhase::Cancel => {
+                            // Drag off-screen before releasing so Android cancels any in-progress tap
+                            // without clicking an underlying UI button (AAP proto2 lacks ACTION_CANCEL=3).
+                            let Some(pos) = active_pointers.iter().position(|(id, _, _)| *id == t.pointer_id) else {
+                                continue;
+                            };
+                            active_pointers[pos] = (
+                                t.pointer_id,
+                                sd_spec.touch_width + 64,
+                                sd_spec.touch_height + 64,
+                            );
+                            let drag_ev = encode_touch_input_event(ts_us, &active_pointers, pos as u32, TouchPhase::Move);
+                            write_message(
+                                &mut stream,
+                                &AapMessage {
+                                    channel: CH_INPUT,
+                                    encrypted: true,
+                                    control: false,
+                                    payload: with_msg_id(INPUT_EVENT_INDICATION, &drag_ev),
+                                },
+                                |b| tls.encrypt(b),
+                            )
+                            .await?;
+                            let rel_ev = encode_touch_input_event(ts_us.saturating_add(1), &active_pointers, pos as u32, TouchPhase::Up);
+                            active_pointers.remove(pos);
+                            write_message(
+                                &mut stream,
+                                &AapMessage {
+                                    channel: CH_INPUT,
+                                    encrypted: true,
+                                    control: false,
+                                    payload: with_msg_id(INPUT_EVENT_INDICATION, &rel_ev),
+                                },
+                                |b| tls.encrypt(b),
+                            )
+                            .await?;
+                        }
                     }
-                    write_message(
-                        &mut stream,
-                        &AapMessage {
-                            channel: CH_INPUT,
-                            encrypted: true,
-                            control: false,
-                            payload: with_msg_id(INPUT_EVENT_INDICATION, &ev),
-                        },
-                        |b| tls.encrypt(b),
-                    )
-                    .await?;
                 }
                 AndroidAutoCommand::Key(k) => {
                     if let Some((code, long_press)) = semantic_key_to_aa_keycode(k) {
@@ -1315,5 +1392,77 @@ ErdOClrFpGFzUmZSPbJFG0qviHhopdyRig2QgJlEwfgw7HVrn0/n+zzk3VVkl580\n\
         assert!(sink.video_frames.lock().unwrap()[0].key_frame);
         assert_eq!(sink.audio_frames.lock().unwrap().len(), 1);
         assert_eq!(sink.audio_frames.lock().unwrap()[0].role, AudioChannelRole::Media);
+    }
+
+    #[test]
+    fn mtls_accepts_real_google_x509_v1_server_certificate() {
+        use crate::tls::DEFAULT_CLIENT_KEY_PEM;
+        use rustls::pki_types::PrivatePkcs1KeyDer;
+        use rustls::server::{ClientHello, ResolvesServerCert};
+        use rustls::sign::CertifiedKey;
+
+        #[derive(Debug)]
+        struct FixedV1ServerCert(Arc<CertifiedKey>);
+        impl ResolvesServerCert for FixedV1ServerCert {
+            fn resolve(&self, _: ClientHello<'_>) -> Option<Arc<CertifiedKey>> {
+                Some(self.0.clone())
+            }
+        }
+
+        #[allow(deprecated)]
+        let provider = Arc::new(default_provider());
+        // Use the canonical Google Automotive Link X.509 v1 cert (with `-0700` UTCTime) as the server cert!
+        let v1_cert = CertificateDer::from(decode_pem_block(DEFAULT_CLIENT_CERT_PEM, "CERTIFICATE").unwrap());
+        let v1_key = PrivateKeyDer::Pkcs1(PrivatePkcs1KeyDer::from(
+            decode_pem_block(DEFAULT_CLIENT_KEY_PEM, "RSA PRIVATE KEY").unwrap(),
+        ));
+        let signing_key = provider.key_provider.load_private_key(v1_key).unwrap();
+        let server_ck = Arc::new(CertifiedKey::new(vec![v1_cert.clone()], signing_key));
+        let saw_client_cert = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let verifier = Arc::new(RequireClientCert {
+            expected_der: v1_cert.as_ref().to_vec(),
+            saw_expected: saw_client_cert.clone(),
+            schemes: provider.signature_verification_algorithms.supported_schemes(),
+        });
+        let srv_cfg = ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS12])
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_cert_resolver(Arc::new(FixedV1ServerCert(server_ck)));
+        let mut srv = MockPhoneTls {
+            conn: ServerConnection::new(Arc::new(srv_cfg)).unwrap(),
+            saw_client_cert: saw_client_cert.clone(),
+        };
+        let mut cli = AaTls::new_default().unwrap();
+        let mut to_srv = cli.start_handshake().unwrap();
+        for _ in 0..8 {
+            let to_cli = srv.feed(&to_srv);
+            let (next, done) = cli.feed_handshake(&to_cli).unwrap();
+            if done {
+                if !next.is_empty() {
+                    let _ = srv.feed(&next);
+                }
+                break;
+            }
+            to_srv = next;
+        }
+        assert!(!cli.is_handshaking(), "TLS 1.2 handshake with X.509 v1 GAL server cert must complete");
+        assert!(saw_client_cert.load(std::sync::atomic::Ordering::Acquire));
+    }
+
+    #[test]
+    fn proto_enums_match_official_aap_spec() {
+        // GearEnum: Neutral=0, Drive=100, Park=101, Reverse=102
+        assert_eq!(encode_gear_event(VehicleGear::Drive).last(), Some(&100));
+        assert_eq!(encode_gear_event(VehicleGear::Park).last(), Some(&101));
+        assert_eq!(encode_gear_event(VehicleGear::Reverse).last(), Some(&102));
+        // DrivingStatus must NOT set NO_VOICE_INPUT (0x04)
+        let ds = encode_driving_status_event(true);
+        assert_eq!(*ds.last().unwrap() & 0x04, 0);
+        // Multi-touch POINTER_DOWN(5) and POINTER_UP(6)
+        let pdown = encode_touch_input_event(1, &[(0, 100, 100), (1, 200, 200)], 1, TouchPhase::Down);
+        assert_eq!(pdown.last(), Some(&5));
+        let pup = encode_touch_input_event(2, &[(0, 100, 100), (1, 200, 200)], 1, TouchPhase::Up);
+        assert_eq!(pup.last(), Some(&6));
     }
 }

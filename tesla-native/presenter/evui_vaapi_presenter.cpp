@@ -13,6 +13,7 @@
 #include <X11/extensions/shape.h>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <csignal>
@@ -137,10 +138,12 @@ public:
     explicit DaemonLink(const char* path) : path_(path) {}
     ~DaemonLink() { close(); }
 
-    int fd() const { return fd_; }
-    bool connected() const { return fd_ >= 0; }
+    int fd() const { return fd_.load(std::memory_order_acquire); }
+    bool connected() const { return fd_.load(std::memory_order_acquire) >= 0 && !broken_.load(std::memory_order_acquire); }
+    bool broken() const { return broken_.load(std::memory_order_acquire); }
 
     bool try_connect() {
+        close();
         int fd = ::socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (fd < 0) return false;
         sockaddr_un addr{};
@@ -150,34 +153,77 @@ public:
             ::close(fd);
             return false;
         }
-        fd_ = fd;
+        timeval snd_tv{0, 200000}; // Bound blocking send so a stalled daemon cannot deadlock shutdown.
+        ::setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
+        {
+            std::lock_guard<std::mutex> lock(send_mu_);
+            fd_.store(fd, std::memory_order_release);
+            broken_.store(false, std::memory_order_release);
+        }
         in_.clear();
         consumed_ = 0;
-        return send(kMsgHello, {kRolePresenter});
+        if (!send(kMsgHello, {kRolePresenter})) {
+            close();
+            return false;
+        }
+        return true;
     }
 
+    /// Thread-safe shutdown without closing the fd (unblocks any in-flight send/recv before main thread `close()`).
+    void shutdown_socket() {
+        broken_.store(true, std::memory_order_release);
+        const int cur = fd_.load(std::memory_order_acquire);
+        if (cur >= 0) ::shutdown(cur, SHUT_RDWR);
+    }
+
+    /// Exclusively called on the main thread (and destructor after worker threads stopped).
     void close() {
-        std::lock_guard<std::mutex> lock(send_mu_);
-        if (fd_ >= 0) ::close(fd_);
-        fd_ = -1;
+        int old_fd = -1;
+        {
+            std::lock_guard<std::mutex> lock(send_mu_);
+            old_fd = fd_.exchange(-1, std::memory_order_acq_rel);
+            broken_.store(false, std::memory_order_release);
+        }
+        if (old_fd >= 0) ::close(old_fd);
     }
 
-    bool send(uint8_t kind, const std::vector<uint8_t>& body) {
+    /// Thread-safe send. Worker threads (e.g. `TeslaMicCapture`) pass `nonblocking = true` so a slow
+    /// socket never blocks the main loop, and errors only mark `broken_` + `shutdown()` (never `::close()`
+    /// cross-thread, avoiding FD reuse races with main-thread `poll()`/`recv()`/`open()`).
+    bool send(uint8_t kind, const std::vector<uint8_t>& body, bool nonblocking = false) {
         std::lock_guard<std::mutex> lock(send_mu_);
-        if (fd_ < 0) return false;
+        const int cur = fd_.load(std::memory_order_acquire);
+        if (cur < 0 || broken_.load(std::memory_order_acquire)) return false;
         std::vector<uint8_t> pkt;
         pkt.reserve(kHeaderBytes + body.size());
         put_be32(pkt, kIpcMagic);
         pkt.insert(pkt.end(), {kind, 0, 0, 0});
         put_be32(pkt, uint32_t(body.size()));
         pkt.insert(pkt.end(), body.begin(), body.end());
+        const int flags = MSG_NOSIGNAL | (nonblocking ? MSG_DONTWAIT : 0);
         size_t off = 0;
         while (off < pkt.size()) {
-            ssize_t n = ::send(fd_, pkt.data() + off, pkt.size() - off, MSG_NOSIGNAL);
+            if (g_stop) {
+                broken_.store(true, std::memory_order_release);
+                ::shutdown(cur, SHUT_RDWR);
+                return false;
+            }
+            ssize_t n = ::send(cur, pkt.data() + off, pkt.size() - off, flags);
             if (n < 0 && errno == EINTR) continue;
+            if (n < 0 && nonblocking && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+                // Drop a whole mic frame rather than corrupting framing or stalling the main loop.
+                if (off == 0) return false;
+                // Partial frame already on wire: wait briefly with bounded poll so shutdown never deadlocks.
+                pollfd pfd{cur, POLLOUT, 0};
+                const int prc = ::poll(&pfd, 1, 50);
+                if (prc > 0 && (pfd.revents & POLLOUT)) {
+                    n = ::send(cur, pkt.data() + off, pkt.size() - off, MSG_NOSIGNAL | MSG_DONTWAIT);
+                    if (n < 0 && errno == EINTR) continue;
+                }
+            }
             if (n <= 0) {
-                ::close(fd_);
-                fd_ = -1;
+                broken_.store(true, std::memory_order_release);
+                ::shutdown(cur, SHUT_RDWR);
                 return false;
             }
             off += size_t(n);
@@ -187,6 +233,8 @@ public:
 
     /// Reads what is available. Returns false when the daemon went away.
     bool fill() {
+        const int cur = fd_.load(std::memory_order_acquire);
+        if (cur < 0 || broken_.load(std::memory_order_acquire)) return false;
         if (consumed_ > 0) {
             in_.erase(in_.begin(), in_.begin() + ptrdiff_t(consumed_));
             consumed_ = 0;
@@ -194,7 +242,7 @@ public:
         for (;;) {
             const size_t old = in_.size();
             in_.resize(old + kReadChunk);
-            ssize_t n = ::recv(fd_, in_.data() + old, kReadChunk, MSG_DONTWAIT);
+            ssize_t n = ::recv(cur, in_.data() + old, kReadChunk, MSG_DONTWAIT);
             in_.resize(old + size_t(std::max<ssize_t>(n, 0)));
             if (n > 0) {
                 if (in_.size() > kMaxPayload) return true; // Process first, read on in the next round.
@@ -213,7 +261,7 @@ public:
         len = read_be32(p + 8);
         if (read_be32(p) != kIpcMagic || len > kMaxPayload) {
             log_presenter_error("[evui-presenter] corrupt IPC stream; reconnecting\n");
-            close();
+            shutdown_socket();
             return nullptr;
         }
         if (have < kHeaderBytes + len) return nullptr;
@@ -239,7 +287,8 @@ public:
 private:
     static constexpr size_t kReadChunk = 256 * 1024;
     const char* path_;
-    int fd_ = -1;
+    std::atomic<int> fd_{-1};
+    std::atomic<bool> broken_{false};
     std::vector<uint8_t> in_;
     size_t consumed_ = 0;
     std::mutex send_mu_;
@@ -362,8 +411,24 @@ public:
         XFreeGC(dpy_, gc_);
     }
 
+    /// Releases cached frames and resets transient presentation state across codec/session changes or disconnects.
+    void clear(bool free_ctx = false) {
+        if (free_ctx) avcodec_free_context(&ctx_);
+        av_frame_unref(last_);
+        av_frame_unref(copy_);
+        stay_until_ = 0;
+        bars_valid_ = false;
+        local_placement_ = {};
+        placement_ = {};
+        upright_ = false;
+        column_ = 0;
+        look_again_ = false;
+        still_ = false;
+    }
+
     /// `may_pad`: the phone fits its own upright screen into this format and leaves the rest black.
     bool configure(bool hevc, int width, int height, bool may_pad) {
+        const bool codec_changed = !ctx_ || (ctx_->codec_id != (hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264));
         may_pad_ = may_pad;
         follows_window_ = !may_pad; // The phone's own screen has the shape it has.
         upright_ = upright_ && may_pad; // Until the first look.
@@ -373,9 +438,17 @@ public:
         column_ = 0;
         next_look_ = 0;
         look_again_ = false;
+        if (codec_changed || last_->width != width || last_->height != height) {
+            clear();
+        } else {
+            bars_valid_ = false;
+        }
         avcodec_free_context(&ctx_);
         const AVCodec* codec = avcodec_find_decoder(hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
-        if (!codec || !(ctx_ = avcodec_alloc_context3(codec))) return false;
+        if (!codec || !(ctx_ = avcodec_alloc_context3(codec))) {
+            clear();
+            return false;
+        }
         ctx_->width = width;
         ctx_->height = height;
         ctx_->flags |= AV_CODEC_FLAG_LOW_DELAY;
@@ -392,6 +465,7 @@ public:
         }
         if (avcodec_open2(ctx_, codec, nullptr) < 0) {
             avcodec_free_context(&ctx_);
+            clear();
             return false;
         }
         return true;
@@ -465,6 +539,7 @@ private:
     bool present(const evui::tesla::Area& target) {
         using namespace evui::tesla;
         const int win_w = target.width, win_h = target.height;
+        if (win_w <= 0 || win_h <= 0 || last_->width <= 0 || last_->height <= 0) return false;
         local_placement_ = place_picture(last_->width, last_->height, win_w, win_h, upright_ ? column_ : 0);
         const bool drawn_for_this = local_placement_.to == Area{0, 0, win_w, win_h} || before_picture_ != std::pair{last_->width, last_->height};
         if (!drawn_for_this && stayed_too_long()) follows_window_ = false; // It has a size set on it. No waiting next time.
@@ -475,6 +550,7 @@ private:
         placement_.to.x += target.x;
         placement_.to.y += target.y;
         const Area &from = placement_.from, &to = placement_.to;
+        if (to.width <= 0 || to.height <= 0 || from.width <= 0 || from.height <= 0) return false;
         const unsigned long bar_color = stays ? backdrop_ : BlackPixel(dpy_, DefaultScreen(dpy_));
         const bool need_bars = (to.height < win_h) || (to.width < win_w);
         const bool bars_changed = !bars_valid_ || !(bars_target_ == target) || !(bars_to_ == to) || bars_color_ != bar_color;
@@ -597,6 +673,7 @@ private:
         const bool pairs = pic.format == AV_PIX_FMT_NV12; // U and V side by side.
         if (!pairs && pic.format != AV_PIX_FMT_YUV420P && pic.format != AV_PIX_FMT_YUVJ420P) return false;
         const int win_w = to.width, win_h = to.height;
+        if (win_w <= 0 || win_h <= 0 || from.width <= 0 || from.height <= 0) return false;
         rgb_.resize(size_t(win_w) * size_t(win_h));
         const bool hd = is_bt709();
         const bool full = last_->color_range == AVCOL_RANGE_JPEG;
@@ -813,6 +890,7 @@ public:
                         const double sx = scale(s.raw_x, min_x_, max_x_, screen_w_);
                         const double sy = scale(s.raw_y, min_y_, max_y_, screen_h_);
                         s.was_down = false;
+                        s.pending_move = false;
                         on_event(kUp, idx, sx, sy);
                     }
                 }
@@ -862,6 +940,7 @@ public:
                             s.was_down = false;
                             s.tracking_id = -1;
                             s.dirty = false;
+                            s.pending_move = false;
                             on_event(kUp, idx, sx, sy);
                         }
                     }
@@ -878,8 +957,12 @@ public:
                             s.pending_move = false;
                             on_event(kDown, idx, sx, sy);
                         } else if (s.was_down && !down) {
+                            // Flush any coalesced movement before lifting so fast swipes preserve displacement.
+                            if (s.pending_move) {
+                                s.pending_move = false;
+                                on_event(kMove, idx, s.move_x, s.move_y);
+                            }
                             s.was_down = false;
-                            s.pending_move = false;
                             on_event(kUp, idx, sx, sy);
                         } else if (s.was_down && down) {
                             // Coalesce burst kMove reports within the same evdev drain batch.
@@ -947,7 +1030,7 @@ public:
               body.push_back(uint8_t(opus ? 1 : 0));
               body.push_back(0);
               body.insert(body.end(), data, data + len);
-              link_.send(kMsgMicFrame, body);
+              link_.send(kMsgMicFrame, body, /*nonblocking=*/true);
           }) {
         full_.attach(dpy_, win_);
         XSetWindowAttributes attrs{};
@@ -967,6 +1050,7 @@ public:
     }
 
     ~Presenter() {
+        link_.shutdown_socket();
         mic_.stop();
         audio_.stop_all();
         XDestroyWindow(dpy_, win_);
@@ -975,10 +1059,16 @@ public:
     void run() {
         int64_t next_attempt = 0;
         while (!g_stop) {
+            if (link_.broken()) {
+                mic_.stop();
+                audio_.stop_all();
+                decoder_.clear(/*free_ctx=*/true);
+                link_.close();
+            }
             if (!link_.connected() && monotonic_ms() >= next_attempt) {
                 next_attempt = monotonic_ms() + 500;
                 if (link_.try_connect()) {
-                    send_window_size();
+                    if (!tab_) send_window_size();
                     told_upright_ = false;
                     follow_picture();
                 }
@@ -996,7 +1086,7 @@ public:
             evdev_touch_.drain([this](uint8_t phase, int slot, double sx, double sy) {
                 on_evdev_touch(phase, slot, sx, sy);
             });
-            if (!full_.visible() && (decoder_.wants_another_look() || decoder_.stayed_too_long())) redraw();
+            if (!tab_ && !full_.visible() && (decoder_.wants_another_look() || decoder_.stayed_too_long())) redraw();
             XFlush(dpy_);
             pollfd fds[3] = {
                 {ConnectionNumber(dpy_), POLLIN, 0},
@@ -1016,8 +1106,12 @@ public:
             }
             if (::poll(fds, nfds, 250) < 0 && errno != EINTR) return;
             if (fds[0].revents & (POLLHUP | POLLERR)) return; // The X server is gone.
+            // Process X11 events (especially VisibilityNotify / ConfigureNotify) BEFORE draining evdev
+            // so the first tap after a popup or QtCar raise sees up-to-date occlusion state.
+            if (fds[0].revents & POLLIN) handle_x_events();
             if (link_idx >= 0 && (fds[link_idx].revents & (POLLIN | POLLHUP | POLLERR))) handle_daemon();
             if (evdev_idx >= 0 && (fds[evdev_idx].revents & (POLLIN | POLLHUP | POLLERR))) {
+                handle_x_events();
                 evdev_touch_.drain([this](uint8_t phase, int slot, double sx, double sy) {
                     on_evdev_touch(phase, slot, sx, sy);
                 });
@@ -1156,7 +1250,7 @@ private:
                         const bool colour = decoder_.set_backdrop(unsigned(body[1]) << 16 | unsigned(body[2]) << 8 | body[3]);
                         const bool stands = decoder_.set_still(flags & kStill); // The note that says so comes right after this.
                         on_layout(body[0], flags, 0, 0, read_be16(body + 4));
-                        if ((colour || stands) && !full_.visible()) redraw();
+                        if ((colour || stands) && !tab_ && !full_.visible()) redraw();
                     } else if (len == 1) on_layout(body[0], flags, 0, 0, 0);
                     else if (len == 7) on_layout(body[0], flags, read_be16(body + 1), read_be16(body + 3), read_be16(body + 5));
                     break;
@@ -1164,9 +1258,10 @@ private:
                     break;
             }
         }
-        if (!alive) {
+        if (!alive || !link_.connected()) {
             mic_.stop();
             audio_.stop_all();
+            decoder_.clear(/*free_ctx=*/true);
             link_.close();
         }
     }
@@ -1175,7 +1270,7 @@ private:
     bool on_video(const uint8_t* data, size_t len) {
         // Decode even under the UI, so the picture is ready the moment the UI goes away.
         // With a newer one waiting, showing this one would only put the screen further behind the finger.
-        const bool show = !full_.visible() && !link_.has_newer_frame();
+        const bool show = !tab_ && !full_.visible() && !link_.has_newer_frame();
         const auto result = decoder_.decode(data, len, video_rect_, show);
         follow_picture();
         if (result == VideoDecoder::Result::kShown) {
@@ -1202,7 +1297,7 @@ private:
                 if (was_visible && shown_ && !tab_ && !no_raise_) {
                     raise_below_evuios_overlays();
                 }
-                redraw();
+                if (!tab_) redraw();
             }
             // The tab is one single button; it may change its looks under the finger.
             if (press_.on == kSurfaceFull && !tab_) press_.active = false;
@@ -1235,12 +1330,14 @@ private:
             if (resized) place_children(); // The grip makes room.
             if (!keyboard_.visible()) {
                 XUnmapWindow(dpy_, keyboard_win_);
+                if (slim_) shape_window();
                 return;
             }
             if (resized) {
                 place_keyboard();
                 keyboard_.apply_shape();
             }
+            if (slim_) shape_window();
             XMapWindow(dpy_, keyboard_win_);
             keyboard_.draw();
         }
@@ -1365,6 +1462,7 @@ private:
             XShapeCombineRectangles(dpy_, win_, ShapeBounding, 0, 0, &r, 1, ShapeSet, Unsorted);
             if (overlay_.visible()) XShapeCombineShape(dpy_, win_, ShapeBounding, overlay_at_.x, overlay_at_.y, overlay_win_, ShapeBounding, ShapeUnion);
             if (edge_.visible()) XShapeCombineShape(dpy_, win_, ShapeBounding, edge_at_.x, edge_at_.y, edge_win_, ShapeBounding, ShapeUnion);
+            if (keyboard_.visible()) XShapeCombineShape(dpy_, win_, ShapeBounding, keyboard_at_.x, keyboard_at_.y, keyboard_win_, ShapeBounding, ShapeUnion);
             shaped_ = true;
             return;
         }
@@ -1460,13 +1558,18 @@ private:
         shown_ = wanted;
         if (wanted) {
             XMapWindow(dpy_, win_);
-            raise_below_evuios_overlays();
+            if (!no_raise_) {
+                raise_below_evuios_overlays();
+            }
         } else {
             evdev_owned_.fill(false);
             evdev_on_keyboard_.fill(false);
             on_phone_.fill(false);
+            ui_touch_slot_ = -1;
             press_.active = false;
             video_pressed_ = false;
+            covered_ = false;
+            fully_obscured_ = false;
             XUnmapWindow(dpy_, win_);
         }
     }
@@ -1497,6 +1600,12 @@ private:
                 break;
             default: show(false); return;
         }
+        const bool was_tab = tab_;
+        const bool next_tab = (mode == kTab);
+        // Mark `tab_` BEFORE resizing so collapsing into an 88x128 tab never redraws video or reports
+        // tab dimensions as the projection viewport size.
+        tab_ = next_tab;
+
         const Area next_video = next_cluster
             ? (next_rhd ? Area{0, 0, std::max(1, r.width - kSideClusterWidth), r.height}
                         : Area{kSideClusterWidth, 0, std::max(1, r.width - kSideClusterWidth), r.height})
@@ -1514,21 +1623,23 @@ private:
         }
         // Not left to ConfigureNotify: what floats over the picture is placed relative to this size.
         const bool size_changed = (r.width != rect_.width || r.height != rect_.height);
-        resized(r.width, r.height, old_video_w);
-        if (cluster_changed && !size_changed) {
-            if (!full_.visible()) decoder_.window_changed(old_video_w);
+        resized(r.width, r.height, old_video_w, was_tab);
+        if (!tab_ && cluster_changed && !size_changed) {
+            if (!was_tab && !full_.visible()) decoder_.window_changed(old_video_w);
             send_window_size();
             if (!full_.visible()) redraw();
-            else full_.draw(tab_ ? 0 : video_rect_.x, tab_ ? 0 : video_rect_.y);
-            place_children();
+            else full_.draw(video_rect_.x, video_rect_.y);
             if (keyboard_.visible()) place_keyboard();
+            place_children();
+        } else if (!tab_ && was_tab && !size_changed) {
+            send_window_size();
+            if (!full_.visible()) redraw();
+            else full_.draw(video_rect_.x, video_rect_.y);
         } else if (moved) {
+            if (keyboard_.visible()) place_keyboard();
             place_children();
         }
-        const bool was_tab = tab_;
-        const bool next_tab = (mode == kTab);
-        if (tab_ != next_tab) {
-            tab_ = next_tab;
+        if (was_tab != next_tab) {
             shape_window();
         }
         const bool was_shown = shown_;
@@ -1540,10 +1651,10 @@ private:
         }
     }
 
-    void resized(int w, int h, int prev_video_w = -1) {
+    void resized(int w, int h, int prev_video_w = -1, bool from_tab = false) {
         if (w == rect_.width && h == rect_.height) return;
         const int old_video_w = prev_video_w > 0 ? prev_video_w : video_rect_.width;
-        if (!full_.visible()) decoder_.window_changed(old_video_w);
+        if (!tab_ && !from_tab && !full_.visible()) decoder_.window_changed(old_video_w);
         rect_.width = std::max(w, 1);
         rect_.height = std::max(h, 1);
         if (side_cluster_) {
@@ -1553,10 +1664,12 @@ private:
         } else {
             video_rect_ = {0, 0, rect_.width, rect_.height};
         }
-        send_window_size();
-        if (!full_.visible()) redraw();
-        place_children();
+        if (!tab_) {
+            send_window_size();
+            if (!full_.visible()) redraw();
+        }
         if (keyboard_.visible()) place_keyboard();
+        place_children();
     }
 
     void handle_x_events() {
@@ -1572,13 +1685,16 @@ private:
             }
             switch (ev.type) {
                 case VisibilityNotify:
-                    if (ev.xvisibility.window == win_) covered_ = ev.xvisibility.state != VisibilityUnobscured;
+                    if (ev.xvisibility.window == win_) {
+                        covered_ = ev.xvisibility.state != VisibilityUnobscured;
+                        fully_obscured_ = ev.xvisibility.state == VisibilityFullyObscured;
+                    }
                     break;
                 case Expose:
                     if (ev.xexpose.count != 0) break;
-                    if (ev.xexpose.window == win_ && !full_.visible()) redraw();
-                    else if (ev.xexpose.window == win_) full_.draw(tab_ ? 0 : video_rect_.x, tab_ ? 0 : video_rect_.y);
-                    else surface_of(ev.xexpose.window).draw();
+                    if (ev.xexpose.window == win_ && !tab_ && !full_.visible()) redraw();
+                    else if (ev.xexpose.window == win_ && full_.visible()) full_.draw(tab_ ? 0 : video_rect_.x, tab_ ? 0 : video_rect_.y);
+                    else if (ev.xexpose.window != win_) surface_of(ev.xexpose.window).draw();
                     break;
                 case ConfigureNotify:
                     if (ev.xconfigure.window == win_) resized(ev.xconfigure.width, ev.xconfigure.height);
@@ -1621,46 +1737,88 @@ private:
         if (phase == kUp) touch_.release(slot);
     }
 
-    bool point_in_evuios_quick_panel(double sx, double sy) {
+    /// Returns true when screen coordinate `(sx, sy)` is occluded by ANY viewable top-level X11 window
+    /// stacked strictly above `win_` (including QtCar, EvuiOS QuickPanel, HUDs, or other EvuiOS apps).
+    bool point_occluded_by_window_above(double sx, double sy) {
+        if (fully_obscured_) return true;
         if (!covered_) return false;
-        auto prev_handler = XSetErrorHandler([](Display*, XErrorEvent*) -> int { return 0; });
+        static thread_local bool s_x11_err = false;
+        s_x11_err = false;
+        auto prev_handler = XSetErrorHandler([](Display*, XErrorEvent*) -> int {
+            s_x11_err = true;
+            return 0;
+        });
         bool hit = false;
-        if (quick_panel_win_ != None) {
-            XWindowAttributes attr{};
-            if (XGetWindowAttributes(dpy_, quick_panel_win_, &attr)) {
-                if (attr.map_state == IsViewable &&
-                    sx >= attr.x && sx < attr.x + attr.width &&
-                    sy >= attr.y && sy < attr.y + attr.height) {
-                    hit = true;
+        Window root_ret = None, parent_ret = None;
+        Window* children = nullptr;
+        unsigned int nchildren = 0;
+        if (XQueryTree(dpy_, DefaultRootWindow(dpy_), &root_ret, &parent_ret, &children, &nchildren) && children) {
+            unsigned int start_idx = nchildren;
+            for (unsigned int i = 0; i < nchildren; ++i) {
+                if (children[i] == win_) {
+                    start_idx = i + 1;
+                    break;
                 }
-            } else {
-                quick_panel_win_ = None;
             }
-        }
-        if (!hit && quick_panel_win_ == None) {
-            Window root_ret = None, parent_ret = None;
-            Window* children = nullptr;
-            unsigned int nchildren = 0;
-            if (XQueryTree(dpy_, DefaultRootWindow(dpy_), &root_ret, &parent_ret, &children, &nchildren) && children) {
-                for (unsigned int i = 0; i < nchildren; ++i) {
-                    char* wm_name = nullptr;
-                    if (XFetchName(dpy_, children[i], &wm_name) && wm_name) {
-                        const bool is_qp = std::strcmp(wm_name, "EvuiOsQuickPanel") == 0;
-                        XFree(wm_name);
-                        if (is_qp) {
-                            quick_panel_win_ = children[i];
-                            XWindowAttributes attr{};
-                            if (XGetWindowAttributes(dpy_, quick_panel_win_, &attr) && attr.map_state == IsViewable &&
-                                sx >= attr.x && sx < attr.x + attr.width &&
-                                sy >= attr.y && sy < attr.y + attr.height) {
-                                hit = true;
-                            }
+            for (unsigned int i = start_idx; i < nchildren; ++i) {
+                const Window cand = children[i];
+                s_x11_err = false;
+                XWindowAttributes attr{};
+                if (!XGetWindowAttributes(dpy_, cand, &attr) || s_x11_err ||
+                    attr.map_state != IsViewable || attr.c_class == InputOnly) {
+                    continue;
+                }
+                if (sx < attr.x || sx >= attr.x + attr.width || sy < attr.y || sy >= attr.y + attr.height) {
+                    continue;
+                }
+                int nrects = -1, ordering = 0;
+                const double rx = sx - double(attr.x);
+                const double ry = sy - double(attr.y);
+                s_x11_err = false;
+                XRectangle* rects = XShapeGetRectangles(dpy_, cand, ShapeBounding, &nrects, &ordering);
+                if (s_x11_err) {
+                    if (rects) XFree(rects);
+                    continue; // Window vanished (BadWindow); do not swallow taps for closed popups.
+                }
+                bool in_bounds = false;
+                if (rects && nrects > 0) {
+                    for (int j = 0; j < nrects; ++j) {
+                        if (rx >= rects[j].x && rx < rects[j].x + rects[j].width &&
+                            ry >= rects[j].y && ry < rects[j].y + rects[j].height) {
+                            in_bounds = true;
                             break;
                         }
                     }
+                    XFree(rects);
+                } else {
+                    if (rects) XFree(rects);
+                    in_bounds = (nrects < 0); // nrects == 0 means empty shape; < 0 (no X error) means XShape unsupported.
                 }
-                XFree(children);
+                if (!in_bounds) continue;
+                int in_nrects = -1, in_ordering = 0;
+                s_x11_err = false;
+                XRectangle* in_rects = XShapeGetRectangles(dpy_, cand, ShapeInput, &in_nrects, &in_ordering);
+                if (s_x11_err) {
+                    if (in_rects) XFree(in_rects);
+                    continue;
+                }
+                if (in_rects && in_nrects > 0) {
+                    for (int j = 0; j < in_nrects; ++j) {
+                        if (rx >= in_rects[j].x && rx < in_rects[j].x + in_rects[j].width &&
+                            ry >= in_rects[j].y && ry < in_rects[j].y + in_rects[j].height) {
+                            hit = true;
+                            break;
+                        }
+                    }
+                    XFree(in_rects);
+                } else {
+                    if (in_rects) XFree(in_rects);
+                    // in_nrects == 0 means explicitly click-through transparent overlay (e.g. non-interactive HUD).
+                    if (in_nrects < 0) hit = true;
+                }
+                if (hit) break;
             }
+            XFree(children);
         }
         XSetErrorHandler(prev_handler);
         return hit;
@@ -1674,9 +1832,9 @@ private:
             return a.width > 0 && a.height > 0 && x >= a.x && x < a.x + a.width && y >= a.y && y < a.y + a.height;
         };
         if (phase == kDown) {
-            bool hit = shown_ && !(no_raise_ && covered_) && placed_x_ >= 0 &&
+            bool hit = shown_ && !fully_obscured_ && !(no_raise_ && covered_) && placed_x_ >= 0 &&
                        lx >= 0.0 && lx < double(rect_.width) && ly >= 0.0 && ly < double(rect_.height);
-            if (hit && point_in_evuios_quick_panel(sx, sy)) {
+            if (hit && point_occluded_by_window_above(sx, sy)) {
                 hit = false;
             }
             if (hit && slim_ && !full_.visible()) {
@@ -1700,18 +1858,22 @@ private:
         bool& on_phone = on_phone_[size_t(slot)];
         const auto [over, at] = floating_at(lx, ly);
         if (phase == kDown) {
-            on_phone = !full_.visible() && over == win_ && on_picture(lx, ly) && !press_.active &&
-                       !(slot == 0 && near_grip(lx, ly));
+            const bool near_edge_grip = (ui_touch_slot_ < 0 || ui_touch_slot_ == slot) && near_grip(lx, ly);
+            on_phone = !tab_ && !full_.visible() && over == win_ && on_picture(lx, ly) && !press_.active && !near_edge_grip;
+            if (!on_phone && ui_touch_slot_ < 0) {
+                ui_touch_slot_ = slot;
+            }
         }
         if (on_phone) {
             send_touch(phase, slot, lx, ly);
-        } else if (slot == 0) {
+        } else if (slot == ui_touch_slot_) {
             on_pointer(phase, over, int(lx) - at.x, int(ly) - at.y, int(sx), int(sy));
         }
         if (phase == kUp) {
             evdev_owned_[size_t(slot)] = false;
             evdev_on_keyboard_[size_t(slot)] = false;
             on_phone = false;
+            if (slot == ui_touch_slot_) ui_touch_slot_ = -1;
         }
     }
 
@@ -1817,7 +1979,6 @@ private:
     Window overlay_win_ = None;
     Window edge_win_ = None;
     Window keyboard_win_ = None;
-    Window quick_panel_win_ = None;
     VideoDecoder decoder_;
     evui::tesla::TeslaAudioEngine audio_;
     evui::tesla::TeslaMicCapture mic_;
@@ -1831,7 +1992,9 @@ private:
     bool video_pressed_ = false;
     bool shown_ = false;
     bool covered_ = false;
+    bool fully_obscured_ = false;
     bool no_raise_ = false;
+    int ui_touch_slot_ = -1;
     int64_t next_raise_ = 0;
     int64_t last_layout_ = 0;
     bool tab_ = false;

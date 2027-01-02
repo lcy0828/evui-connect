@@ -287,18 +287,20 @@ pub fn decode_md_peer_name(bytes: &[u8]) -> Option<String> {
 
 /// Encode `MSG_FEATURE_CONFIG_RESPONSE` (`0x00010052`, `CarlifeFeatureConfigList`) so Xiaomi CarWith
 /// and Baidu CarLife receive explicit HD/focus/audio capability flags instead of an empty payload.
-fn encode_feature_config_response() -> Bytes {
-    const ENTRIES: [(&str, u32); 4] = [
+///
+/// `AUDIO_TRANSMISSION_MODE`: `0` = CarLife independent TCP audio (`:9240`/`:9241`), `1` = keep audio on Bluetooth.
+fn encode_feature_config_response(cabin_audio: bool) -> Bytes {
+    let entries: [(&str, u32); 4] = [
         ("FOCUS_UI", 1),
         ("CONTENT_ENCRYPTION", 0),
-        ("AUDIO_TRANSMISSION_MODE", 0),
+        ("AUDIO_TRANSMISSION_MODE", if cabin_audio { 0 } else { 1 }),
         ("MEDIA_SAMPLE_RATE", 48_000),
     ];
     let mut list = BytesMut::with_capacity(128);
-    // field 1: int32 cnt = ENTRIES.len()
+    // field 1: int32 cnt = entries.len()
     put_pb_varint(&mut list, 1 << 3);
-    put_pb_varint(&mut list, ENTRIES.len() as u64);
-    for (key, val) in ENTRIES {
+    put_pb_varint(&mut list, entries.len() as u64);
+    for (key, val) in entries {
         let mut entry = BytesMut::with_capacity(32);
         put_pb_string(&mut entry, 1, key);
         put_pb_varint(&mut entry, 2 << 3);
@@ -318,12 +320,82 @@ fn encode_feature_config_response() -> Bytes {
 
 /// Generates automatic HU replies for wireless CarLife control packets (`MD_AUTHEN_RESPONSE`,
 /// `FEATURE_CONFIG_REQUEST`, `VIDEO_HEARTBEAT`).
-fn auto_command_reply(msg_type: u32) -> Option<Bytes> {
+fn auto_command_reply(msg_type: u32, cabin_audio: bool) -> Option<Bytes> {
     match msg_type {
         MSG_MD_AUTHEN_RESPONSE => Some(encode_varint_message(MSG_HU_AUTHEN_RESULT, &[1])),
-        MSG_FEATURE_CONFIG_REQUEST => Some(encode_feature_config_response()),
+        MSG_FEATURE_CONFIG_REQUEST => Some(encode_feature_config_response(cabin_audio)),
         MSG_VIDEO_HEARTBEAT => Some(encode_varint_message(MSG_VIDEO_HEARTBEAT, &[])),
         _ => None,
+    }
+}
+
+/// Stateful 2-finger touch translator for Baidu CarLife / Xiaomi CarWith `0x68001` (`CarlifeTouchAction`).
+///
+/// Tracks active pointers by `pointer_id` in insertion order so two-finger map pinch-to-zoom emits valid
+/// Android `MotionEvent` codes (`ACTION_POINTER_DOWN = 5 | (idx << 8)`, `ACTION_POINTER_UP = 6 | (idx << 8)`)
+/// and `TouchPhase::Cancel` emits `ACTION_CANCEL = 3` instead of clicking the phone UI with `ACTION_UP`.
+#[derive(Default)]
+struct CarLifeTouchTracker {
+    pointers: Vec<(u8, u32, u32)>,
+}
+
+impl CarLifeTouchTracker {
+    fn apply(&mut self, t: NormalizedTouch, fmt: CarLifeFormat) -> Option<(bool, Bytes)> {
+        let px = (t.x.clamp(0.0, 1.0) * (fmt.width.saturating_sub(1) as f32)).round() as u32;
+        let py = (t.y.clamp(0.0, 1.0) * (fmt.height.saturating_sub(1) as f32)).round() as u32;
+        match t.phase {
+            TouchPhase::Down => {
+                if let Some(pos) = self.pointers.iter().position(|(id, _, _)| *id == t.pointer_id) {
+                    self.pointers[pos] = (t.pointer_id, px, py);
+                    return Some((true, self.encode(2))); // Duplicate Down on active pointer -> ACTION_MOVE
+                }
+                if self.pointers.len() >= 2 {
+                    return None;
+                }
+                let pos = self.pointers.len();
+                self.pointers.push((t.pointer_id, px, py));
+                let action = if self.pointers.len() == 1 {
+                    0u32 // ACTION_DOWN
+                } else {
+                    5u32 | ((pos as u32) << 8) // ACTION_POINTER_DOWN
+                };
+                Some((false, self.encode(action)))
+            }
+            TouchPhase::Move => {
+                let pos = self.pointers.iter().position(|(id, _, _)| *id == t.pointer_id)?;
+                self.pointers[pos] = (t.pointer_id, px, py);
+                Some((true, self.encode(2))) // ACTION_MOVE
+            }
+            TouchPhase::Up => {
+                let pos = self.pointers.iter().position(|(id, _, _)| *id == t.pointer_id)?;
+                self.pointers[pos] = (t.pointer_id, px, py);
+                let action = if self.pointers.len() > 1 {
+                    6u32 | ((pos as u32) << 8) // ACTION_POINTER_UP
+                } else {
+                    1u32 // ACTION_UP
+                };
+                let pkt = self.encode(action);
+                self.pointers.remove(pos);
+                Some((false, pkt))
+            }
+            TouchPhase::Cancel => {
+                if self.pointers.is_empty() {
+                    return None;
+                }
+                let pkt = self.encode(3); // ACTION_CANCEL
+                self.pointers.clear();
+                Some((false, pkt))
+            }
+        }
+    }
+
+    fn encode(&self, action: u32) -> Bytes {
+        let p0 = self.pointers[0];
+        if let Some(p1) = self.pointers.get(1) {
+            encode_varint_message(MSG_TOUCH_ACTION, &[action, p0.1, p0.2, p1.1, p1.2])
+        } else {
+            encode_varint_message(MSG_TOUCH_ACTION, &[action, p0.1, p0.2])
+        }
     }
 }
 
@@ -429,6 +501,19 @@ where
     R: AsyncRead + Unpin,
     W: AsyncWrite + Unpin,
 {
+    negotiate_carlife_2_0_with_peer_audio(reader, writer, requested, true).await
+}
+
+pub async fn negotiate_carlife_2_0_with_peer_audio<R, W>(
+    reader: &mut R,
+    writer: &mut W,
+    requested: CarLifeFormat,
+    cabin_audio: bool,
+) -> Result<(CarLifeFormat, Option<String>), CarLifeError>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
     writer.write_all(&encode_varint_message(MSG_VERSION, &[2, 0])).await?;
     writer.flush().await?;
 
@@ -474,7 +559,7 @@ where
                 return Ok((CarLifeFormat { width, height, fps }, peer_name));
             }
             other => {
-                if let Some(reply) = auto_command_reply(other) {
+                if let Some(reply) = auto_command_reply(other, cabin_audio) {
                     writer.write_all(&reply).await?;
                     writer.flush().await?;
                 }
@@ -639,8 +724,20 @@ pub async fn run_wireless_carlife_session_with_cmd(
     phone_ip: IpAddr,
     requested: CarLifeFormat,
     sink: Arc<dyn ProjectionSink>,
+    input_rx: mpsc::Receiver<CarLifeInputCommand>,
+    preconnected_cmd: Option<TcpStream>,
+) -> Result<(), CarLifeError> {
+    run_wireless_carlife_session_with_options(phone_ip, requested, sink, input_rx, preconnected_cmd, true).await
+}
+
+/// Full wireless CarLife 2.0 session entry point with explicit `cabin_audio` audio-routing negotiation.
+pub async fn run_wireless_carlife_session_with_options(
+    phone_ip: IpAddr,
+    requested: CarLifeFormat,
+    sink: Arc<dyn ProjectionSink>,
     mut input_rx: mpsc::Receiver<CarLifeInputCommand>,
     preconnected_cmd: Option<TcpStream>,
+    cabin_audio: bool,
 ) -> Result<(), CarLifeError> {
     sink.on_lifecycle(ProtocolKind::CarLife, SessionLifecycle::Connecting);
     let deadline = Instant::now() + Duration::from_secs(10);
@@ -696,7 +793,7 @@ pub async fn run_wireless_carlife_session_with_cmd(
         async {
             match tokio::time::timeout(
                 Duration::from_secs(10),
-                negotiate_carlife_2_0_with_peer(&mut cmd_rd, &mut cmd_wr, requested),
+                negotiate_carlife_2_0_with_peer_audio(&mut cmd_rd, &mut cmd_wr, requested, cabin_audio),
             )
             .await
             {
@@ -730,10 +827,11 @@ pub async fn run_wireless_carlife_session_with_cmd(
 
     sink.on_lifecycle(ProtocolKind::CarLife, SessionLifecycle::Streaming);
 
-    let active_format = Arc::new(std::sync::Mutex::new(format));
+    let mut active_format = format;
     let mut annex_b = H264AnnexBInjector::new();
     let mut announced_format: Option<CarLifeFormat> = None;
     let mut sequence: u32 = 0;
+    let mut touch_tracker = CarLifeTouchTracker::default();
 
     // `read_exact` loses already-consumed bytes when a `select!` branch cancels it, which desynchronizes the
     // stream on the first touch that lands mid-frame. Keep `:7240` reader + auto-responder in its own task
@@ -741,6 +839,7 @@ pub async fn run_wireless_carlife_session_with_cmd(
     // are handled promptly while also accepting outbound viewport resize requests.
     let (cmd_end_tx, mut cmd_end_rx) = mpsc::channel::<CarLifeError>(1);
     let (cmd_out_tx, mut cmd_out_rx) = mpsc::channel::<Bytes>(16);
+    let (fmt_tx, mut fmt_rx) = mpsc::channel::<CarLifeFormat>(4);
     let cmd_end_wr = cmd_end_tx.clone();
     aux_tasks.spawn(async move {
         while let Some(pkt) = cmd_out_rx.recv().await {
@@ -756,7 +855,6 @@ pub async fn run_wireless_carlife_session_with_cmd(
         }
     });
     let sink_cmd = sink.clone();
-    let fmt_cmd = active_format.clone();
     let cmd_out_reply = cmd_out_tx.clone();
     let cmd_end_rd = cmd_end_tx.clone();
     aux_tasks.spawn(async move {
@@ -775,17 +873,11 @@ pub async fn run_wireless_carlife_session_with_cmd(
                         && height % 2 == 0
                         && (1..=240).contains(&fps)
                     {
-                        let next = CarLifeFormat { width, height, fps };
-                        let prev = *fmt_cmd.lock().unwrap();
-                        if next != prev {
-                            tracing::info!(prev = ?prev, next = ?next, "CarLife video format updated mid-session");
-                            *fmt_cmd.lock().unwrap() = next;
-                            let _ = cmd_out_reply.try_send(encode_varint_message(MSG_VIDEO_START, &[]));
-                        }
+                        let _ = fmt_tx.send(CarLifeFormat { width, height, fps }).await;
                     }
                 }
                 Ok((msg_type, _)) => {
-                    if let Some(reply) = auto_command_reply(msg_type)
+                    if let Some(reply) = auto_command_reply(msg_type, cabin_audio)
                         && cmd_out_reply.send(reply).await.is_err()
                     {
                         break;
@@ -847,6 +939,27 @@ pub async fn run_wireless_carlife_session_with_cmd(
     let res = loop {
         tokio::select! {
             Some(e) = cmd_end_rx.recv() => break Err(e),
+            Some(next_fmt) = fmt_rx.recv() => {
+                if next_fmt != active_format {
+                    tracing::info!(prev = ?active_format, next = ?next_fmt, "CarLife video format updated mid-session; resetting H.264 sync");
+                    active_format = next_fmt;
+                    // Reset H.264 parameter-set synchronization without blindly draining `video_rx`:
+                    // stale old-resolution P-frames are dropped automatically (`synchronized == false`),
+                    // already-queued new SPS/PPS+IDR frames are preserved, and `:8240` errors are never swallowed.
+                    annex_b = H264AnnexBInjector::new();
+                    announced_format = None;
+                    if cmd_out_tx
+                        .send(encode_varint_message(MSG_VIDEO_START, &[]))
+                        .await
+                        .is_err()
+                    {
+                        break Err(CarLifeError::Io(std::io::Error::new(
+                            std::io::ErrorKind::BrokenPipe,
+                            "CarLife command writer closed",
+                        )));
+                    }
+                }
+            }
             maybe_input = input_rx.recv() => {
                 let Some(ev) = maybe_input else { break Ok(()); };
                 match ev {
@@ -867,23 +980,15 @@ pub async fn run_wireless_carlife_session_with_cmd(
                         }
                     }
                     CarLifeInputCommand::NormalizedTouch(t) => {
-                        // CarLife touch action codes: ACTION_DOWN=0, ACTION_UP=1, ACTION_MOVE=2
-                        let action = match t.phase {
-                            TouchPhase::Down => 0,
-                            TouchPhase::Up | TouchPhase::Cancel => 1,
-                            TouchPhase::Move => 2,
-                        };
-                        let cur_fmt = *active_format.lock().unwrap();
-                        let px = (t.x.clamp(0.0, 1.0) * (cur_fmt.width.saturating_sub(1) as f32)).round() as u32;
-                        let py = (t.y.clamp(0.0, 1.0) * (cur_fmt.height.saturating_sub(1) as f32)).round() as u32;
-                        let pkt = encode_varint_message(MSG_TOUCH_ACTION, &[action, px, py]);
-                        if action == 2 {
-                            let _ = touch_tx.try_send((true, pkt));
-                        } else if touch_tx.send((false, pkt)).await.is_err() {
-                            break Err(CarLifeError::Io(std::io::Error::new(
-                                std::io::ErrorKind::BrokenPipe,
-                                "CarLife touch writer closed",
-                            )));
+                        if let Some((is_move, pkt)) = touch_tracker.apply(t, active_format) {
+                            if is_move {
+                                let _ = touch_tx.try_send((true, pkt));
+                            } else if touch_tx.send((false, pkt)).await.is_err() {
+                                break Err(CarLifeError::Io(std::io::Error::new(
+                                    std::io::ErrorKind::BrokenPipe,
+                                    "CarLife touch writer closed",
+                                )));
+                            }
                         }
                     }
                     CarLifeInputCommand::SetViewport { width, height } => {
@@ -912,23 +1017,28 @@ pub async fn run_wireless_carlife_session_with_cmd(
                     CarLifeInputCommand::Disconnect => break Ok(()),
                 }
             }
-            Some(video_res) = video_rx.recv() => {
+            video_res = video_rx.recv() => {
+                let Some(video_res) = video_res else {
+                    break Err(CarLifeError::Io(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "CarLife video channel closed",
+                    )));
+                };
                 let raw = match video_res {
                     Ok(Some(raw)) => raw,
                     Ok(None) => continue,
                     Err(e) => break Err(e),
                 };
                 if let Ok(Some((key_frame, payload))) = annex_b.process_access_unit(raw) {
-                    let cur_fmt = *active_format.lock().unwrap();
-                    if announced_format != Some(cur_fmt) {
-                        announced_format = Some(cur_fmt);
+                    if announced_format != Some(active_format) {
+                        announced_format = Some(active_format);
                         sink.on_video_config(VideoStreamConfig {
                             protocol: ProtocolKind::CarLife,
                             codec: VideoCodecKind::H264,
                             rfc6381_codec: annex_b.codec_string().unwrap_or("avc1.64002A").to_owned(),
-                            width: cur_fmt.width,
-                            height: cur_fmt.height,
-                            fps: cur_fmt.fps,
+                            width: active_format.width,
+                            height: active_format.height,
+                            fps: active_format.fps,
                             mirrored: false,
                         });
                     }
@@ -1113,5 +1223,45 @@ mod tests {
         let cfgs2 = sink2.configs.lock().unwrap();
         assert_eq!((cfgs2[0].role, cfgs2[0].sample_rate, cfgs2[0].channels), (AudioChannelRole::Media, 44_100, 2));
         assert_eq!(sink2.frames.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn carlife_touch_tracker_supports_two_finger_pinch_and_cancel() {
+        let mut tracker = CarLifeTouchTracker::default();
+        let fmt = CarLifeFormat { width: 1001, height: 1001, fps: 60 };
+        let t = |phase, pointer_id, x, y| NormalizedTouch { phase, pointer_id, x, y, timestamp_ms: 0 };
+
+        // Finger 0 down -> ACTION_DOWN (0)
+        let (is_mv, p0) = tracker.apply(t(TouchPhase::Down, 0, 0.2, 0.3), fmt).unwrap();
+        assert!(!is_mv);
+        assert_eq!(decode_first_three_varints(&p0[8..]).unwrap(), [0, 200, 300]);
+
+        // Finger 1 down -> ACTION_POINTER_DOWN (0x0105) with 5 fields (action, x0, y0, x1, y1)
+        let (_, p1) = tracker.apply(t(TouchPhase::Down, 1, 0.8, 0.7), fmt).unwrap();
+        assert_eq!(decode_first_three_varints(&p1[8..]).unwrap()[0], 5 | (1 << 8));
+
+        // Finger 0 up while finger 1 still down -> ACTION_POINTER_UP (0x0006)
+        let (_, p2) = tracker.apply(t(TouchPhase::Up, 0, 0.2, 0.3), fmt).unwrap();
+        assert_eq!(decode_first_three_varints(&p2[8..]).unwrap()[0], 6);
+
+        // Cancel remaining finger -> ACTION_CANCEL (3), NOT ACTION_UP (1)
+        let (_, p3) = tracker.apply(t(TouchPhase::Cancel, 1, 0.8, 0.7), fmt).unwrap();
+        assert_eq!(decode_first_three_varints(&p3[8..]).unwrap()[0], 3);
+        assert!(tracker.apply(t(TouchPhase::Cancel, 1, 0.8, 0.7), fmt).is_none());
+    }
+
+    #[test]
+    fn feature_config_respects_bluetooth_safe_audio_mode() {
+        let bt_pkt = encode_feature_config_response(false);
+        let tcp_pkt = encode_feature_config_response(true);
+        // Locate AUDIO_TRANSMISSION_MODE value byte right after the string + field tag 0x10
+        let find_mode = |pkt: &[u8]| -> u8 {
+            let needle = b"AUDIO_TRANSMISSION_MODE";
+            let pos = pkt.windows(needle.len()).position(|w| w == needle).unwrap() + needle.len();
+            assert_eq!(pkt[pos], 0x10);
+            pkt[pos + 1]
+        };
+        assert_eq!(find_mode(&bt_pkt), 1);
+        assert_eq!(find_mode(&tcp_pkt), 0);
     }
 }

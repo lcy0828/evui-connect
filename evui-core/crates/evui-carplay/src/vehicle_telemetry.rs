@@ -220,7 +220,9 @@ impl NowPlayingTracker {
                                 self.elapsed_ms = Some(u32::from_be_bytes([val[0], val[1], val[2], val[3]]));
                                 saw_any = true;
                             }
-                            6 => {
+                            7 => {
+                                // Apple iAP2 NowPlayingUpdates PlaybackAttributes param 7 = PlaybackAppName
+                                // (param 6 is PlaybackRepeatMode uint8 enum).
                                 self.app_name = parse_cstr_clean(val, 80);
                                 saw_any = true;
                             }
@@ -383,7 +385,7 @@ pub struct RouteGuidanceTracker {
     current_maneuver_index: Option<u16>,
     maneuver_count: Option<u16>,
     lane_index: Option<u16>,
-    lane_shown: bool,
+    lane_shown: Option<bool>,
     maneuvers: BTreeMap<u16, ManeuverEntry>,
     lanes: BTreeMap<u16, LaneGuidanceEntry>,
 }
@@ -482,6 +484,9 @@ impl RouteGuidanceTracker {
         let mut next_count: Option<u16> = None;
         let mut next_disp_text: Option<String> = None;
         let mut next_disp_unit: Option<u8> = None;
+        let mut next_maneuver_idx: Option<Option<u16>> = None;
+        let mut next_lane_index: Option<u16> = None;
+        let mut next_lane_shown: Option<bool> = None;
         let mut saw_non_component = false;
 
         for &(id, payload) in params {
@@ -526,8 +531,10 @@ impl RouteGuidanceTracker {
                     if payload.len() % 2 != 0 {
                         return None;
                     }
-                    self.current_maneuver_index = (payload.len() >= 2)
-                        .then(|| u16::from_be_bytes([payload[0], payload[1]]));
+                    next_maneuver_idx = Some(
+                        (payload.len() >= 2)
+                            .then(|| u16::from_be_bytes([payload[0], payload[1]])),
+                    );
                 }
                 14 => {
                     if payload.len() != 2 {
@@ -539,13 +546,13 @@ impl RouteGuidanceTracker {
                     if payload.len() != 2 {
                         return None;
                     }
-                    self.lane_index = Some(u16::from_be_bytes([payload[0], payload[1]]));
+                    next_lane_index = Some(u16::from_be_bytes([payload[0], payload[1]]));
                 }
                 18 => {
                     if payload.len() != 1 {
                         return None;
                     }
-                    self.lane_shown = payload[0] != 0;
+                    next_lane_shown = Some(payload[0] != 0);
                 }
                 19 => next_source = decode_cstr_param(payload, 48),
                 _ => {}
@@ -564,7 +571,7 @@ impl RouteGuidanceTracker {
             self.maneuvers.clear();
             self.lanes.clear();
             self.lane_index = None;
-            self.lane_shown = false;
+            self.lane_shown = None;
             if next_state == Some(RouteGuidanceState::Idle) {
                 self.current_maneuver_index = None;
                 self.current_road = None;
@@ -575,6 +582,25 @@ impl RouteGuidanceTracker {
                 self.destination = None;
                 self.source_app = None;
                 self.maneuver_count = None;
+            }
+        }
+        if let Some(m_idx) = next_maneuver_idx {
+            let changed = m_idx.is_some() && m_idx != self.current_maneuver_index;
+            self.current_maneuver_index = m_idx;
+            if changed && next_lane_shown.is_none() {
+                self.lane_shown = None;
+            }
+        }
+        if let Some(l_idx) = next_lane_index {
+            self.lane_index = Some(l_idx);
+            if next_lane_shown != Some(false) {
+                self.lane_shown = None;
+            }
+        }
+        if let Some(shown) = next_lane_shown {
+            self.lane_shown = Some(shown);
+            if !shown {
+                self.lane_index = None;
             }
         }
         if let Some(st) = next_state {
@@ -707,10 +733,9 @@ impl RouteGuidanceTracker {
             .and_then(|idx| self.maneuvers.get(&idx))
             .or_else(|| self.maneuvers.values().next());
         let lane_idx = self.lane_index.or_else(|| maneuver.and_then(|m| m.lane_index));
-        let lane_entry = if self.lane_shown || lane_idx.is_some() {
-            lane_idx.and_then(|idx| self.lanes.get(&idx))
-        } else {
-            None
+        let lane_entry = match self.lane_shown {
+            Some(false) => None,
+            Some(true) | None => lane_idx.and_then(|idx| self.lanes.get(&idx)),
         };
         let next_m = self.next_maneuver_m.or_else(|| maneuver.and_then(|m| m.leg_m));
         let next_disp = self
@@ -1266,6 +1291,8 @@ pub async fn run_iap2_projection_tunnel(
 
     let mut raw = [0u8; 4096];
     let mut iap_buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut csm_framer = crate::iap2::CsmFramer::default();
+    let mut last_rx_seq: Option<u8> = None;
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -1300,14 +1327,14 @@ pub async fn run_iap2_projection_tunnel(
                         .filter(|f| is_fresh_gps_fix(f, utc_ms))
                         .and_then(|f| apply_gps_mode(f, gps_mode))
                     {
-                        if loc_sub.gga && now >= next_gga && fix.utc_ms > last_gga_utc_ms
+                        if loc_sub.gga && now >= next_gga && fix.utc_ms != last_gga_utc_ms
                             && let Some(line) = format_gpgga_sentence(&fix)
                         {
                             nmea_batch.push_str(&line);
                             last_gga_utc_ms = fix.utc_ms;
                             next_gga = now + Duration::from_millis(u64::from(loc_sub.gga_interval_ms));
                         }
-                        if loc_sub.rmc && now >= next_rmc && fix.utc_ms > last_rmc_utc_ms
+                        if loc_sub.rmc && now >= next_rmc && fix.utc_ms != last_rmc_utc_ms
                             && let Some(line) = format_gprmc_sentence(&fix)
                         {
                             nmea_batch.push_str(&line);
@@ -1383,12 +1410,22 @@ pub async fn run_iap2_projection_tunnel(
                         break;
                     }
                     let frame: Vec<u8> = iap_buf.drain(..pkt_len).collect();
+                    // Verify iAP2 link header checksum (and payload checksum if payload is present).
+                    if frame[..9].iter().fold(0u8, |a, &b| a.wrapping_add(b)) != 0 {
+                        continue;
+                    }
+                    if frame.len() > 10 && frame[9..].iter().fold(0u8, |a, &b| a.wrapping_add(b)) != 0 {
+                        continue;
+                    }
                     let ctrl = frame[4];
                     let seq = frame[5];
+                    let session_id = frame[7];
                     rx_ack = seq;
 
                     if (ctrl & IAP2_CTRL_SYNC) != 0 {
                         synced = true;
+                        last_rx_seq = Some(seq);
+                        csm_framer = crate::iap2::CsmFramer::default();
                         let ack = encode_iap2_link_packet(IAP2_CTRL_ACK, tx_seq, rx_ack, 0, &[]);
                         if sock.write_all(&cipher.encrypt_bytes(&ack)).await.is_err() {
                             return;
@@ -1397,10 +1434,15 @@ pub async fn run_iap2_projection_tunnel(
                     }
 
                     if frame.len() > 10 {
-                        let payload = &frame[9..frame.len() - 1];
-                        if payload.len() >= 6 && payload[0] == 0x40 && payload[1] == 0x40 {
-                            let msg_id = u16::from_be_bytes([payload[4], payload[5]]);
-                            let body = &payload[6..];
+                        let is_dup = last_rx_seq == Some(seq);
+                        last_rx_seq = Some(seq);
+                        let mut sent_any_reply = false;
+                        if session_id == SESSION_CTRL && !is_dup {
+                            let payload = &frame[9..frame.len() - 1];
+                            csm_framer.feed(payload);
+                        }
+                        while let Some((msg_id, body_vec)) = csm_framer.next_message() {
+                            let body = body_vec.as_slice();
                             let mut reply_csm: Option<Vec<u8>> = None;
                             match msg_id {
                                 MSG_AUTH_CERT_REQUEST => {
@@ -1508,11 +1550,7 @@ pub async fn run_iap2_projection_tunnel(
                                 if sock.write_all(&cipher.encrypt_bytes(&pkt)).await.is_err() {
                                     return;
                                 }
-                            } else {
-                                let ack = encode_iap2_link_packet(IAP2_CTRL_ACK, tx_seq, rx_ack, 0, &[]);
-                                if sock.write_all(&cipher.encrypt_bytes(&ack)).await.is_err() {
-                                    return;
-                                }
+                                sent_any_reply = true;
                             }
                             if identified && authenticated && !calls_subscribed {
                                 // Request only status (2), direction (3), and opaque call UUID (4) — zero contact PII.
@@ -1527,6 +1565,7 @@ pub async fn run_iap2_projection_tunnel(
                                     return;
                                 }
                                 calls_subscribed = true;
+                                sent_any_reply = true;
                             }
                             if identified && authenticated && !guidance_subscribed {
                                 let mut p = Vec::new();
@@ -1541,16 +1580,17 @@ pub async fn run_iap2_projection_tunnel(
                                     return;
                                 }
                                 guidance_subscribed = true;
+                                sent_any_reply = true;
                             }
                             if identified && authenticated && !now_playing_subscribed {
                                 // Request MediaItemAttributes (group 0: title=1, duration=4, album=6, artist=12)
-                                // and PlaybackAttributes (group 1: status=0, elapsed=1, app_name=6).
+                                // and PlaybackAttributes (group 1: status=0, elapsed=1, app_name=7).
                                 let mut media = Vec::new();
                                 for id in [1u16, 4, 6, 12] {
                                     push_param(&mut media, id, &[]);
                                 }
                                 let mut playback = Vec::new();
-                                for id in [0u16, 1, 6] {
+                                for id in [0u16, 1, 7] {
                                     push_param(&mut playback, id, &[]);
                                 }
                                 let mut p = Vec::new();
@@ -1563,6 +1603,13 @@ pub async fn run_iap2_projection_tunnel(
                                     return;
                                 }
                                 now_playing_subscribed = true;
+                                sent_any_reply = true;
+                            }
+                        }
+                        if !sent_any_reply {
+                            let ack = encode_iap2_link_packet(IAP2_CTRL_ACK, tx_seq, rx_ack, 0, &[]);
+                            if sock.write_all(&cipher.encrypt_bytes(&ack)).await.is_err() {
+                                return;
                             }
                         }
                     }
@@ -1823,6 +1870,27 @@ mod tests {
         assert_eq!(snap.lanes[1].angles, vec![90]);
         assert_eq!(snap.lanes[1].status, 2);
 
+        // Explicitly cancelling lane display (param 18 = 0) must hide stale lane arrows immediately!
+        let mut hide_lanes = Vec::new();
+        push_param(&mut hide_lanes, 0, &ROUTE_GUIDANCE_COMPONENT_ID.to_be_bytes());
+        push_param(&mut hide_lanes, 18, &[0]);
+        let snap_no_lanes = tracker
+            .handle_message(MSG_ROUTE_GUIDANCE_UPDATE, &hide_lanes)
+            .flatten()
+            .expect("guidance stays active without lanes");
+        assert!(snap_no_lanes.lanes.is_empty());
+        assert_eq!(snap_no_lanes.lane_description, None);
+
+        // Sending a new explicit lane index (param 16) later on the same route must re-show lanes without requiring param 18=1.
+        let mut next_lanes = Vec::new();
+        push_param(&mut next_lanes, 0, &ROUTE_GUIDANCE_COMPONENT_ID.to_be_bytes());
+        push_param(&mut next_lanes, 16, &0u16.to_be_bytes());
+        let snap_resumed = tracker
+            .handle_message(MSG_ROUTE_GUIDANCE_UPDATE, &next_lanes)
+            .flatten()
+            .expect("lanes reappear on new explicit lane index");
+        assert_eq!(snap_resumed.lanes.len(), 2);
+
         // Foreign component ID must be rejected without corrupting state
         let mut foreign = Vec::new();
         push_param(&mut foreign, 0, &99u16.to_be_bytes());
@@ -1897,7 +1965,8 @@ mod tests {
         let mut pb = Vec::new();
         push_param(&mut pb, 0, &[1]); // Playing
         push_param(&mut pb, 1, &45_000u32.to_be_bytes());
-        push_param(&mut pb, 6, &cstr("QQ音乐"));
+        push_param(&mut pb, 6, &[2]); // RepeatMode (must NOT overwrite app_name!)
+        push_param(&mut pb, 7, &cstr("QQ音乐"));
         let mut msg = Vec::new();
         push_param(&mut msg, 0, &media);
         push_param(&mut msg, 1, &pb);

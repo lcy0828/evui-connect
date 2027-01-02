@@ -132,10 +132,11 @@ impl MfiAuthenticator for SoftwareP256Mfi {
     }
 }
 
-/// Extract the first P-256 uncompressed public key (65 bytes `04 || X || Y`) from a DER X.509 or PKCS#7 blob.
-/// Matches the ASN.1 SubjectPublicKeyInfo sequence containing OID `1.2.840.10045.3.1.7` (`prime256v1`).
-pub fn extract_p256_pubkey_from_cert(cert_der: &[u8]) -> Option<VerifyingKey> {
+/// Extract all P-256 uncompressed public keys (65 bytes `04 || X || Y`) from a DER X.509 or multi-cert PKCS#7 (`.p7b`) blob.
+/// Matches every ASN.1 SubjectPublicKeyInfo sequence containing OID `1.2.840.10045.3.1.7` (`prime256v1`).
+pub fn extract_p256_pubkeys_from_cert(cert_der: &[u8]) -> Vec<VerifyingKey> {
     const OID_PRIME256V1: [u8; 10] = [0x06, 0x08, 0x2A, 0x86, 0x48, 0xCE, 0x3D, 0x03, 0x01, 0x07];
+    let mut keys = Vec::new();
     let mut pos = 0;
     while pos + OID_PRIME256V1.len() + 70 <= cert_der.len() {
         let Some(rel) = cert_der[pos..].windows(OID_PRIME256V1.len()).position(|w| w == OID_PRIME256V1) else {
@@ -144,6 +145,7 @@ pub fn extract_p256_pubkey_from_cert(cert_der: &[u8]) -> Option<VerifyingKey> {
         let after_oid = pos + rel + OID_PRIME256V1.len();
         // BIT STRING header `03 42 00 04 <64 bytes>` follows immediately (or after AlgorithmIdentifier closing).
         let search_end = (after_oid + 8).min(cert_der.len());
+        let mut advanced = after_oid;
         for i in after_oid..search_end {
             if i + 68 <= cert_der.len()
                 && cert_der[i] == 0x03
@@ -152,29 +154,45 @@ pub fn extract_p256_pubkey_from_cert(cert_der: &[u8]) -> Option<VerifyingKey> {
                 && cert_der[i + 3] == 0x04
                 && let Ok(vk) = VerifyingKey::from_sec1_bytes(&cert_der[i + 3..i + 68])
             {
-                return Some(vk);
+                keys.push(vk);
+                advanced = i + 68;
+                break;
             }
         }
-        pos = after_oid;
+        pos = advanced;
     }
-    None
+    keys
 }
 
-/// Locally verify that an MFi authenticator holds the private key matching its leaf P-256 certificate.
+/// Extract the first P-256 uncompressed public key from a DER X.509 or PKCS#7 blob.
+pub fn extract_p256_pubkey_from_cert(cert_der: &[u8]) -> Option<VerifyingKey> {
+    extract_p256_pubkeys_from_cert(cert_der).into_iter().next()
+}
+
+/// Locally verify that an MFi authenticator holds the private key matching at least one P-256 certificate
+/// in its DER / PKCS#7 (`.p7b`) chain (real `.p7b` bundles frequently place CA certs before the leaf cert).
 pub fn verify_mfi_identity(auth: &dyn MfiAuthenticator) -> Result<(), MfiError> {
     let cert = auth.certificate_der()?;
     if cert.is_empty() || cert.len() > 16 * 1024 {
         return Err(MfiError::IdentityInvalid("certificate length invalid".into()));
     }
-    let vk = extract_p256_pubkey_from_cert(&cert)
-        .ok_or_else(|| MfiError::IdentityInvalid("no P-256 SubjectPublicKeyInfo found in certificate".into()))?;
+    let keys = extract_p256_pubkeys_from_cert(&cert);
+    if keys.is_empty() {
+        return Err(MfiError::IdentityInvalid("no P-256 SubjectPublicKeyInfo found in certificate".into()));
+    }
     let mut digest = [0u8; 32];
     getrandom::getrandom(&mut digest).map_err(|_| MfiError::SigningFailed("csprng unavailable".into()))?;
     let raw_sig = auth.sign_digest(&digest)?;
     let sig = Signature::from_slice(&raw_sig)
         .map_err(|e| MfiError::SigningFailed(format!("invalid 64-byte raw ECDSA signature: {e}")))?;
-    vk.verify_prehash(&digest, &sig)
-        .map_err(|e| MfiError::IdentityInvalid(format!("certificate/key mismatch: {e}")))
+    for vk in &keys {
+        if vk.verify_prehash(&digest, &sig).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(MfiError::IdentityInvalid(
+        "certificate/key mismatch: private key did not match any P-256 certificate in chain".into(),
+    ))
 }
 
 /// Short grouped uppercase SHA-256 fingerprint (first 6 bytes, e.g. `A3F1·8C02·9E4B`) for UI display.
@@ -546,6 +564,12 @@ mod tests {
 
         let bad = SoftwareP256Mfi::from_bytes(pk8_der.as_bytes(), &cert2).unwrap();
         assert!(verify_mfi_identity(&bad).is_err(), "mismatched key/cert must fail self-test");
+
+        // Multi-certificate PKCS#7 chain with CA cert placed BEFORE the matching leaf cert must pass!
+        let mut chain = cert2.clone();
+        chain.extend_from_slice(&cert1);
+        let chained = SoftwareP256Mfi::from_bytes(pk8_der.as_bytes(), &chain).unwrap();
+        verify_mfi_identity(&chained).expect("multi-cert .p7b chain with CA first must pass self-test");
 
         // Also accept PEM-armored certificate blobs transparently.
         let b64_alphabet = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";

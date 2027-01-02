@@ -242,7 +242,7 @@ fn prune_pending_dir(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     let now = SystemTime::now();
     let max_age = Duration::from_secs(MAX_PENDING_AGE_SECS);
-    let mut json_files: Vec<(String, PathBuf)> = Vec::new();
+    let mut pending_files: Vec<(Option<SystemTime>, String, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let path = entry.path();
         if !path.is_file() {
@@ -253,21 +253,21 @@ fn prune_pending_dir(dir: &Path) {
             let _ = std::fs::remove_file(&path);
             continue;
         }
-        if let Ok(meta) = entry.metadata()
-            && let Ok(modified) = meta.modified()
-            && now.duration_since(modified).is_ok_and(|age| age > max_age)
+        let modified = entry.metadata().ok().and_then(|m| m.modified().ok());
+        if let Some(m) = modified
+            && now.duration_since(m).is_ok_and(|age| age > max_age)
         {
             let _ = std::fs::remove_file(&path);
             continue;
         }
-        if name.ends_with(".json") {
-            json_files.push((name, path));
+        if name.ends_with(".json") || (name.starts_with(PRESENTER_CRASH_PREFIX) && name.ends_with(".txt")) {
+            pending_files.push((modified, name, path));
         }
     }
-    json_files.sort_by(|a, b| a.0.cmp(&b.0));
-    if json_files.len() > MAX_PENDING_FILES {
-        let drop_count = json_files.len() - MAX_PENDING_FILES;
-        for (_, path) in json_files.into_iter().take(drop_count) {
+    pending_files.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    if pending_files.len() > MAX_PENDING_FILES {
+        let drop_count = pending_files.len() - MAX_PENDING_FILES;
+        for (_, _, path) in pending_files.into_iter().take(drop_count) {
             let _ = std::fs::remove_file(path);
         }
     }
@@ -428,7 +428,7 @@ pub fn install_panic_hook(
             "non-string panic payload".to_owned()
         };
         let extra = format!("panic at {location} on thread '{thread}':\n{payload}");
-        let logs = log_ring.snapshot();
+        let logs = log_ring.try_snapshot();
         let presenter_tail = runtime_dir.as_deref().and_then(read_presenter_error_tail);
         let report = build_sanitized_report(
             &installation_id,
@@ -482,7 +482,7 @@ pub fn check_unclean_exit_and_mark_alive(
                 recent
                     && std::fs::read_to_string(&p)
                         .ok()
-                        .is_some_and(|s| s.contains("\"daemon_panic\""))
+                        .is_some_and(|s| s.contains("::daemon_panic::") || s.contains("car_daemon_panic_"))
             });
         if !has_recent_panic {
             let presenter_tail = runtime_dir.and_then(read_presenter_error_tail);
@@ -569,10 +569,15 @@ fn ingest_presenter_crash_markers(
         };
         let presenter_tail = stderr_lines.join("\n");
         let logs = log_ring.snapshot();
+        let report_kind = if exit_code > 128 && exit_code <= 192 {
+            "native_crash"
+        } else {
+            "other"
+        };
         let report = build_sanitized_report(
             installation_id,
             app_version,
-            "native_crash",
+            report_kind,
             "evui-tesla-presenter",
             "presenter",
             "presenter_crash",

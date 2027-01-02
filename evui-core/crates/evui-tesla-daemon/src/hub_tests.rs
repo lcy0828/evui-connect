@@ -146,6 +146,7 @@ impl Bench {
             scan_mode: scan_mode_tx,
             carplay_restart: carplay_restart_tx,
             scan_restart: scan_restart_tx,
+            suppress_carlife_tcp: None,
             carplay_no_auto_macs: carplay_no_auto_tx,
             carplay_airplay_active: Arc::new(AtomicBool::new(false)),
             android_auto_active: Arc::new(AtomicBool::new(false)),
@@ -161,6 +162,7 @@ impl Bench {
                 crate::diagnostics::LogRingBuffer::default(),
             ),
             wheel_state: None,
+            shutdown: None,
         };
         let mut store = DeviceStore::open(&dir);
         if knows_controls {
@@ -1385,8 +1387,25 @@ async fn graded_alerts_fixed_size_and_debug_hud_work_end_to_end() {
     b.car.send_replace(Some(CarReading { warning: true, warning_mask: ALERT_HANDS_ON | ALERT_FCW, ..PARKED }));
     b.window_becomes(HeadunitViewportLayout::RightSplit).await;
 
-    // Fixed window size prevents auto-shrink during driving/alerts, yet Reverse gear ALWAYS hides!
+    // Fixed window size MUST NOT bypass critical FCW alerts, yet prevents auto-shrink for non-critical
+    // alerts/blind-spot while speed is fresh, and Reverse gear ALWAYS hides!
     send_req(r#"{"do":"set_fixed_size","phone":"on"}"#);
+    for _ in 0..40 {
+        if let Ok(raw) = std::fs::read(dir.join("status.json"))
+            && let Ok(v) = serde_json::from_slice::<Value>(&raw)
+            && v["fixed_size"] == true
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(b.window(), HeadunitViewportLayout::RightSplit);
+    b.car.send_replace(Some(CarReading {
+        warning: true,
+        warning_mask: ALERT_HANDS_ON,
+        camera_on_the_left: true,
+        ..PARKED
+    }));
     b.window_becomes(FULL).await;
     b.car.send_replace(Some(CarReading { gear: VehicleGear::Reverse, ..PARKED }));
     b.window_becomes(HeadunitViewportLayout::Hidden).await;
@@ -2091,4 +2110,72 @@ async fn mode_switch_gates_protocols_aborts_disallowed_session_and_restarts_indi
     }))
     .await;
     assert_eq!(*b.scan_restart_rx.borrow(), 2);
+}
+
+#[tokio::test]
+async fn carplay_and_aa_failure_preserve_protocol_and_primary_reconnect_triggers_bt() {
+    let mut b = Bench::start_as(true, true).await;
+    let status_path = b.dir.join("status.json");
+    let wait_status = |pred: Box<dyn Fn(&Value) -> bool>| {
+        let path = status_path.clone();
+        async move {
+            for _ in 0..80 {
+                if let Ok(raw) = std::fs::read(&path)
+                    && let Ok(v) = serde_json::from_slice::<Value>(&raw)
+                    && pred(&v)
+                {
+                    return v;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            panic!("status.json never matched predicate; latest={:?}", std::fs::read_to_string(&path));
+        }
+    };
+
+    // Helper: create a TCP pair whose remote end immediately closes to trigger a handshake failure.
+    let dead_tcp_pair = || async {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client_fut = tokio::net::TcpStream::connect(addr);
+        let (server, peer) = tokio::join!(listener.accept(), client_fut);
+        let (sock, peer_addr) = server.unwrap();
+        drop(peer.unwrap()); // EOF immediately -> LinkLost before picture
+        (sock, peer_addr)
+    };
+
+    // 1. Android Auto handshake failure preserves phone.protocol == "android_auto" and primary reconnect button works.
+    let (aa_sock, aa_peer) = dead_tcp_pair().await;
+    b._android_auto.send((aa_sock, aa_peer)).await.unwrap();
+    let st = wait_status(Box::new(|v| v["phone"]["phase"] == "failed")).await;
+    assert_eq!(st["phone"]["protocol"], "android_auto");
+    let req = st["page"]["buttons"][0]["request"].clone();
+    assert_eq!(req["do"], "connect");
+    std::fs::write(b.dir.join("request.json"), serde_json::to_vec(&req).unwrap()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), b.carplay_bt_ctrl_rx.recv()).await.unwrap(),
+        Some(CarPlayBtControl::ReconnectAndroidAuto)
+    );
+    wait_status(Box::new(|v| v["phone"]["phase"] == "idle")).await;
+
+    // 2. CarPlay handshake failure preserves phone.protocol == "carplay" and primary reconnect button works.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let client_fut = tokio::net::TcpStream::connect(addr);
+    let (server, peer) = tokio::join!(listener.accept(), client_fut);
+    let (cp_sock, cp_peer) = server.unwrap();
+    let mut peer = peer.unwrap();
+    use tokio::io::AsyncWriteExt;
+    peer.write_all(b"GARBAGE\r\n\r\n").await.unwrap();
+    drop(peer);
+    b._carplay.send((cp_sock, cp_peer)).await.unwrap();
+    let st = wait_status(Box::new(|v| v["phone"]["phase"] == "failed")).await;
+    assert_eq!(st["phone"]["protocol"], "carplay");
+    let req = st["page"]["buttons"][0]["request"].clone();
+    assert_eq!(req["do"], "connect");
+    std::fs::write(b.dir.join("request.json"), serde_json::to_vec(&req).unwrap()).unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), b.carplay_bt_ctrl_rx.recv()).await.unwrap(),
+        Some(CarPlayBtControl::ReconnectNow)
+    );
+    wait_status(Box::new(|v| v["phone"]["phase"] == "idle")).await;
 }

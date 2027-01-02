@@ -152,25 +152,32 @@ pub fn decide_with_opts(
     opts: LayoutPolicyOpts,
 ) -> VehicleStateSnapshot {
     let gear = reading.map_or(VehicleGear::Unknown, |r| r.gear);
-    let unhandled_alert_mask = reading.map_or(0, |r| {
-        let raw = r.effective_warning_mask();
-        let non_critical = (raw & !ALERT_CRITICAL_MASK) & !opts.manual_covered_mask;
-        let critical = raw & ALERT_CRITICAL_MASK;
+    let raw_mask = reading.map_or(0, CarReading::effective_warning_mask);
+    let critical_alert = (raw_mask & ALERT_CRITICAL_MASK) != 0;
+    let unhandled_alert_mask = {
+        let non_critical = (raw_mask & !ALERT_CRITICAL_MASK) & !opts.manual_covered_mask;
+        let critical = raw_mask & ALERT_CRITICAL_MASK;
         non_critical | critical
-    });
-    let effective_warning = !opts.fixed_size && unhandled_alert_mask != 0;
+    };
+    let effective_warning = critical_alert || (!opts.fixed_size && unhandled_alert_mask != 0);
     let layout = match reading {
         Some(r) if !r.camera_showing && !r.ui_popup => match r.gear {
             VehicleGear::Reverse | VehicleGear::Unknown => HeadunitViewportLayout::Hidden,
+            // Safety invariant: even with `fixed_size`, critical ADAS alerts (FCW / immediate takeover),
+            // stalkless left-edge gear strip, and stale driving speed heartbeat MUST yield to RightSplit.
+            VehicleGear::Park | VehicleGear::Neutral | VehicleGear::Drive
+                if critical_alert || r.gear_strip =>
+            {
+                HeadunitViewportLayout::RightSplit
+            }
+            VehicleGear::Drive | VehicleGear::Neutral if !r.speed_fresh => {
+                HeadunitViewportLayout::RightSplit
+            }
             VehicleGear::Park | VehicleGear::Neutral | VehicleGear::Drive if opts.fixed_size => preferred,
-            VehicleGear::Park if !effective_warning && !r.camera_on_the_left && !r.gear_strip => preferred,
-            // While driving (or in Neutral), allow SideCluster / FullWidth ONLY when safety alerts, blind spot,
-            // and gear strip are all clear AND live speed telemetry heartbeat is fresh.
+            VehicleGear::Park if !effective_warning && !r.camera_on_the_left => preferred,
             VehicleGear::Drive | VehicleGear::Neutral
                 if !effective_warning
                     && !r.camera_on_the_left
-                    && !r.gear_strip
-                    && r.speed_fresh
                     && preferred != HeadunitViewportLayout::RightSplit =>
             {
                 preferred
@@ -385,9 +392,15 @@ mod tests {
         let try_cover_all = LayoutPolicyOpts { fixed_size: false, manual_covered_mask: u32::MAX };
         assert_eq!(decide_with_opts(Some(&fcw), FullWidth, try_cover_all).layout, RightSplit);
 
-        // Fixed size prevents auto-shrinking while driving/alert/blind-spot, yet ALWAYS hides for R-gear, camera_showing, ui_popup.
+        // Fixed size prevents auto-shrinking for non-critical alerts & blind-spot camera while speed is fresh,
+        // yet ALWAYS yields to RightSplit on critical FCW/Takeover, gear_strip, or stale speed heartbeat,
+        // and ALWAYS hides for R-gear, camera_showing, and ui_popup.
         let fixed = LayoutPolicyOpts { fixed_size: true, manual_covered_mask: 0 };
-        assert_eq!(decide_with_opts(Some(&CarReading { speed_fresh: false, warning: true, warning_mask: ALERT_HANDS_ON, camera_on_the_left: true, ..car("D") }), FullWidth, fixed).layout, FullWidth);
+        assert_eq!(decide_with_opts(Some(&CarReading { speed_fresh: true, warning: true, warning_mask: ALERT_HANDS_ON, camera_on_the_left: true, ..car("D") }), FullWidth, fixed).layout, FullWidth);
+        assert_eq!(decide_with_opts(Some(&CarReading { speed_fresh: false, ..car("D") }), FullWidth, fixed).layout, RightSplit);
+        assert_eq!(decide_with_opts(Some(&CarReading { speed_fresh: true, warning: true, warning_mask: ALERT_FCW, ..car("D") }), FullWidth, fixed).layout, RightSplit);
+        assert_eq!(decide_with_opts(Some(&CarReading { speed_fresh: true, warning: true, warning_mask: ALERT_TAKEOVER_NOW, ..car("D") }), FullWidth, fixed).layout, RightSplit);
+        assert_eq!(decide_with_opts(Some(&CarReading { speed_fresh: true, gear_strip: true, ..car("D") }), FullWidth, fixed).layout, RightSplit);
         assert_eq!(decide_with_opts(Some(&car("R")), FullWidth, fixed).layout, Hidden);
         assert_eq!(decide_with_opts(Some(&CarReading { camera_showing: true, ..drive_fresh.clone() }), FullWidth, fixed).layout, Hidden);
         assert_eq!(decide_with_opts(Some(&CarReading { ui_popup: true, ..drive_fresh }), FullWidth, fixed).layout, Hidden);

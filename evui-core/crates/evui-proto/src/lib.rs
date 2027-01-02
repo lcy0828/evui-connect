@@ -614,7 +614,8 @@ pub async fn run_evui_session(
     };
     write.send(Message::Text(serde_json::to_string(&auth_msg)?.into())).await?;
 
-    let mut annex_b = H264AnnexBInjector::new();
+    let mut h264_injector = H264AnnexBInjector::new();
+    let mut hevc_injector = evui_media_bus::HevcAnnexBInjector::new();
     let mut active_codec = VideoCodecKind::H264;
     let mut audio_announced = false;
     let mut paired = false;
@@ -831,8 +832,12 @@ pub async fn run_evui_session(
                                     continue;
                                 }
                                 rest.picture(last_received, pkt.timestamp_us);
-                                let processed = if active_codec == VideoCodecKind::H264 {
-                                    match annex_b.process_access_unit(pkt.payload) {
+                                let processed = {
+                                    let res = match active_codec {
+                                        VideoCodecKind::H264 => h264_injector.process_access_unit(pkt.payload),
+                                        VideoCodecKind::Hevc => hevc_injector.process_access_unit(pkt.payload),
+                                    };
+                                    match res {
                                         Ok(Some(pair)) => Some(pair),
                                         Ok(None) => None,
                                         Err(_) => {
@@ -844,8 +849,6 @@ pub async fn run_evui_session(
                                             None
                                         }
                                     }
-                                } else {
-                                    Some((pkt.key_frame, pkt.payload))
                                 };
                                 if let Some((key_frame, payload)) = processed {
                                     sink.on_video_frame(EncodedVideoFrame {
@@ -931,7 +934,8 @@ pub async fn run_evui_session(
                                     } else {
                                         VideoCodecKind::H264
                                     };
-                                    annex_b = H264AnnexBInjector::new();
+                                    h264_injector = H264AnnexBInjector::new();
+                                    hevc_injector = evui_media_bus::HevcAnnexBInjector::new();
                                     let config = VideoStreamConfig {
                                         protocol: ProtocolKind::Evui,
                                         codec: active_codec,

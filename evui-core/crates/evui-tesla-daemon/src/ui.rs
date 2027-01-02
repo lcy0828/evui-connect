@@ -222,6 +222,8 @@ pub enum Width {
     WhenBrakeReleased,
     /// The phone shows its own screen and is held upright: that needs no more than a strip.
     WhenSideways,
+    /// A critical safety alert or left-side blind-spot camera currently owns the left half.
+    WhenAlertClear,
 }
 
 /// What the grip opens. Back and home are missing on purpose: the phone's own dock has them.
@@ -1696,6 +1698,10 @@ fn render_bar(bar: Bar, t: &Theme) -> Rendered {
             cells.push(later("横屏可用"));
             cells.push((Glyph::Split, "半屏", idle(split), split.then_some(*BRAND), Some(UiAction::SetLayout(HeadunitViewportLayout::RightSplit))));
         }
+        Width::WhenAlertClear => {
+            cells.push(later("警示避让"));
+            cells.push((Glyph::Split, "半屏", idle(split), split.then_some(*BRAND), Some(UiAction::SetLayout(HeadunitViewportLayout::RightSplit))));
+        }
     }
     cells.push((Glyph::Settings, "设置", t.text, None, Some(UiAction::ToggleQuickSettings)));
     cells.push((Glyph::Away, "收起", t.text, None, Some(UiAction::Minimize)));
@@ -1827,7 +1833,7 @@ fn render_side_cluster(sc: SideCluster, t: &Theme) -> Rendered {
     };
     let has_limit = sc.speed_limit.is_some();
     let ap_cx = if has_limit { 58.0 } else { w / 2.0 };
-    let lim_cx = if eff_ap.is_engaged() || sc.cruise_set.is_some() { 132.0 } else { w / 2.0 };
+    let lim_cx = 132.0;
     let badge_cy = 330.0;
 
     // Autopilot / FSD circle (cyan for FSD, sapphire for AP/ACC, subtle wheel ring when manual)

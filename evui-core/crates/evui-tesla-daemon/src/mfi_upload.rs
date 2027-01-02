@@ -119,30 +119,52 @@ fn spawn_upload_listener(
         .map_or(0, |d| d.as_millis() as u64)
         .saturating_add(ttl.as_millis() as u64);
 
-    let html_page = build_mobile_upload_html(&token, ssid.as_deref());
+    let html_page = std::sync::Arc::new(build_mobile_upload_html(&token, ssid.as_deref()));
+    let token_arc = std::sync::Arc::new(token);
     let handle = tokio::spawn(async move {
         let deadline = tokio::time::sleep_until(expires_at);
         tokio::pin!(deadline);
+        let sem = std::sync::Arc::new(tokio::sync::Semaphore::new(16));
+        let upload_lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        let completed = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (done_tx, mut done_rx) = tokio::sync::mpsc::channel::<()>(1);
+        let mut conns = tokio::task::JoinSet::new();
         loop {
             tokio::select! {
                 () = &mut deadline => {
                     tracing::info!("CarPlay MFi QR upload session timed out and closed");
                     break;
                 }
+                _ = done_rx.recv() => {
+                    // Brief grace pause so the phone browser receives the JSON 200 OK cleanly.
+                    tokio::time::sleep(Duration::from_millis(350)).await;
+                    tracing::info!("CarPlay MFi QR upload succeeded; closing temporary upload server");
+                    break;
+                }
+                Some(_) = conns.join_next(), if !conns.is_empty() => {}
                 accept = listener.accept() => {
                     let Ok((stream, _peer)) = accept else {
                         break;
                     };
-                    let imported = handle_connection(stream, &token, &html_page, &mfi).await;
-                    if imported {
-                        // Brief grace pause so the phone browser receives the JSON 200 OK cleanly.
-                        tokio::time::sleep(Duration::from_millis(350)).await;
-                        tracing::info!("CarPlay MFi QR upload succeeded; closing temporary upload server");
-                        break;
-                    }
+                    let Ok(permit) = sem.clone().try_acquire_owned() else {
+                        continue;
+                    };
+                    let tok = token_arc.clone();
+                    let page = html_page.clone();
+                    let mfi_c = mfi.clone();
+                    let done = done_tx.clone();
+                    let ulock = upload_lock.clone();
+                    let done_flag = completed.clone();
+                    conns.spawn(async move {
+                        let _permit = permit;
+                        if handle_connection(stream, &tok, &page, &mfi_c, &ulock, &done_flag).await {
+                            let _ = done.try_send(());
+                        }
+                    });
                 }
             }
         }
+        conns.abort_all();
     });
 
     MfiUploadHandle {
@@ -160,7 +182,14 @@ struct UploadBody {
     cert_b64: String,
 }
 
-async fn handle_connection(mut stream: TcpStream, token: &str, html_page: &str, mfi: &SharedMfi) -> bool {
+async fn handle_connection(
+    mut stream: TcpStream,
+    token: &str,
+    html_page: &str,
+    mfi: &SharedMfi,
+    upload_lock: &tokio::sync::Mutex<()>,
+    completed: &std::sync::atomic::AtomicBool,
+) -> bool {
     let req = match tokio::time::timeout(CONN_IO_TIMEOUT, read_http_request(&mut stream)).await {
         Ok(Ok(r)) => r,
         _ => return false,
@@ -210,8 +239,17 @@ async fn handle_connection(mut stream: TcpStream, token: &str, html_page: &str, 
                 let _ = write_response(&mut stream, "400 Bad Request", "application/json; charset=utf-8", msg.as_bytes()).await;
                 return false;
             };
+            let _upload_guard = upload_lock.lock().await;
+            if completed.load(std::sync::atomic::Ordering::Acquire) {
+                let msg = serde_json::json!({ "ok": true, "message": "证书已导入成功" }).to_string();
+                let _ = write_response(&mut stream, "200 OK", "application/json; charset=utf-8", msg.as_bytes()).await;
+                return false;
+            }
             let summary = mfi.import_bytes(&key_bytes, &cert_bytes, "手机扫码");
             let ok = !summary.notice_error;
+            if ok {
+                completed.store(true, std::sync::atomic::Ordering::Release);
+            }
             let resp = serde_json::json!({
                 "ok": ok,
                 "message": summary.notice.unwrap_or_else(|| if ok { "导入成功".to_owned() } else { "校验失败".to_owned() }),
